@@ -1,7 +1,48 @@
 import AppKit
 import SwiftUI
 
-/// 状态栏菜单（与程序坞图标同时存在，参考 Swayframe）
+/// 状态栏应用：常驻菜单栏；有文档窗口时出现在程序坞和 ⌘Tab 中（并显示应用菜单），最后一个文档窗口关闭后从程序坞隐去。
+/// Info.plist 设了 LSUIElement，启动时不在程序坞，避免开机自启动时程序坞图标闪现。
+@MainActor
+enum DockPolicy {
+    private static var started = false
+    private static var pending: DispatchWorkItem?
+
+    /// 启动收尾（关掉空白「未命名」文档）之后再开始跟随窗口切换，避免启动瞬间程序坞图标一闪。
+    static func start() {
+        guard !started else { return }
+        started = true
+        let center = NotificationCenter.default
+        for name in [NSWindow.didBecomeKeyNotification, NSWindow.didBecomeMainNotification, NSWindow.willCloseNotification] {
+            center.addObserver(forName: name, object: nil, queue: .main) { _ in
+                MainActor.assumeIsolated { scheduleUpdate() }
+            }
+        }
+        update()
+    }
+
+    private static func scheduleUpdate() {
+        pending?.cancel()
+        let work = DispatchWorkItem { update() }
+        pending = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: work)
+    }
+
+    private static var hasDocumentWindow: Bool {
+        NSDocumentController.shared.documents
+            .flatMap { $0.windowControllers.compactMap(\.window) }
+            .contains { $0.isVisible || $0.isMiniaturized }
+    }
+
+    static func update() {
+        let target: NSApplication.ActivationPolicy = hasDocumentWindow ? .regular : .accessory
+        guard NSApp.activationPolicy() != target else { return }
+        NSApp.setActivationPolicy(target)
+        if target == .regular { NSApp.activate() }
+    }
+}
+
+/// 状态栏菜单
 struct StatusMenu: View {
     @ObservedObject private var launchAtLogin = LaunchAtLogin.shared
 
