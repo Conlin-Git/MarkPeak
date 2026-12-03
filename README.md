@@ -14,7 +14,7 @@
 
 ```bash
 ./scripts/build.sh            # 生成 .build/app.noindex/MarkPeak.app
-./scripts/build.sh --install  # 安装到 ~/Applications 并向系统注册
+./scripts/build.sh --install  # 安装到 /Applications 并向系统注册
 swift scripts/make-icon.swift Resources/AppIcon.icns  # 重新生成图标
 ./scripts/release.sh          # 发布 GitHub Release（版本号取 Info.plist，需先提交并推送）
 ```

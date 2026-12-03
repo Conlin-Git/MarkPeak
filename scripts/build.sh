@@ -1,7 +1,7 @@
 #!/bin/bash
 # 构建 MarkPeak.app：./scripts/build.sh [--install]
 #   产物在 .build/app.noindex/MarkPeak.app（.noindex 目录不进 Spotlight）；
-#   --install 复制到 ~/Applications 并向系统注册（之后可在应用菜单设为 .md 默认打开方式）。
+#   --install 复制到 /Applications 并向系统注册，同时移除旧的 ~/Applications 副本，本机只保留一份。
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 APP="$ROOT/.build/app.noindex/MarkPeak.app"
@@ -37,11 +37,15 @@ codesign --verify "$APP"
 echo "已生成 $APP"
 
 if $INSTALL; then
-    DEST="$HOME/Applications/MarkPeak.app"
-    mkdir -p "$HOME/Applications"
+    DEST="/Applications/MarkPeak.app"
+    OLD="$HOME/Applications/MarkPeak.app"
     rm -rf "$DEST"
     cp -R "$APP" "$DEST"
     "$LSREGISTER" -f "$DEST"
+    if [ -d "$OLD" ]; then
+        "$LSREGISTER" -u "$OLD" >/dev/null 2>&1 || true
+        rm -rf "$OLD"
+    fi
     "$LSREGISTER" -u "$APP" >/dev/null 2>&1 || true
     rm -rf "$APP"
     echo "已安装到 $DEST"
