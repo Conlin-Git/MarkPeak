@@ -30,7 +30,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
             Self.closePristineUntitledDocuments()
             // 双击文件启动时只显示该文件；直接启动应用时弹出打开面板；开机自启动时静默
-            DockPolicy.start()
             if NSDocumentController.shared.documents.isEmpty, !LaunchAtLogin.shared.launchedAtLogin {
                 NSApp.activate()
                 NSDocumentController.shared.openDocument(nil)
