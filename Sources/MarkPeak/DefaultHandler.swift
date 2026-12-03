@@ -35,9 +35,10 @@ enum DefaultHandler {
         defaults.set(true, forKey: askedKey)
         let alert = NSAlert()
         alert.messageText = "将 MarkPeak 设为 Markdown 默认打开方式？"
-        alert.informativeText = "之后双击 .md 文件会直接用 MarkPeak 打开。也可以随时在「MarkPeak」菜单中设置。"
+        alert.informativeText = "之后双击 .md 文件会直接用 MarkPeak 打开。也可以随时在菜单栏的 MarkPeak 菜单中设置。"
         alert.addButton(withTitle: "设为默认")
         alert.addButton(withTitle: "以后再说")
+        NSApp.activate()
         if alert.runModal() == .alertFirstButtonReturn {
             makeDefault(showResult: false)
         }

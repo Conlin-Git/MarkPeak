@@ -11,19 +11,28 @@ struct MarkPeakApp: App {
         }
         .defaultSize(width: 1040, height: 780)
         .commands { MarkPeakCommands() }
+
+        MenuBarExtra {
+            StatusMenu()
+        } label: {
+            Image(nsImage: StatusMenu.icon)
+        }
     }
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationWillFinishLaunching(_ notification: Notification) {
         AppearanceMode.current.apply()
+        LaunchAtLogin.shared.detectLaunchSource()
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
             Self.closePristineUntitledDocuments()
-            // 双击文件启动时只显示该文件；直接启动应用时弹出打开面板
-            if NSDocumentController.shared.documents.isEmpty {
+            // 双击文件启动时只显示该文件；直接启动应用时弹出打开面板；开机自启动时静默
+            DockPolicy.start()
+            if NSDocumentController.shared.documents.isEmpty, !LaunchAtLogin.shared.launchedAtLogin {
+                NSApp.activate()
                 NSDocumentController.shared.openDocument(nil)
             }
             DefaultHandler.promptIfNeeded()
@@ -40,7 +49,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        if !flag { NSDocumentController.shared.openDocument(nil) }
+        if !flag {
+            NSApp.activate()
+            NSDocumentController.shared.openDocument(nil)
+        }
         return false
     }
 }
@@ -48,11 +60,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 struct MarkPeakCommands: Commands {
     @FocusedObject private var session: DocumentSession?
     @AppStorage(AppearanceMode.storageKey) private var appearance = AppearanceMode.system.rawValue
+    @ObservedObject private var launchAtLogin = LaunchAtLogin.shared
 
     var body: some Commands {
         CommandGroup(after: .appInfo) {
             Button("检查更新…") { Task { await Updater.shared.check(userInitiated: true) } }
             Button("设为 Markdown 默认打开方式") { DefaultHandler.makeDefault(showResult: true) }
+            Toggle("开机自启动", isOn: Binding(
+                get: { launchAtLogin.isEnabled },
+                set: { launchAtLogin.setEnabled($0) }))
         }
 
         CommandGroup(after: .saveItem) {
