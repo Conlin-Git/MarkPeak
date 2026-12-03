@@ -1,0 +1,48 @@
+#!/bin/bash
+# 构建 MarkPeak.app：./scripts/build.sh [--install]
+#   产物在 .build/app.noindex/MarkPeak.app（.noindex 目录不进 Spotlight）；
+#   --install 复制到 ~/Applications 并向系统注册（之后可在应用菜单设为 .md 默认打开方式）。
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+APP="$ROOT/.build/app.noindex/MarkPeak.app"
+LSREGISTER=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
+INSTALL=false
+for arg in "$@"; do
+    case "$arg" in
+        --install) INSTALL=true ;;
+        -h|--help) echo "用法：./scripts/build.sh [--install]"; exit 0 ;;
+        *) echo "未知参数：$arg" >&2; exit 2 ;;
+    esac
+done
+
+if $INSTALL && pgrep -xq MarkPeak; then
+    echo "MarkPeak 正在运行，请先退出后再安装。" >&2
+    exit 1
+fi
+
+cd "$ROOT"
+[ -f Resources/AppIcon.icns ] || swift scripts/make-icon.swift Resources/AppIcon.icns
+swift build -c release --product MarkPeak
+BIN="$(swift build -c release --show-bin-path)/MarkPeak"
+
+rm -rf "$APP"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+cp "$BIN" "$APP/Contents/MacOS/MarkPeak"
+cp Resources/Info.plist "$APP/Contents/Info.plist"
+cp Resources/AppIcon.icns "$APP/Contents/Resources/"
+cp -R Resources/web "$APP/Contents/Resources/web"
+printf 'APPL????' > "$APP/Contents/PkgInfo"
+codesign --force --sign - "$APP" >/dev/null
+codesign --verify "$APP"
+echo "已生成 $APP"
+
+if $INSTALL; then
+    DEST="$HOME/Applications/MarkPeak.app"
+    mkdir -p "$HOME/Applications"
+    rm -rf "$DEST"
+    cp -R "$APP" "$DEST"
+    "$LSREGISTER" -f "$DEST"
+    "$LSREGISTER" -u "$APP" >/dev/null 2>&1 || true
+    rm -rf "$APP"
+    echo "已安装到 $DEST"
+fi

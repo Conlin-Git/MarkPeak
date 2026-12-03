@@ -1,0 +1,275 @@
+import AppKit
+
+/// 通过 GitHub Releases 检查更新（参考 Twig）：启动时每天自动检查一次，菜单可手动检查。
+/// 安装时下载 MarkPeak-<版本>.zip，校验包标识、版本与签名后，在应用退出后原位替换并重新打开，本机始终只保留一份。
+@MainActor
+final class Updater {
+    static let shared = Updater()
+
+    private let lastCheckKey = "MarkPeakLastUpdateCheck"
+    private let skippedKey = "MarkPeakSkippedVersion"
+    private var checking = false
+
+    var repository: String {
+        Bundle.main.object(forInfoDictionaryKey: "MarkPeakUpdateRepository") as? String ?? "Conlin-Git/MarkPeak"
+    }
+
+    var currentVersion: String {
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0"
+    }
+
+    func checkOnLaunchIfNeeded() {
+        let last = UserDefaults.standard.object(forKey: lastCheckKey) as? Date ?? .distantPast
+        guard Date().timeIntervalSince(last) > 24 * 3600 else { return }
+        Task { await check(userInitiated: false) }
+    }
+
+    func check(userInitiated: Bool) async {
+        guard !checking else { return }
+        checking = true
+        defer { checking = false }
+        do {
+            let release = try await fetchLatest()
+            UserDefaults.standard.set(Date(), forKey: lastCheckKey)
+            guard release.isNewer(than: currentVersion) else {
+                if userInitiated {
+                    alert("已是最新版本", "MarkPeak \(currentVersion) 是目前的最新版本。")
+                }
+                return
+            }
+            let version = release.version?.description ?? release.tagName
+            if !userInitiated, UserDefaults.standard.string(forKey: skippedKey) == version { return }
+            offer(release, version: version)
+        } catch {
+            if userInitiated { alert("无法检查更新", error.localizedDescription) }
+        }
+    }
+
+    private func fetchLatest() async throws -> ReleaseInfo {
+        guard let url = URL(string: "https://api.github.com/repos/\(repository)/releases/latest") else {
+            throw UpdateError("更新仓库配置无效：\(repository)")
+        }
+        var request = URLRequest(url: url, timeoutInterval: 20)
+        request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+        request.setValue("MarkPeak/\(currentVersion)", forHTTPHeaderField: "User-Agent")
+        let (data, response) = try await URLSession.shared.data(for: request)
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        if status == 404 { throw UpdateError("还没有发布任何版本。") }
+        guard status == 200 else { throw UpdateError("GitHub 返回 HTTP \(status)。") }
+        return try ReleaseInfo.decode(data)
+    }
+
+    private func offer(_ release: ReleaseInfo, version: String) {
+        let alert = NSAlert()
+        alert.messageText = "MarkPeak \(version) 已发布"
+        var notes = (release.body ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if notes.count > 1200 { notes = String(notes.prefix(1200)) + "…" }
+        alert.informativeText = "当前版本 \(currentVersion)。" + (notes.isEmpty ? "" : "\n\n" + notes)
+        alert.addButton(withTitle: release.archive == nil ? "查看发布页" : "安装并重新打开")
+        alert.addButton(withTitle: "以后再说")
+        alert.addButton(withTitle: "跳过此版本")
+        NSApp.activate()
+        switch alert.runModal() {
+        case .alertFirstButtonReturn:
+            if let archive = release.archive {
+                Task { await install(archive.browserDownloadUrl, version: version, page: release.htmlUrl) }
+            } else {
+                NSWorkspace.shared.open(release.htmlUrl)
+            }
+        case .alertThirdButtonReturn:
+            UserDefaults.standard.set(version, forKey: skippedKey)
+        default:
+            break
+        }
+    }
+
+    // MARK: - 安装
+
+    private func install(_ archive: URL, version: String, page: URL) async {
+        let progress = ProgressPanel(title: "正在下载 MarkPeak \(version)…")
+        progress.show()
+        do {
+            let newApp = try await download(archive)
+            progress.close()
+            try relaunch(replacingWith: newApp)
+        } catch {
+            progress.close()
+            let alert = NSAlert()
+            alert.messageText = "更新失败"
+            alert.informativeText = error.localizedDescription
+            alert.addButton(withTitle: "打开发布页")
+            alert.addButton(withTitle: "取消")
+            if alert.runModal() == .alertFirstButtonReturn { NSWorkspace.shared.open(page) }
+        }
+    }
+
+    /// 下载并解压，校验包标识、版本与签名完整性，返回解压出的 MarkPeak.app。
+    private func download(_ url: URL) async throws -> URL {
+        let work = FileManager.default.temporaryDirectory.appendingPathComponent("MarkPeakUpdate-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
+        var request = URLRequest(url: url, timeoutInterval: 120)
+        request.setValue("MarkPeak/\(currentVersion)", forHTTPHeaderField: "User-Agent")
+        let (file, response) = try await URLSession.shared.download(for: request)
+        guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw UpdateError("下载失败。") }
+        let zip = work.appendingPathComponent("MarkPeak.zip")
+        try FileManager.default.moveItem(at: file, to: zip)
+        let unpacked = work.appendingPathComponent("unpacked", isDirectory: true)
+        try run("/usr/bin/ditto", ["-x", "-k", zip.path, unpacked.path])
+        guard let app = try FileManager.default.contentsOfDirectory(at: unpacked, includingPropertiesForKeys: nil)
+            .first(where: { $0.pathExtension == "app" }),
+              let bundle = Bundle(url: app) else { throw UpdateError("下载的安装包里没有 MarkPeak.app。") }
+        guard bundle.bundleIdentifier == Bundle.main.bundleIdentifier else { throw UpdateError("下载的应用不是 MarkPeak。") }
+        let downloaded = bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0"
+        guard let new = AppVersion(downloaded), let old = AppVersion(currentVersion), new > old else {
+            throw UpdateError("下载的版本（\(downloaded)）不比当前版本 \(currentVersion) 新。")
+        }
+        try run("/usr/bin/codesign", ["--verify", "--deep", app.path])
+        return app
+    }
+
+    /// 退出后由脚本原位替换应用并重新打开；替换失败时恢复旧版本。
+    private func relaunch(replacingWith newApp: URL) throws {
+        let target = Bundle.main.bundleURL
+        let parent = target.deletingLastPathComponent()
+        guard FileManager.default.isWritableFile(atPath: parent.path) else {
+            throw UpdateError("没有权限替换 \(target.path)。")
+        }
+        func quote(_ text: String) -> String { "'" + text.replacingOccurrences(of: "'", with: "'\\''") + "'" }
+        let backup = target.path + ".old"
+        let lsregister = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+        let script = """
+        while kill -0 \(ProcessInfo.processInfo.processIdentifier) 2>/dev/null; do sleep 0.2; done
+        rm -rf \(quote(backup))
+        if mv \(quote(target.path)) \(quote(backup)) && mv \(quote(newApp.path)) \(quote(target.path)); then
+            rm -rf \(quote(backup))
+        else
+            [ -d \(quote(backup)) ] && [ ! -d \(quote(target.path)) ] && mv \(quote(backup)) \(quote(target.path))
+        fi
+        xattr -dr com.apple.quarantine \(quote(target.path)) 2>/dev/null
+        \(lsregister) -f \(quote(target.path))
+        open \(quote(target.path))
+        rm -rf \(quote(newApp.deletingLastPathComponent().deletingLastPathComponent().path))
+        """
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/bash")
+        process.arguments = ["-c", script]
+        try process.run()
+        NSApp.terminate(nil)
+    }
+
+    private func run(_ tool: String, _ arguments: [String]) throws {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: tool)
+        process.arguments = arguments
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        try process.run()
+        process.waitUntilExit()
+        guard process.terminationStatus == 0 else {
+            throw UpdateError("\((tool as NSString).lastPathComponent) 执行失败（退出码 \(process.terminationStatus)）。")
+        }
+    }
+
+    private func alert(_ title: String, _ message: String) {
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = message
+        NSApp.activate()
+        alert.runModal()
+    }
+}
+
+struct UpdateError: LocalizedError {
+    let message: String
+    init(_ message: String) { self.message = message }
+    var errorDescription: String? { message }
+}
+
+/// 点分版本号，如 1.2.10；可带 v 前缀。
+struct AppVersion: Comparable, CustomStringConvertible {
+    let components: [Int]
+
+    init?(_ string: String) {
+        var text = string.trimmingCharacters(in: .whitespaces)
+        if text.hasPrefix("v") || text.hasPrefix("V") { text.removeFirst() }
+        let parts = text.split(separator: ".", omittingEmptySubsequences: false).map { Int($0) }
+        guard !parts.isEmpty, parts.allSatisfy({ $0 != nil }) else { return nil }
+        components = parts.map { $0! }
+    }
+
+    var description: String { components.map(String.init).joined(separator: ".") }
+
+    static func < (lhs: AppVersion, rhs: AppVersion) -> Bool {
+        let count = max(lhs.components.count, rhs.components.count)
+        for index in 0..<count {
+            let a = index < lhs.components.count ? lhs.components[index] : 0
+            let b = index < rhs.components.count ? rhs.components[index] : 0
+            if a != b { return a < b }
+        }
+        return false
+    }
+
+    static func == (lhs: AppVersion, rhs: AppVersion) -> Bool { !(lhs < rhs) && !(rhs < lhs) }
+}
+
+/// GitHub `releases/latest` 响应中用到的字段。
+struct ReleaseInfo: Decodable {
+    struct Asset: Decodable {
+        let name: String
+        let browserDownloadUrl: URL
+    }
+
+    let tagName: String
+    let name: String?
+    let body: String?
+    let htmlUrl: URL
+    let draft: Bool
+    let prerelease: Bool
+    let assets: [Asset]
+
+    var version: AppVersion? { AppVersion(tagName) }
+
+    /// 安装包：名为 MarkPeak*.zip 的资源。
+    var archive: Asset? {
+        assets.first { $0.name.hasPrefix("MarkPeak") && $0.name.hasSuffix(".zip") }
+    }
+
+    static func decode(_ data: Data) throws -> ReleaseInfo {
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        return try decoder.decode(ReleaseInfo.self, from: data)
+    }
+
+    /// 仅在正式版本且高于当前版本时视为可更新。
+    func isNewer(than current: String) -> Bool {
+        guard !draft, !prerelease, let latest = version, let installed = AppVersion(current) else { return false }
+        return latest > installed
+    }
+}
+
+/// 下载期间的小进度面板。
+@MainActor
+private final class ProgressPanel {
+    private let panel: NSPanel
+
+    init(title: String) {
+        panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 320, height: 90),
+                        styleMask: [.titled], backing: .buffered, defer: false)
+        panel.title = "软件更新"
+        let label = NSTextField(labelWithString: title)
+        let indicator = NSProgressIndicator()
+        indicator.style = .bar
+        indicator.isIndeterminate = true
+        indicator.startAnimation(nil)
+        let stack = NSStackView(views: [label, indicator])
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.edgeInsets = NSEdgeInsets(top: 16, left: 20, bottom: 16, right: 20)
+        indicator.widthAnchor.constraint(equalToConstant: 280).isActive = true
+        panel.contentView = stack
+        panel.center()
+    }
+
+    func show() { panel.makeKeyAndOrderFront(nil) }
+    func close() { panel.close() }
+}
