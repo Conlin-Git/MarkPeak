@@ -35,7 +35,7 @@ struct ContentView: View {
         .onAppear {
             guard !didAppear else { return }
             didAppear = true
-            if document.text.isEmpty { session.mode = .wysiwyg }
+            if document.text.isEmpty { session.mode = .edit }
             let binding = $document
             session.onEdit = { binding.wrappedValue.text = $0 }
             session.attach(fileURL: fileURL, markdown: document.text)
@@ -48,19 +48,19 @@ struct ContentView: View {
         GeometryReader { geo in
             let width = geo.size.width
             let editorWidth: CGFloat = switch session.mode {
-            case .preview, .wysiwyg: 0
-            case .split: (width * splitFraction).rounded()
+            case .preview: 0
+            case .edit: (width * splitFraction).rounded()
             }
             HStack(spacing: 0) {
                 EditorView(text: $document.text, session: session)
                     .frame(width: editorWidth)
                     .opacity(editorWidth > 0 ? 1 : 0)
                     .allowsHitTesting(editorWidth > 0)
-                if session.mode == .split {
+                if session.mode == .edit {
                     SplitDivider(fraction: $splitFraction, totalWidth: width)
                 }
                 PreviewView(session: session)
-                    .frame(width: max(0, width - editorWidth - (session.mode == .split ? SplitDivider.width : 0)))
+                    .frame(width: max(0, width - editorWidth - (session.mode == .edit ? SplitDivider.width : 0)))
             }
         }
     }
@@ -74,9 +74,9 @@ struct ContentView: View {
                 }
             }
             .pickerStyle(.segmented)
-            .frame(width: 186)
+            .frame(width: 124)
             .pointingHandCursor()
-            .help("预览（只读）⌘1 · 编辑（所见即所得）⌘2 · 分栏（左侧 Markdown 源码，右侧预览）⌘3")
+            .help("预览（只读）⌘1 · 编辑（左侧 Markdown 源码，右侧所见即所得）⌘2")
         }
         ToolbarItemGroup(placement: .primaryAction) {
             Button {
@@ -296,7 +296,7 @@ private struct FindField: NSViewRepresentable {
     }
 }
 
-/// 所见即所得模式顶部的格式工具栏：不懂 Markdown 语法也能像富文本编辑器一样设置格式
+/// 编辑模式顶部的格式工具栏：不懂 Markdown 语法也能像富文本编辑器一样设置格式
 private struct FormatBar: View {
     @ObservedObject var session: DocumentSession
 
@@ -366,9 +366,6 @@ private struct FormatBar: View {
                 .disabled(inCode)
                 tool("minus", "分割线", disabled: inCode) { session.format("hr") }
                 tool("photo", "插入图片…") { session.insertImage() }
-                separator
-                tool("sidebar.left", session.mode == .split ? "收起左侧源码（⌘2）" : "展开左侧源码（⌘3）",
-                     active: session.mode == .split) { session.toggleSource() }
             }
             .padding(.horizontal, 12)
         }

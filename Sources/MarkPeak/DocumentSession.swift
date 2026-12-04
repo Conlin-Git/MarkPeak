@@ -7,28 +7,26 @@ import WebKit
 @MainActor
 final class DocumentSession: NSObject, ObservableObject {
     /// 模式顺序即工具栏和「显示」菜单中的顺序。
-    /// wysiwyg 对用户显示为「编辑」（所见即所得）；Markdown 原文在「分栏」左侧编辑
+    /// 编辑为分栏：左侧 Markdown 源码，右侧所见即所得，两侧都能编辑
     enum Mode: String, CaseIterable, Identifiable {
-        case preview, wysiwyg, split
+        case preview, edit
         var id: String { rawValue }
         var title: String {
             switch self {
             case .preview: return "预览"
-            case .wysiwyg: return "编辑"
-            case .split: return "分栏"
+            case .edit: return "编辑"
             }
         }
         var shortcut: KeyEquivalent {
             switch self {
             case .preview: return "1"
-            case .wysiwyg: return "2"
-            case .split: return "3"
+            case .edit: return "2"
             }
         }
-        /// 预览区（WKWebView）是否为主区域：查找在预览区进行
-        var showsPreviewOnly: Bool { self == .preview || self == .wysiwyg }
-        /// 渲染结果可直接编辑（编辑，以及分栏的右侧）
-        var isEditable: Bool { self == .wysiwyg || self == .split }
+        /// 只有预览区（WKWebView）：查找在预览区进行，否则在左侧源码中查找
+        var showsPreviewOnly: Bool { self == .preview }
+        /// 右侧渲染结果可直接编辑
+        var isEditable: Bool { self == .edit }
     }
 
     static let zoomKey = "zoom"
@@ -181,7 +179,7 @@ final class DocumentSession: NSObject, ObservableObject {
             // 重新渲染后旧 DOM 上的撤销记录已失效（左侧源码用自己的撤销管理器，不受影响）
             if self.mode.isEditable { self.webView.undoManager?.removeAllActions() }
             if self.findVisible, self.mode.showsPreviewOnly, case .success(let value) = result { self.applyFindInfo(value) }
-            if self.mode == .split { self.syncPreviewToEditor() }
+            if self.mode == .edit, !self.aligningEditor { self.syncPreviewToEditor() }
         }
     }
 
@@ -201,7 +199,7 @@ final class DocumentSession: NSObject, ObservableObject {
     // MARK: 模式与滚动同步
 
     private func modeDidChange(from old: Mode) {
-        // 进出可编辑状态要重新渲染；离开前先取回未发送的改动。编辑 ↔ 分栏 之间不重新渲染，保留右侧光标和滚动位置
+        // 进出编辑要重新渲染；离开前先取回未发送的改动
         if old.isEditable, isLoaded {
             webView.callAsyncJavaScript("return MarkPeak.flushEdit()", arguments: [:], in: nil, in: .page) { [weak self] result in
                 guard let self else { return }
@@ -212,39 +210,40 @@ final class DocumentSession: NSObject, ObservableObject {
             rerender()
         }
         if !mode.isEditable { formatState = FormatState() }
+        // 进入编辑：左侧源码布局完成后对齐到右侧当前阅读位置，在此之前不让左侧带动右侧滚动
+        if mode == .edit { aligningEditor = true }
         if findVisible, old.showsPreviewOnly != mode.showsPreviewOnly {
             clearFindHighlights(inPreview: old.showsPreviewOnly, select: false)
             performFind(keep: false)
         }
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
+            if self.mode == .edit { self.alignEditorToPreview() }
             if self.findVisible { return }
             switch self.mode {
-            case .preview, .wysiwyg:
+            case .preview:
                 self.webView.window?.makeFirstResponder(self.webView)
-            case .split where old == .wysiwyg:
-                // 从编辑展开源码：继续在右侧编辑，左侧源码滚到右侧当前位置
-                self.webView.window?.makeFirstResponder(self.webView)
-                self.syncEditorToPreview()
-            case .split:
+            case .edit:
                 if let editor = self.editor { editor.window?.makeFirstResponder(editor) }
-                self.syncPreviewToEditor()
             }
         }
     }
 
-    /// 展开 / 收起分栏左侧的源码
-    func toggleSource() {
-        mode = mode == .split ? .wysiwyg : .split
-    }
+    var editorScrollToLine: ((Double) -> Void)?
+    /// 进入编辑后左侧源码尚未对齐到右侧阅读位置
+    private(set) var aligningEditor = false
 
-    var editorScrollToLine: ((Int) -> Void)?
-
-    private func syncEditorToPreview() {
-        guard isLoaded else { return }
-        webView.callAsyncJavaScript("return MarkPeak.topLine()", arguments: [:], in: nil, in: .page) { [weak self] result in
-            guard let self, case .success(let value) = result, let line = value as? Int else { return }
-            self.editorScrollToLine?(line)
+    private func alignEditorToPreview() {
+        guard isLoaded else {
+            aligningEditor = false
+            return
+        }
+        webView.callAsyncJavaScript("return MarkPeak.anchor()", arguments: [:], in: nil, in: .page) { [weak self] result in
+            guard let self else { return }
+            if self.mode == .edit, case .success(let value) = result, let line = (value as? NSNumber)?.doubleValue {
+                self.editorScrollToLine?(line)
+            }
+            self.aligningEditor = false
         }
     }
 
@@ -260,7 +259,7 @@ final class DocumentSession: NSObject, ObservableObject {
         editorScrollSync?()
     }
 
-    // MARK: 查找（⌘F）：预览 / 所见即所得在渲染结果中查找，分栏在源码中查找
+    // MARK: 查找（⌘F）：预览在渲染结果中查找，编辑在左侧源码中查找
 
     func showFind() {
         findVisible = true
@@ -394,9 +393,9 @@ final class DocumentSession: NSObject, ObservableObject {
 
     // MARK: 所见即所得格式
 
-    /// 分栏中光标在左侧源码里：工具栏作用于源码
+    /// 编辑中光标在左侧源码里：工具栏作用于源码
     private var sourceFocused: Bool {
-        guard mode == .split, let editor, let window = editor.window else { return false }
+        guard mode == .edit, let editor, let window = editor.window else { return false }
         return window.firstResponder === editor
     }
 

@@ -154,6 +154,7 @@
       blocks = Array.from(root.querySelectorAll('[data-line]')).map((el) => ({ el, line: Number(el.dataset.line) }));
     }
     setEditable(raw);
+    restoreAnchor();
     if (find.q) runFind(find.q, true, false);
     return findInfo();
   }
@@ -1622,18 +1623,46 @@
     return text;
   }
 
-  // 视口顶部第一个块对应的源码行：分栏展开源码时让左侧滚到同一位置
-  function topLine() {
-    for (const el of $content().querySelectorAll('[data-line]')) {
-      if (el.getBoundingClientRect().bottom > 0) return Number(el.dataset.line) || 0;
+  // 视口顶部（留白 28px 处）对应的源码行，可带小数；在文档最顶部时为 -1。与 scrollToLine 互逆
+  function anchorLine() {
+    if (window.scrollY <= 0 || !blocks.length) return -1;
+    const y = window.scrollY + 28;
+    const top = (el) => el.getBoundingClientRect().top + window.scrollY;
+    let prev = null; let prevTop = 0;
+    for (const b of blocks) {
+      const t = top(b.el);
+      if (t <= y) { prev = b; prevTop = t; continue; }
+      if (!prev) return -1;
+      if (b.line > prev.line && t > prevTop) return prev.line + (b.line - prev.line) * Math.min(1, (y - prevTop) / (t - prevTop));
+      return prev.line;
     }
-    return 0;
+    return prev ? prev.line : -1;
   }
+
+  // 阅读位置锚点：宽度变化（切换预览 / 编辑、拖动分栏、缩放）和重新渲染后回到同一源码行，避免文字跳动
+  let anchor = -1;
+  let anchorWidth = window.innerWidth;
+  let anchorFrame = 0;
+  function restoreAnchor() {
+    anchorWidth = window.innerWidth;
+    scrollToLine(anchor, false);
+  }
+  window.addEventListener('scroll', () => {
+    if (anchorFrame) return;
+    anchorFrame = requestAnimationFrame(() => {
+      anchorFrame = 0;
+      // 宽度刚变化时的滚动来自重新排版，不更新锚点
+      if (window.innerWidth === anchorWidth) anchor = anchorLine();
+    });
+  }, { passive: true });
+  window.addEventListener('resize', () => {
+    if (window.innerWidth !== anchorWidth) restoreAnchor();
+  });
 
   window.MarkPeak = {
     render,
     scrollToLine,
-    topLine,
+    anchor: () => anchor,
     find: (q) => runFind(q, false, true),
     findStep: stepFind,
     findInfo,

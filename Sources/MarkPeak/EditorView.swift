@@ -130,17 +130,25 @@ struct EditorView: NSViewRepresentable {
             undo.removeAllActions()
         }
 
-        /// 滚动到源码第 line 行（从 0 开始）
-        func scroll(toLine line: Int) {
+        /// 滚动到源码第 line 行（从 0 开始，可带小数表示行内位置；负数为文档顶部）
+        func scroll(toLine line: Double) {
             guard let textView, let layout = textView.layoutManager, let container = textView.textContainer,
                   let scroll = textView.enclosingScrollView else { return }
             _ = self.line(at: 0)
             guard let starts = lineStarts else { return }
-            let index = starts[min(max(0, line), starts.count - 1)]
-            let glyphs = layout.glyphRange(forCharacterRange: NSRange(location: index, length: 0), actualCharacterRange: nil)
-            let rect = layout.boundingRect(forGlyphRange: NSRange(location: glyphs.location, length: 0), in: container)
+            func top(_ line: Int) -> CGFloat {
+                let index = starts[min(max(0, line), starts.count - 1)]
+                let glyphs = layout.glyphRange(forCharacterRange: NSRange(location: index, length: 0), actualCharacterRange: nil)
+                return layout.boundingRect(forGlyphRange: NSRange(location: glyphs.location, length: 0), in: container).minY
+            }
             let maxY = max(0, textView.bounds.height - scroll.contentView.bounds.height)
-            let y = min(maxY, max(0, rect.minY + textView.textContainerOrigin.y - 28))
+            var y: CGFloat = 0
+            if line >= 0 {
+                let base = Int(line)
+                var lineTop = top(base)
+                if base + 1 < starts.count { lineTop += (top(base + 1) - lineTop) * CGFloat(line - Double(base)) }
+                y = min(maxY, max(0, lineTop + textView.textContainerOrigin.y - 28))
+            }
             beginSuppressingSync()
             scroll.contentView.scroll(to: NSPoint(x: 0, y: y))
             scroll.reflectScrolledClipView(scroll.contentView)
@@ -171,7 +179,7 @@ struct EditorView: NSViewRepresentable {
         }
 
         @objc func boundsDidChange(_ note: Notification) {
-            guard parent.session.mode == .split, !syncScheduled, !suppressSync else { return }
+            guard parent.session.mode == .edit, !syncScheduled, !suppressSync else { return }
             syncScheduled = true
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
@@ -181,7 +189,7 @@ struct EditorView: NSViewRepresentable {
         }
 
         func syncPreview() {
-            guard let textView, let layout = textView.layoutManager, let container = textView.textContainer,
+            guard !parent.session.aligningEditor, let textView, let layout = textView.layoutManager, let container = textView.textContainer,
                   let scroll = textView.enclosingScrollView else { return }
             let visible = scroll.contentView.bounds
             let atEnd = visible.maxY >= textView.bounds.height - 2 && visible.minY > 0
