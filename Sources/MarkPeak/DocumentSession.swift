@@ -6,27 +6,29 @@ import WebKit
 /// 每个文档窗口一个会话：持有预览 WKWebView，负责渲染、复制、导出、打印。
 @MainActor
 final class DocumentSession: NSObject, ObservableObject {
+    /// 模式顺序即工具栏和「显示」菜单中的顺序。
+    /// wysiwyg 对用户显示为「编辑」（所见即所得）；Markdown 原文在「分栏」左侧编辑
     enum Mode: String, CaseIterable, Identifiable {
-        case preview, split, edit, wysiwyg
+        case preview, wysiwyg, split
         var id: String { rawValue }
         var title: String {
             switch self {
             case .preview: return "预览"
+            case .wysiwyg: return "编辑"
             case .split: return "分栏"
-            case .edit: return "编辑"
-            case .wysiwyg: return "所见即所得"
             }
         }
         var shortcut: KeyEquivalent {
             switch self {
             case .preview: return "1"
-            case .split: return "2"
-            case .edit: return "3"
-            case .wysiwyg: return "4"
+            case .wysiwyg: return "2"
+            case .split: return "3"
             }
         }
         /// 预览区（WKWebView）是否为主区域：查找在预览区进行
         var showsPreviewOnly: Bool { self == .preview || self == .wysiwyg }
+        /// 渲染结果可直接编辑（编辑，以及分栏的右侧）
+        var isEditable: Bool { self == .wysiwyg || self == .split }
     }
 
     static let zoomKey = "zoom"
@@ -99,6 +101,7 @@ final class DocumentSession: NSObject, ObservableObject {
     private var editorMatches: [NSRange] = []
     private var editorMatchIndex = -1
     private var editorFindWork: DispatchWorkItem?
+    private var flagsMonitor: Any?
 
     override init() {
         zoom = CGFloat(UserDefaults.standard.object(forKey: Self.zoomKey) as? Double ?? 1)
@@ -120,6 +123,26 @@ final class DocumentSession: NSObject, ObservableObject {
         if let templateURL {
             webView.loadFileURL(templateURL, allowingReadAccessTo: URL(fileURLWithPath: "/"))
         }
+        // 所见即所得中 ⌘ 点击打开链接：按下 / 松开 ⌘ 时立即刷新光标（WebKit 只在鼠标移动时更新光标）
+        flagsMonitor = NSEvent.addLocalMonitorForEvents(matching: .flagsChanged) { [weak self] event in
+            self?.refreshCursorForModifiers(event)
+            return event
+        }
+    }
+
+    deinit {
+        if let flagsMonitor { NSEvent.removeMonitor(flagsMonitor) }
+    }
+
+    private func refreshCursorForModifiers(_ event: NSEvent) {
+        guard mode.isEditable, let window = webView.window, event.window === window else { return }
+        let location = window.mouseLocationOutsideOfEventStream
+        guard webView.bounds.contains(webView.convert(location, from: nil)),
+              let move = NSEvent.mouseEvent(with: .mouseMoved, location: location, modifierFlags: event.modifierFlags,
+                                            timestamp: event.timestamp, windowNumber: window.windowNumber,
+                                            context: nil, eventNumber: 0, clickCount: 0, pressure: 0)
+        else { return }
+        webView.mouseMoved(with: move)
     }
 
     // MARK: 渲染
@@ -152,9 +175,11 @@ final class DocumentSession: NSObject, ObservableObject {
         lastRendered = source
         let base = fileURL?.deletingLastPathComponent().absoluteString ?? ""
         webView.callAsyncJavaScript("return MarkPeak.render(src, base, editable)",
-                                    arguments: ["src": source, "base": base, "editable": mode == .wysiwyg],
+                                    arguments: ["src": source, "base": base, "editable": mode.isEditable],
                                     in: nil, in: .page) { [weak self] result in
             guard let self else { return }
+            // 重新渲染后旧 DOM 上的撤销记录已失效（左侧源码用自己的撤销管理器，不受影响）
+            if self.mode.isEditable { self.webView.undoManager?.removeAllActions() }
             if self.findVisible, self.mode.showsPreviewOnly, case .success(let value) = result { self.applyFindInfo(value) }
             if self.mode == .split { self.syncPreviewToEditor() }
         }
@@ -176,16 +201,17 @@ final class DocumentSession: NSObject, ObservableObject {
     // MARK: 模式与滚动同步
 
     private func modeDidChange(from old: Mode) {
-        // 进出所见即所得都要重新渲染（切换可编辑状态）；离开前先取回未发送的改动
-        if old == .wysiwyg, isLoaded {
+        // 进出可编辑状态要重新渲染；离开前先取回未发送的改动。编辑 ↔ 分栏 之间不重新渲染，保留右侧光标和滚动位置
+        if old.isEditable, isLoaded {
             webView.callAsyncJavaScript("return MarkPeak.flushEdit()", arguments: [:], in: nil, in: .page) { [weak self] result in
                 guard let self else { return }
                 if case .success(let value) = result, let source = value as? String { self.applyEdit(source) }
-                self.rerender()
+                if !self.mode.isEditable { self.rerender() }
             }
-        } else if mode == .wysiwyg {
+        } else if mode.isEditable {
             rerender()
         }
+        if !mode.isEditable { formatState = FormatState() }
         if findVisible, old.showsPreviewOnly != mode.showsPreviewOnly {
             clearFindHighlights(inPreview: old.showsPreviewOnly, select: false)
             performFind(keep: false)
@@ -196,10 +222,29 @@ final class DocumentSession: NSObject, ObservableObject {
             switch self.mode {
             case .preview, .wysiwyg:
                 self.webView.window?.makeFirstResponder(self.webView)
-            case .split, .edit:
+            case .split where old == .wysiwyg:
+                // 从编辑展开源码：继续在右侧编辑，左侧源码滚到右侧当前位置
+                self.webView.window?.makeFirstResponder(self.webView)
+                self.syncEditorToPreview()
+            case .split:
                 if let editor = self.editor { editor.window?.makeFirstResponder(editor) }
-                if self.mode == .split { self.syncPreviewToEditor() }
+                self.syncPreviewToEditor()
             }
+        }
+    }
+
+    /// 展开 / 收起分栏左侧的源码
+    func toggleSource() {
+        mode = mode == .split ? .wysiwyg : .split
+    }
+
+    var editorScrollToLine: ((Int) -> Void)?
+
+    private func syncEditorToPreview() {
+        guard isLoaded else { return }
+        webView.callAsyncJavaScript("return MarkPeak.topLine()", arguments: [:], in: nil, in: .page) { [weak self] result in
+            guard let self, case .success(let value) = result, let line = value as? Int else { return }
+            self.editorScrollToLine?(line)
         }
     }
 
@@ -215,7 +260,7 @@ final class DocumentSession: NSObject, ObservableObject {
         editorScrollSync?()
     }
 
-    // MARK: 查找（⌘F）：预览 / 所见即所得在渲染结果中查找，分栏 / 编辑在源码中查找
+    // MARK: 查找（⌘F）：预览 / 所见即所得在渲染结果中查找，分栏在源码中查找
 
     func showFind() {
         findVisible = true
@@ -349,26 +394,53 @@ final class DocumentSession: NSObject, ObservableObject {
 
     // MARK: 所见即所得格式
 
+    /// 分栏中光标在左侧源码里：工具栏作用于源码
+    private var sourceFocused: Bool {
+        guard mode == .split, let editor, let window = editor.window else { return false }
+        return window.firstResponder === editor
+    }
+
     func format(_ command: String) {
-        guard mode == .wysiwyg, isLoaded else { return }
+        guard mode.isEditable, isLoaded else { return }
+        if sourceFocused, let editor {
+            SourceFormatter.apply(command, in: editor)
+            sourceSelectionDidChange()
+            return
+        }
         webView.window?.makeFirstResponder(webView)
         webView.callAsyncJavaScript("MarkPeak.format(cmd)", arguments: ["cmd": command], in: nil, in: .page, completionHandler: nil)
     }
 
-    // 与「编辑 › 撤销 / 重做」走同一个撤销管理器（窗口所属文档的）
+    /// 左侧源码的光标移动：更新工具栏高亮
+    func sourceSelectionDidChange() {
+        guard sourceFocused, let editor else { return }
+        let state = SourceFormatter.state(of: editor)
+        if state != formatState { formatState = state }
+    }
+
+    // 右侧与「编辑 › 撤销 / 重做」走同一个撤销管理器（窗口所属文档的）；左侧源码有自己的撤销管理器
     func undoEdit() {
+        if sourceFocused, let manager = editor?.undoManager {
+            if manager.canUndo { manager.undo() }
+            return
+        }
         webView.window?.makeFirstResponder(webView)
         if let manager = webView.undoManager, manager.canUndo { manager.undo() }
     }
 
     func redoEdit() {
+        if sourceFocused, let manager = editor?.undoManager {
+            if manager.canRedo { manager.redo() }
+            return
+        }
         webView.window?.makeFirstResponder(webView)
         if let manager = webView.undoManager, manager.canRedo { manager.redo() }
     }
 
     /// 插入本地图片：已保存的文档写相对路径，未保存的写绝对路径
     func insertImage() {
-        guard mode == .wysiwyg, isLoaded else { return }
+        guard mode.isEditable, isLoaded else { return }
+        let toSource = sourceFocused
         let panel = NSOpenPanel()
         panel.allowedContentTypes = [.image]
         panel.allowsMultipleSelection = true
@@ -376,8 +448,15 @@ final class DocumentSession: NSObject, ObservableObject {
         if let dir = fileURL?.deletingLastPathComponent() { panel.directoryURL = dir }
         let done: (NSApplication.ModalResponse) -> Void = { [weak self] response in
             guard let self, response == .OK else { return }
-            self.webView.window?.makeFirstResponder(self.webView)
             let dir = self.fileURL?.deletingLastPathComponent()
+            if toSource, let editor = self.editor {
+                editor.window?.makeFirstResponder(editor)
+                SourceFormatter.insertImages(panel.urls.map { url in
+                    (dir.map { Self.relativePath(of: url, from: $0) } ?? url.path, url.deletingPathExtension().lastPathComponent)
+                }, in: editor)
+                return
+            }
+            self.webView.window?.makeFirstResponder(self.webView)
             for url in panel.urls {
                 let src = dir.map { Self.relativePath(of: url, from: $0) } ?? url.path
                 let alt = url.deletingPathExtension().lastPathComponent
@@ -403,7 +482,19 @@ final class DocumentSession: NSObject, ObservableObject {
     }
 
     func editLink() {
-        guard mode == .wysiwyg, isLoaded else { return }
+        guard mode.isEditable, isLoaded else { return }
+        if sourceFocused, let editor {
+            let existing = SourceFormatter.link(in: editor)
+            prompt(title: existing == nil ? "插入链接" : "编辑链接", message: "输入链接地址（网址、相对路径或 #标题锚点）",
+                   value: existing?.href ?? "", placeholder: "https://",
+                   removeTitle: existing == nil ? nil : "移除链接") { [weak self, weak editor] url in
+                guard let self, let editor else { return }
+                editor.window?.makeFirstResponder(editor)
+                SourceFormatter.applyLink(url, in: editor)
+                self.sourceSelectionDidChange()
+            }
+            return
+        }
         webView.callAsyncJavaScript("return MarkPeak.linkInfo()", arguments: [:], in: nil, in: .page) { [weak self] result in
             guard let self, case .success(let value) = result, let info = value as? [String: Any] else { return }
             let hasLink = (info["hasLink"] as? Bool) ?? false
@@ -652,10 +743,11 @@ final class DocumentSession: NSObject, ObservableObject {
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(text, forType: .string)
         case "edited":
-            guard mode == .wysiwyg, let source = dict["markdown"] as? String else { return }
+            guard mode.isEditable, let source = dict["markdown"] as? String else { return }
             applyEdit(source)
         case "formatState":
-            if let state = dict["state"] as? [String: Any] { formatState = FormatState(state) }
+            guard !sourceFocused, let state = dict["state"] as? [String: Any] else { return }
+            formatState = FormatState(state)
         case "link":
             editLink()
         case "codeLang":

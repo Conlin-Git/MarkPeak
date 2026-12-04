@@ -107,7 +107,7 @@ struct MarkPeakCommands: Commands {
         }
 
         CommandMenu("格式") {
-            let enabled = session?.mode == .wysiwyg
+            let enabled = session?.mode.isEditable == true
             Group {
                 Button("正文") { session?.format("p") }
                     .keyboardShortcut("0", modifiers: [.command, .option])

@@ -57,6 +57,7 @@ struct EditorView: NSViewRepresentable {
                                                name: NSView.boundsDidChangeNotification, object: scroll.contentView)
         session.editor = textView
         session.editorScrollSync = { [weak coordinator] in coordinator?.syncPreview() }
+        session.editorScrollToLine = { [weak coordinator] line in coordinator?.scroll(toLine: line) }
         return scroll
     }
 
@@ -70,16 +71,9 @@ struct EditorView: NSViewRepresentable {
             coordinator.fontSize = size
             needsRestyle = true
         }
-        // 外部改动（撤销到文件、外部编辑器修改后重新载入）
+        // 外部改动（分栏右侧的可视化编辑、撤销到文件、外部编辑器修改后重新载入）
         if textView.string != text, !textView.hasMarkedText() {
-            let selection = textView.selectedRanges
-            textView.string = text
-            let length = (text as NSString).length
-            textView.selectedRanges = selection.map { value in
-                let r = value.rangeValue
-                let loc = min(r.location, length)
-                return NSValue(range: NSRange(location: loc, length: min(r.length, length - loc)))
-            }
+            coordinator.applyExternal(text)
             needsRestyle = true
         }
         if needsRestyle { coordinator.restyle() }
@@ -96,8 +90,68 @@ struct EditorView: NSViewRepresentable {
         var fontSize: CGFloat = 14
         private var lineStarts: [Int]?
         private var syncScheduled = false
+        /// 程序改动文字 / 滚动时不反向同步预览，避免打断右侧的编辑
+        private var suppressSync = false
+        /// 源码自己的撤销记录：与右侧可视化编辑（WebKit）分开，外部改动后清空，避免撤销到错位的位置
+        private let undo = UndoManager()
 
         init(_ parent: EditorView) { self.parent = parent }
+
+        func undoManager(for view: NSTextView) -> UndoManager? { undo }
+
+        func textViewDidChangeSelection(_ notification: Notification) {
+            parent.session.sourceSelectionDidChange()
+        }
+
+        /// 只替换变化的部分：保留滚动位置和选区
+        func applyExternal(_ text: String) {
+            guard let textView, let storage = textView.textStorage else { return }
+            let old = textView.string as NSString
+            let new = text as NSString
+            let common = min(old.length, new.length)
+            var prefix = 0
+            while prefix < common, old.character(at: prefix) == new.character(at: prefix) { prefix += 1 }
+            var suffix = 0
+            while suffix < common - prefix,
+                  old.character(at: old.length - 1 - suffix) == new.character(at: new.length - 1 - suffix) { suffix += 1 }
+            let range = NSRange(location: prefix, length: old.length - prefix - suffix)
+            let replacement = new.substring(with: NSRange(location: prefix, length: new.length - prefix - suffix))
+            let delta = new.length - old.length
+            let selection = textView.selectedRanges.map { $0.rangeValue }
+            beginSuppressingSync()
+            storage.replaceCharacters(in: range, with: replacement)
+            textView.selectedRanges = selection.map { r in
+                var loc = r.location
+                if loc >= NSMaxRange(range) { loc += delta } else if loc > range.location { loc = range.location }
+                loc = min(max(0, loc), new.length)
+                return NSValue(range: NSRange(location: loc, length: min(r.length, new.length - loc)))
+            }
+            lineStarts = nil
+            undo.removeAllActions()
+        }
+
+        /// 滚动到源码第 line 行（从 0 开始）
+        func scroll(toLine line: Int) {
+            guard let textView, let layout = textView.layoutManager, let container = textView.textContainer,
+                  let scroll = textView.enclosingScrollView else { return }
+            _ = self.line(at: 0)
+            guard let starts = lineStarts else { return }
+            let index = starts[min(max(0, line), starts.count - 1)]
+            let glyphs = layout.glyphRange(forCharacterRange: NSRange(location: index, length: 0), actualCharacterRange: nil)
+            let rect = layout.boundingRect(forGlyphRange: NSRange(location: glyphs.location, length: 0), in: container)
+            let maxY = max(0, textView.bounds.height - scroll.contentView.bounds.height)
+            let y = min(maxY, max(0, rect.minY + textView.textContainerOrigin.y - 28))
+            beginSuppressingSync()
+            scroll.contentView.scroll(to: NSPoint(x: 0, y: y))
+            scroll.reflectScrolledClipView(scroll.contentView)
+        }
+
+        private func beginSuppressingSync() {
+            suppressSync = true
+            DispatchQueue.main.async { [weak self] in
+                DispatchQueue.main.async { self?.suppressSync = false }
+            }
+        }
 
         func textDidChange(_ notification: Notification) {
             guard let textView else { return }
@@ -117,11 +171,12 @@ struct EditorView: NSViewRepresentable {
         }
 
         @objc func boundsDidChange(_ note: Notification) {
-            guard parent.session.mode == .split, !syncScheduled else { return }
+            guard parent.session.mode == .split, !syncScheduled, !suppressSync else { return }
             syncScheduled = true
             DispatchQueue.main.async { [weak self] in
-                self?.syncScheduled = false
-                self?.syncPreview()
+                guard let self else { return }
+                self.syncScheduled = false
+                if !self.suppressSync { self.syncPreview() }
             }
         }
 

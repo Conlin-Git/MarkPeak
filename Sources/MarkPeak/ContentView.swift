@@ -13,7 +13,7 @@ struct ContentView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            if session.mode == .wysiwyg {
+            if session.mode.isEditable {
                 FormatBar(session: session)
                 Divider()
             }
@@ -23,7 +23,7 @@ struct ContentView: View {
         .overlay(alignment: .topTrailing) {
             if session.findVisible {
                 FindBar(session: session)
-                    .padding(.top, session.mode == .wysiwyg ? 52 : 10)
+                    .padding(.top, session.mode.isEditable ? 52 : 10)
                     .padding(.trailing, 18)
                     .transition(.move(edge: .top).combined(with: .opacity))
             }
@@ -49,7 +49,6 @@ struct ContentView: View {
             let width = geo.size.width
             let editorWidth: CGFloat = switch session.mode {
             case .preview, .wysiwyg: 0
-            case .edit: width
             case .split: (width * splitFraction).rounded()
             }
             HStack(spacing: 0) {
@@ -61,9 +60,7 @@ struct ContentView: View {
                     SplitDivider(fraction: $splitFraction, totalWidth: width)
                 }
                 PreviewView(session: session)
-                    .frame(width: max(0, width - editorWidth - (session.mode == .split ? 1 : 0)))
-                    .opacity(session.mode == .edit ? 0 : 1)
-                    .allowsHitTesting(session.mode != .edit)
+                    .frame(width: max(0, width - editorWidth - (session.mode == .split ? SplitDivider.width : 0)))
             }
         }
     }
@@ -77,8 +74,9 @@ struct ContentView: View {
                 }
             }
             .pickerStyle(.segmented)
-            .frame(width: 290)
-            .help("预览 ⌘1 · 分栏 ⌘2 · 编辑（Markdown 源码）⌘3 · 所见即所得 ⌘4")
+            .frame(width: 186)
+            .pointingHandCursor()
+            .help("预览（只读）⌘1 · 编辑（所见即所得）⌘2 · 分栏（左侧 Markdown 源码，右侧预览）⌘3")
         }
         ToolbarItemGroup(placement: .primaryAction) {
             Button {
@@ -86,6 +84,7 @@ struct ContentView: View {
             } label: {
                 Label("切换外观", systemImage: colorScheme == .dark ? "sun.max" : "moon")
             }
+            .pointingHandCursor()
             .help(colorScheme == .dark ? "切换为浅色" : "切换为深色")
 
             Button {
@@ -93,6 +92,7 @@ struct ContentView: View {
             } label: {
                 Label("复制为富文本", systemImage: "doc.on.doc")
             }
+            .pointingHandCursor()
             .help("复制为富文本（⇧⌘C）：有选中内容时只复制选中部分")
 
             Menu {
@@ -103,6 +103,7 @@ struct ContentView: View {
             } label: {
                 Label("导出", systemImage: "square.and.arrow.up")
             }
+            .pointingHandCursor()
             .accessibilityLabel("导出")
             .help("导出 PDF / HTML")
         }
@@ -124,38 +125,45 @@ struct ContentView: View {
     }
 }
 
-/// 分栏拖动条
+/// 分栏拖动条：悬停 / 拖动时显示左右箭头并高亮。
+/// 拖动区域占用自己的布局宽度：盖在编辑区 / 预览区（原生视图）上方的部分收不到鼠标事件
 private struct SplitDivider: View {
+    static let width: CGFloat = 7
     @Binding var fraction: Double
     let totalWidth: CGFloat
     @State private var hovering = false
     @State private var dragStart: Double?
 
     var body: some View {
-        Rectangle()
-            .fill(Color(nsColor: .markpeakDivider))
-            .frame(width: 1)
-            .overlay(
-                Color.clear
-                    .frame(width: 9)
-                    .contentShape(Rectangle())
-                    .onHover { inside in
-                        guard inside != hovering else { return }
-                        hovering = inside
-                        if inside { NSCursor.resizeLeftRight.push() } else { NSCursor.pop() }
-                    }
-                    .gesture(
-                        DragGesture(minimumDistance: 0, coordinateSpace: .global)
-                            .onChanged { value in
-                                guard totalWidth > 0 else { return }
-                                if dragStart == nil { dragStart = fraction }
-                                let next = ((dragStart ?? fraction) * totalWidth + value.translation.width) / totalWidth
-                                fraction = min(0.78, max(0.22, next))
-                            }
-                            .onEnded { _ in dragStart = nil }
-                    )
-            )
-            .onDisappear { if hovering { NSCursor.pop() } }
+        let active = hovering || dragStart != nil
+        ZStack {
+            Color(nsColor: .markpeakPaper)
+            Rectangle()
+                .fill(Color(nsColor: .markpeakDivider))
+                .frame(width: 1)
+            Rectangle()
+                .fill(Color.accentColor.opacity(dragStart != nil ? 0.8 : 0.45))
+                .frame(width: 3)
+                .opacity(active ? 1 : 0)
+                .animation(.easeOut(duration: 0.12), value: active)
+        }
+        .frame(width: Self.width)
+        .contentShape(Rectangle())
+        .cursor(.resizeLeftRight, hovering: $hovering, held: dragStart != nil)
+        .gesture(
+            DragGesture(minimumDistance: 0, coordinateSpace: .global)
+                .onChanged { value in
+                    NSCursor.resizeLeftRight.set()
+                    guard totalWidth > 0 else { return }
+                    if dragStart == nil { dragStart = fraction }
+                    let next = ((dragStart ?? fraction) * totalWidth + value.translation.width) / totalWidth
+                    fraction = min(0.78, max(0.22, next))
+                }
+                .onEnded { _ in
+                    dragStart = nil
+                    if !hovering { NSCursor.arrow.set() }
+                }
+        )
     }
 }
 
@@ -192,12 +200,15 @@ private struct FindBar: View {
                 .frame(minWidth: 46)
             Button(action: session.findPrevious) { Image(systemName: "chevron.up") }
                 .help("上一个（⇧⌘G）")
+                .pointingHandCursor()
                 .disabled(session.findCount == 0)
             Button(action: session.findNext) { Image(systemName: "chevron.down") }
                 .help("下一个（⌘G）")
+                .pointingHandCursor()
                 .disabled(session.findCount == 0)
             Button(action: session.hideFind) { Image(systemName: "xmark") }
                 .help("关闭（Esc）")
+                .pointingHandCursor()
         }
         .buttonStyle(.borderless)
         .padding(.leading, 6)
@@ -313,6 +324,7 @@ private struct FormatBar: View {
                 .fixedSize()
                 .padding(.horizontal, 6)
                 .help("段落样式：正文 ⌥⌘0 · 标题 ⌥⌘1–6")
+                .pointingHandCursor()
                 .disabled(inCode)
                 separator
 
@@ -350,9 +362,13 @@ private struct FormatBar: View {
                 .fixedSize()
                 .padding(.horizontal, 6)
                 .help(state.table ? "表格：插入 / 删除行和列（Tab 切换单元格）" : "插入表格")
+                .pointingHandCursor()
                 .disabled(inCode)
                 tool("minus", "分割线", disabled: inCode) { session.format("hr") }
                 tool("photo", "插入图片…") { session.insertImage() }
+                separator
+                tool("sidebar.left", session.mode == .split ? "收起左侧源码（⌘2）" : "展开左侧源码（⌘3）",
+                     active: session.mode == .split) { session.toggleSource() }
             }
             .padding(.horizontal, 12)
         }
@@ -410,7 +426,57 @@ private struct FormatButtonStyle: ButtonStyle {
                               : hovering && isEnabled ? Color.primary.opacity(0.06) : Color.clear)
                 )
                 .contentShape(Rectangle())
-                .onHover { hovering = $0 }
+                .cursor(.pointingHand, hovering: $hovering)
         }
+    }
+}
+
+extension View {
+    /// 可点击控件：悬停时显示手型光标（禁用时不显示）
+    func pointingHandCursor() -> some View {
+        modifier(HoverCursor(cursor: .pointingHand, hovering: nil, held: false))
+    }
+
+    /// 悬停时显示指定光标；held 为 true 时（如拖动中）离开区域也保持
+    func cursor(_ cursor: NSCursor, hovering: Binding<Bool>? = nil, held: Bool = false) -> some View {
+        modifier(HoverCursor(cursor: cursor, hovering: hovering, held: held))
+    }
+}
+
+/// 用 onContinuousHover 在每次移动时设置光标：
+/// 盖在 WKWebView / NSTextView 上方时，它们会按自己的区域重设光标，只在进入时设置一次会被覆盖
+private struct HoverCursor: ViewModifier {
+    let cursor: NSCursor
+    let hovering: Binding<Bool>?
+    let held: Bool
+    @Environment(\.isEnabled) private var isEnabled
+    @State private var inside = false
+
+    func body(content: Content) -> some View {
+        content
+            .onContinuousHover { phase in
+                switch phase {
+                case .active:
+                    if !inside { setInside(true) }
+                    if isEnabled { cursor.set() }
+                case .ended:
+                    setInside(false)
+                    if !held { NSCursor.arrow.set() }
+                }
+            }
+            .onChange(of: isEnabled) { _, enabled in
+                guard inside else { return }
+                (enabled ? cursor : NSCursor.arrow).set()
+            }
+            .onDisappear {
+                if inside { NSCursor.arrow.set() }
+                setInside(false)
+            }
+    }
+
+    private func setInside(_ value: Bool) {
+        guard inside != value else { return }
+        inside = value
+        hovering?.wrappedValue = value
     }
 }

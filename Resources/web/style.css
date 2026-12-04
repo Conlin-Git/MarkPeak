@@ -144,6 +144,7 @@ body {
   border: 1px solid var(--border); background: var(--bg); transition: opacity .15s;
 }
 .markpeak .code-block:hover .code-copy { opacity: 1; }
+.markpeak .code-copy:hover { color: var(--fg); border-color: var(--muted); }
 .markpeak .code-block:hover .code-lang { opacity: 0; }
 
 .markpeak .table-wrap { overflow-x: auto; margin: 0 0 1.35em; }
@@ -171,6 +172,7 @@ body {
 .mp-editing .markpeak .task-item input { cursor: pointer; }
 .mp-editing .markpeak .mp-raw { outline: 1px dashed var(--border); outline-offset: 4px; border-radius: 4px; }
 .mp-editing .markpeak a { cursor: text; }
+.mp-editing.mp-meta .markpeak a[href] { cursor: pointer; }
 
 .mp-toolbar {
   position: absolute; z-index: 10; display: none; align-items: center; gap: 1px;
@@ -183,7 +185,7 @@ body {
 .mp-toolbar.show { display: flex; }
 .mp-toolbar .mp-tool {
   appearance: none; -webkit-appearance: none; border: 0; background: none; color: var(--fg);
-  font: inherit; padding: 6px 8px; border-radius: 6px; cursor: default;
+  font: inherit; padding: 6px 8px; border-radius: 6px; cursor: pointer;
 }
 .mp-toolbar .mp-tool:hover { background: var(--toolbar-hover); }
 .mp-toolbar .mp-tool-bold { font-weight: 800; }

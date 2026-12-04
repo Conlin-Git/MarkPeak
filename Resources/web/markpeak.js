@@ -195,6 +195,13 @@
     }
   });
 
+  // 所见即所得中按住 ⌘ 时链接可点击打开：标记 mp-meta 让链接显示手型光标
+  const setMeta = (on) => { if (document.body.classList.contains('mp-meta') !== on) document.body.classList.toggle('mp-meta', on); };
+  document.addEventListener('keydown', (e) => setMeta(e.metaKey));
+  document.addEventListener('keyup', (e) => setMeta(e.metaKey));
+  document.addEventListener('mousemove', (e) => setMeta(e.metaKey));
+  window.addEventListener('blur', () => setMeta(false));
+
   // ---------- 查找：在渲染结果中高亮全部匹配，当前项另色 ----------
   const find = { q: '', hits: [], ranges: [], cur: -1 };
   const FIND_SKIP = '.code-copy, .code-lang, style, script';
@@ -1615,9 +1622,18 @@
     return text;
   }
 
+  // 视口顶部第一个块对应的源码行：分栏展开源码时让左侧滚到同一位置
+  function topLine() {
+    for (const el of $content().querySelectorAll('[data-line]')) {
+      if (el.getBoundingClientRect().bottom > 0) return Number(el.dataset.line) || 0;
+    }
+    return 0;
+  }
+
   window.MarkPeak = {
     render,
     scrollToLine,
+    topLine,
     find: (q) => runFind(q, false, true),
     findStep: stepFind,
     findInfo,
