@@ -144,6 +144,9 @@ body {
   border: 1px solid var(--border); background: var(--bg); transition: opacity .15s;
 }
 .markpeak .code-block:hover .code-copy { opacity: 1; }
+.markpeak .code-copy.copied { font-size: 0; }
+.markpeak .code-copy.copied::after { content: "已复制"; font-size: 11px; }
+.mp-editing .markpeak .code-copy { display: none; }
 .markpeak .code-copy:hover { color: var(--fg); border-color: var(--muted); }
 .markpeak .code-block:hover .code-lang { opacity: 0; }
 
@@ -227,4 +230,20 @@ body {
   .markpeak mark.mp-find { background: none !important; color: inherit !important; box-shadow: none !important; }
   .markpeak h1, .markpeak h2, .markpeak h3, .markpeak h4 { break-after: avoid; }
   .markpeak pre, .markpeak table, .markpeak img, .markpeak blockquote { break-inside: avoid; }
+}
+
+/* 编辑时滚动指示器覆盖在纸面上，系统常显滚动条也不会挤压正文。 */
+html:has(> body.mp-editing) { scrollbar-width: none; }
+html:has(> body.mp-editing)::-webkit-scrollbar { display: none; }
+#edit-scroll-thumb { display: none; }
+@media screen {
+  .mp-editing #edit-scroll-thumb:not([hidden]) {
+    display: block; position: fixed; z-index: 9; top: 0; right: 0; width: 12px;
+    user-select: none; -webkit-user-select: none; touch-action: none;
+  }
+  #edit-scroll-thumb::before {
+    content: ""; position: absolute; inset: 2px 2px 2px auto; width: 4px;
+    border-radius: 4px; background: var(--muted); opacity: .45;
+  }
+  #edit-scroll-thumb:hover::before, #edit-scroll-thumb:active::before { opacity: .8; }
 }

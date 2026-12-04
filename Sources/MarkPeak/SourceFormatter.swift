@@ -128,11 +128,17 @@ enum SourceFormatter {
                 select: NSRange(location: selection.location + 1, length: (label as NSString).length))
     }
 
-    /// 在光标处插入图片
-    static func insertImages(_ images: [(src: String, alt: String)], in textView: NSTextView) {
-        guard !images.isEmpty else { return }
-        let markdown = images.map { "![\($0.alt.replacingOccurrences(of: "]", with: ""))](\(destination($0.src)))" }
-            .joined(separator: "\n")
+    /// 图片是行内节点。保持在同一行，才能保留标题、列表和表格的结构。
+    static func imageMarkdown(path: String, alt: String) -> String {
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "/-._~"))
+        let destination = path.addingPercentEncoding(withAllowedCharacters: allowed)!
+        let special = CharacterSet(charactersIn: #"[]\|&*_`~<>!"#).union(.controlCharacters)
+        let label = alt.unicodeScalars.map { special.contains($0) ? "&#\($0.value);" : String($0) }.joined()
+        return "![\(label)](\(destination))"
+    }
+
+    static func insertImages(_ markdown: String, in textView: NSTextView) {
+        guard !markdown.isEmpty else { return }
         let selection = textView.selectedRange()
         replace(textView, selection, with: markdown,
                 select: NSRange(location: selection.location + (markdown as NSString).length, length: 0))

@@ -23,8 +23,6 @@ final class DocumentSession: NSObject, ObservableObject {
             case .edit: return "2"
             }
         }
-        /// 只有预览区（WKWebView）：查找在预览区进行，否则在左侧源码中查找
-        var showsPreviewOnly: Bool { self == .preview }
         /// 右侧渲染结果可直接编辑
         var isEditable: Bool { self == .edit }
     }
@@ -34,6 +32,9 @@ final class DocumentSession: NSObject, ObservableObject {
     @Published var mode: Mode = .preview {
         didSet { if mode != oldValue { modeDidChange(from: oldValue) } }
     }
+    @Published private(set) var sourcePaneOpen = true
+    var sourceVisible: Bool { mode.isEditable && sourcePaneOpen }
+
     @Published private(set) var toast: String?
     @Published private(set) var zoom: CGFloat
 
@@ -92,6 +93,8 @@ final class DocumentSession: NSObject, ObservableObject {
 
     private var markdown = ""
     private var lastRendered: String?
+    private var renderRevision = 0
+    private var layoutRevision = 0
     private var isLoaded = false
     private var renderWork: DispatchWorkItem?
     private var toastToken = 0
@@ -171,15 +174,17 @@ final class DocumentSession: NSObject, ObservableObject {
     private func flushRender() {
         let source = markdown
         lastRendered = source
+        renderRevision += 1
+        let revision = renderRevision
         let base = fileURL?.deletingLastPathComponent().absoluteString ?? ""
-        webView.callAsyncJavaScript("return MarkPeak.render(src, base, editable)",
-                                    arguments: ["src": source, "base": base, "editable": mode.isEditable],
+        webView.callAsyncJavaScript("return MarkPeak.render(src, base, editable, revision)",
+                                    arguments: ["src": source, "base": base, "editable": mode.isEditable, "revision": revision],
                                     in: nil, in: .page) { [weak self] result in
-            guard let self else { return }
+            guard let self, self.renderRevision == revision else { return }
             // 重新渲染后旧 DOM 上的撤销记录已失效（左侧源码用自己的撤销管理器，不受影响）
             if self.mode.isEditable { self.webView.undoManager?.removeAllActions() }
-            if self.findVisible, self.mode.showsPreviewOnly, case .success(let value) = result { self.applyFindInfo(value) }
-            if self.mode == .edit, !self.aligningEditor { self.syncPreviewToEditor() }
+            if self.findVisible, !self.sourceVisible, case .success(let value) = result { self.applyFindInfo(value) }
+            if self.sourceVisible, !self.aligningEditor { self.syncPreviewToEditor() }
         }
     }
 
@@ -191,40 +196,55 @@ final class DocumentSession: NSObject, ObservableObject {
         onEdit?(source)
     }
 
-    private func rerender() {
-        lastRendered = nil
-        scheduleRender(immediately: true)
-    }
-
     // MARK: 模式与滚动同步
 
     private func modeDidChange(from old: Mode) {
-        // 进出编辑要重新渲染；离开前先取回未发送的改动
-        if old.isEditable, isLoaded {
-            webView.callAsyncJavaScript("return MarkPeak.flushEdit()", arguments: [:], in: nil, in: .page) { [weak self] result in
-                guard let self else { return }
-                if case .success(let value) = result, let source = value as? String { self.applyEdit(source) }
-                if !self.mode.isEditable { self.rerender() }
+        if isLoaded {
+            if markdown != lastRendered {
+                scheduleRender(immediately: true)
+            } else {
+                let revision = renderRevision
+                webView.callAsyncJavaScript("return MarkPeak.setMode(editable)", arguments: ["editable": mode.isEditable],
+                                            in: nil, in: .page) { [weak self] result in
+                    guard let self, self.renderRevision == revision, case .success(let value) = result,
+                          let info = value as? [String: Any] else { return }
+                    if info["rebuilt"] as? Bool == true { self.webView.undoManager?.removeAllActions() }
+                    self.applyFindInfo(info)
+                }
             }
-        } else if mode.isEditable {
-            rerender()
         }
         if !mode.isEditable { formatState = FormatState() }
-        // 进入编辑：左侧源码布局完成后对齐到右侧当前阅读位置，在此之前不让左侧带动右侧滚动
-        if mode == .edit { aligningEditor = true }
-        if findVisible, old.showsPreviewOnly != mode.showsPreviewOnly {
-            clearFindHighlights(inPreview: old.showsPreviewOnly, select: false)
+        updateEditorLayout(previouslyShowingSource: old.isEditable && sourcePaneOpen)
+    }
+
+    func toggleSourcePane() {
+        guard mode.isEditable else { return }
+        let wasVisible = sourceVisible
+        sourcePaneOpen.toggle()
+        updateEditorLayout(previouslyShowingSource: wasVisible)
+    }
+
+    private func updateEditorLayout(previouslyShowingSource: Bool) {
+        layoutRevision += 1
+        let revision = layoutRevision
+        aligningEditor = sourceVisible
+        if findVisible, previouslyShowingSource != sourceVisible {
+            editorFindWork?.cancel()
+            clearFindHighlights(inPreview: !previouslyShowingSource, select: false)
             performFind(keep: false)
         }
         DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            if self.mode == .edit { self.alignEditorToPreview() }
-            if self.findVisible { return }
-            switch self.mode {
-            case .preview:
+            guard let self, self.layoutRevision == revision else { return }
+            if self.sourceVisible { self.alignEditorToPreview() }
+            guard !self.findVisible else { return }
+            if self.sourceVisible, let editor = self.editor {
+                editor.window?.makeFirstResponder(editor)
+                self.sourceSelectionDidChange()
+            } else {
                 self.webView.window?.makeFirstResponder(self.webView)
-            case .edit:
-                if let editor = self.editor { editor.window?.makeFirstResponder(editor) }
+                if self.mode.isEditable {
+                    self.webView.evaluateJavaScript("MarkPeak.focusEditor()")
+                }
             }
         }
     }
@@ -238,9 +258,10 @@ final class DocumentSession: NSObject, ObservableObject {
             aligningEditor = false
             return
         }
+        let revision = layoutRevision
         webView.callAsyncJavaScript("return MarkPeak.anchor()", arguments: [:], in: nil, in: .page) { [weak self] result in
-            guard let self else { return }
-            if self.mode == .edit, case .success(let value) = result, let line = (value as? NSNumber)?.doubleValue {
+            guard let self, self.layoutRevision == revision else { return }
+            if self.sourceVisible, case .success(let value) = result, let line = (value as? NSNumber)?.doubleValue {
                 self.editorScrollToLine?(line)
             }
             self.aligningEditor = false
@@ -270,10 +291,10 @@ final class DocumentSession: NSObject, ObservableObject {
     func hideFind() {
         guard findVisible else { return }
         findVisible = false
-        clearFindHighlights(inPreview: mode.showsPreviewOnly, select: true)
+        clearFindHighlights(inPreview: !sourceVisible, select: true)
         findCount = 0
         findIndex = 0
-        if mode.showsPreviewOnly {
+        if !sourceVisible {
             webView.window?.makeFirstResponder(webView)
         } else if let editor {
             editor.window?.makeFirstResponder(editor)
@@ -288,7 +309,7 @@ final class DocumentSession: NSObject, ObservableObject {
             showFind()
             return
         }
-        if mode.showsPreviewOnly {
+        if !sourceVisible {
             guard isLoaded else { return }
             webView.callAsyncJavaScript("return MarkPeak.findStep(d)", arguments: ["d": delta], in: nil, in: .page) { [weak self] result in
                 if case .success(let value) = result { self?.applyFindInfo(value) }
@@ -300,7 +321,7 @@ final class DocumentSession: NSObject, ObservableObject {
 
     private func performFind(keep: Bool) {
         guard findVisible else { return }
-        if mode.showsPreviewOnly {
+        if !sourceVisible {
             guard isLoaded else { return }
             let script = keep ? "return MarkPeak.findInfo().count ? MarkPeak.findInfo() : MarkPeak.find(q)" : "return MarkPeak.find(q)"
             webView.callAsyncJavaScript(script, arguments: ["q": findQuery], in: nil, in: .page) { [weak self] result in
@@ -312,7 +333,7 @@ final class DocumentSession: NSObject, ObservableObject {
     }
 
     private func applyFindInfo(_ value: Any?) {
-        guard let dict = value as? [String: Any] else { return }
+        guard findVisible, !sourceVisible, let dict = value as? [String: Any] else { return }
         findCount = (dict["count"] as? NSNumber)?.intValue ?? 0
         findIndex = (dict["index"] as? NSNumber)?.intValue ?? 0
     }
@@ -384,7 +405,7 @@ final class DocumentSession: NSObject, ObservableObject {
 
     /// 源码编辑后刷新匹配（防抖，不移动光标）
     func editorTextDidChange() {
-        guard findVisible, !mode.showsPreviewOnly else { return }
+        guard findVisible, sourceVisible else { return }
         editorFindWork?.cancel()
         let work = DispatchWorkItem { [weak self] in self?.searchEditor(reveal: false) }
         editorFindWork = work
@@ -395,7 +416,7 @@ final class DocumentSession: NSObject, ObservableObject {
 
     /// 编辑中光标在左侧源码里：工具栏作用于源码
     private var sourceFocused: Bool {
-        guard mode == .edit, let editor, let window = editor.window else { return false }
+        guard sourceVisible, let editor, let window = editor.window else { return false }
         return window.firstResponder === editor
     }
 
@@ -446,28 +467,34 @@ final class DocumentSession: NSObject, ObservableObject {
         panel.canChooseDirectories = false
         if let dir = fileURL?.deletingLastPathComponent() { panel.directoryURL = dir }
         let done: (NSApplication.ModalResponse) -> Void = { [weak self] response in
-            guard let self, response == .OK else { return }
+            guard let self, self.mode.isEditable, response == .OK else { return }
             let dir = self.fileURL?.deletingLastPathComponent()
+            let markdown = panel.urls.map { url in
+                let path = dir.map { Self.relativePath(of: url, from: $0) } ?? url.path
+                return SourceFormatter.imageMarkdown(path: path, alt: url.deletingPathExtension().lastPathComponent)
+            }.joined()
             if toSource, let editor = self.editor {
                 editor.window?.makeFirstResponder(editor)
-                SourceFormatter.insertImages(panel.urls.map { url in
-                    (dir.map { Self.relativePath(of: url, from: $0) } ?? url.path, url.deletingPathExtension().lastPathComponent)
-                }, in: editor)
-                return
-            }
-            self.webView.window?.makeFirstResponder(self.webView)
-            for url in panel.urls {
-                let src = dir.map { Self.relativePath(of: url, from: $0) } ?? url.path
-                let alt = url.deletingPathExtension().lastPathComponent
-                self.webView.callAsyncJavaScript("MarkPeak.insertImage(src, display, alt)",
-                                                 arguments: ["src": src, "display": url.absoluteString, "alt": alt],
+                SourceFormatter.insertImages(markdown, in: editor)
+            } else {
+                self.webView.window?.makeFirstResponder(self.webView)
+                self.webView.callAsyncJavaScript("MarkPeak.insertImages(markdown)", arguments: ["markdown": markdown],
                                                  in: nil, in: .page, completionHandler: nil)
             }
         }
-        if let window = webView.window {
-            panel.beginSheetModal(for: window, completionHandler: done)
+        let chooseImages = {
+            if let window = self.webView.window {
+                panel.beginSheetModal(for: window, completionHandler: done)
+            } else {
+                done(panel.runModal())
+            }
+        }
+        if toSource {
+            chooseImages()
         } else {
-            done(panel.runModal())
+            webView.evaluateJavaScript("MarkPeak.rememberImageSelection()") { _, error in
+                if error == nil, self.mode.isEditable { chooseImages() }
+            }
         }
     }
 
@@ -742,10 +769,11 @@ final class DocumentSession: NSObject, ObservableObject {
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(text, forType: .string)
         case "edited":
-            guard mode.isEditable, let source = dict["markdown"] as? String else { return }
+            guard dict["revision"] as? Int == renderRevision, markdown == lastRendered,
+                  let source = dict["markdown"] as? String else { return }
             applyEdit(source)
         case "formatState":
-            guard !sourceFocused, let state = dict["state"] as? [String: Any] else { return }
+            guard mode.isEditable, !sourceFocused, let state = dict["state"] as? [String: Any] else { return }
             formatState = FormatState(state)
         case "link":
             editLink()

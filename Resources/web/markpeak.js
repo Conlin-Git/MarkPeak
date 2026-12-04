@@ -24,6 +24,12 @@
     },
   });
 
+  // markdown-it 的图片说明会略过 text_special（转义字符和字符实体）。
+  const renderAlt = md.renderer.renderInlineAsText;
+  md.renderer.renderInlineAsText = function (tokens, options, env) {
+    return renderAlt.call(this, tokens.map((t) => t.type === 'text_special' ? { ...t, type: 'text' } : t), options, env);
+  };
+
   // 块级元素记录源码行号，用于编辑区与预览区滚动同步
   md.core.ruler.push('markpeak_source_lines', (state) => {
     const top = [];
@@ -89,8 +95,8 @@
     const attrs = editing && t.attrGet('data-end')
       ? ` data-line="${t.attrGet('data-line')}" data-end="${t.attrGet('data-end')}" data-next="${t.attrGet('data-next')}"`
       : (t.map ? ` data-line="${t.map[0]}"` : '');
-    const label = lang || editing ? `<span class="code-lang"${editing ? ' contenteditable="false"' : ''}>${escapeHtml(lang)}</span>` : '';
-    const copy = editing ? '' : '<button class="code-copy" type="button">复制</button>';
+    const label = `<span class="code-lang" contenteditable="false">${escapeHtml(lang)}</span>`;
+    const copy = '<button class="code-copy" type="button" title="复制这段代码" contenteditable="false">复制</button>';
     // fence 默认渲染会带上 token 的 attrs，这里清掉，只保留在外层
     const saved = t.attrs;
     t.attrs = null;
@@ -122,41 +128,82 @@
   let editable = false;
 
   function resolveURLs(root) {
-    if (!baseHref) return;
     for (const [sel, attr] of [['img[src]', 'src'], ['a[href]', 'href'], ['video[src]', 'src'], ['audio[src]', 'src'], ['source[src]', 'src'], ['video[poster]', 'poster']]) {
       for (const el of root.querySelectorAll(sel)) {
         const v = el.getAttribute(attr);
-        if (!isRelative(v)) continue;
+        if (!isRelative(v) || (!baseHref && !v.startsWith('/'))) continue;
         try {
-          const abs = new URL(v.startsWith('/') ? `file://${v}` : v, baseHref).href;
-          if (editable) el.setAttribute(`data-mp-${attr}`, v); // 保存时写回原始相对路径
+          const abs = new URL(v, baseHref || document.baseURI).href;
+          el.setAttribute(`data-mp-${attr}`, v); // 保存时写回原始相对路径
           el.setAttribute(attr, abs);
         } catch (_) { /* 保留原值 */ }
       }
     }
   }
 
-  function render(src, base, edit) {
-    baseHref = base || '';
-    editable = !!edit;
-    const raw = String(src || '');
-    const text = stripFrontMatter(raw);
-    const root = $content();
+  // 旧版插图可能把文件名中的 # 或 ? 写成 URL 片段或查询。仅在本地图加载失败后重试。
+  document.addEventListener('error', (event) => {
+    const img = event.target;
+    if (!(img instanceof HTMLImageElement) || !$content()?.contains(img)) return;
+    if (!img.src.startsWith('file:') || !/[?#]/.test(img.src)) return;
+    const original = img.getAttribute('data-mp-src') || img.getAttribute('src');
+    const path = original.replace(/[?#]/g, encodeURIComponent);
+    const retry = new URL(path, baseHref || document.baseURI);
+    if (retry.protocol !== 'file:' || retry.href === img.src) return;
+    img.setAttribute('data-mp-src', path);
+    img.src = retry.href;
+  }, true);
+
+  let markdown = '';
+  let renderRevision = 0;
+  let editedSinceRender = false;
+  let blank = false;
+  let editTail = null;
+  let taskBoxes = [];
+
+  function render(src, base, edit, revision) {
     stopObserving();
+    baseHref = base || '';
+    markdown = String(src || '');
+    renderRevision = revision;
+    editedSinceRender = false;
+    source = null;
+    editTail = null;
+    const text = stripFrontMatter(markdown);
+    blank = !text.trim();
+    const root = $content();
     find.hits = [];
     find.ranges = [];
-    if (!text.trim()) {
-      root.innerHTML = editable ? '<p><br></p>' : '<p class="empty-hint">空白文档 · 切换到「编辑」开始书写</p>';
-      blocks = [];
-    } else {
-      root.innerHTML = md.render(text, { editable });
-      resolveURLs(root);
-      blocks = Array.from(root.querySelectorAll('[data-line]')).map((el) => ({ el, line: Number(el.dataset.line) }));
-    }
-    setEditable(raw);
+    root.innerHTML = blank ? '' : md.render(text, { editable: true });
+    resolveURLs(root);
+    blocks = Array.from(root.querySelectorAll('[data-line]'), (el) => ({ el, line: Number(el.dataset.line) }));
+    taskBoxes = root.querySelectorAll('.task-item input[type="checkbox"]');
+    applyMode(!!edit);
     restoreAnchor();
     if (find.q) runFind(find.q, true, false);
     return findInfo();
+  }
+
+  function setMode(edit) {
+    if (editable === edit) return;
+    if (observer) {
+      const pending = observer.takeRecords();
+      if (pending.length) onMutations(pending);
+      if (emitTimer) {
+        clearTimeout(emitTimer);
+        emit();
+      }
+      stopObserving();
+    }
+    // 实际编辑后重建源码行映射，单纯切换模式则复用已高亮的 DOM。
+    const rebuilt = editedSinceRender;
+    if (rebuilt) {
+      render(markdown, baseHref, edit, renderRevision);
+    } else {
+      applyMode(edit);
+      if (blank && find.q) runFind(find.q, true, false);
+    }
+    return { rebuilt, ...findInfo() };
   }
 
   function scrollToLine(line, atEnd) {
@@ -175,14 +222,19 @@
     window.scrollTo(0, Math.max(0, y - 28));
   }
 
+  document.addEventListener('mouseover', (event) => {
+    const label = event.target.closest('.code-lang');
+    if (label) label.title = editable ? '更改代码块语言' : '';
+  });
+
   // 交互：代码块复制、页内锚点
   document.addEventListener('click', (e) => {
     const btn = e.target.closest('.code-copy');
     if (btn) {
       const code = btn.parentElement.querySelector('pre code');
       post({ type: 'copyText', text: code ? code.textContent : '' });
-      btn.textContent = '已复制';
-      setTimeout(() => { btn.textContent = '复制'; }, 1200);
+      btn.classList.add('copied');
+      setTimeout(() => btn.classList.remove('copied'), 1200);
       return;
     }
     if (editable) { onEditClick(e); return; }
@@ -344,17 +396,21 @@
 
   // ---------- 所见即所得：直接编辑渲染结果，按 Markdown 写回 ----------
   // 只支持 Markdown 能表达的格式；未改动的顶层块原样写回源码，只有改过的块重新生成 Markdown。
-  let source = { lines: [], prefix: [], trailingNewline: true };
+  let source = null;
   let dirty = new WeakSet();
+  const originalImageBlocks = new WeakMap();
   let observer = null;
   let emitTimer = 0;
   let codeLangTarget = null;
   let savedRange = null;
+  let imageRange = null;
   let activePre = null;
   const ctx = { table: false, paste: false };
   const exec = (cmd, value) => document.execCommand(cmd, false, value);
   // 查找高亮等界面改动不算编辑
   const quiet = (fn) => {
+    const pending = observer?.takeRecords();
+    if (pending?.length) onMutations(pending);
     const r = fn();
     if (observer) observer.takeRecords();
     return r;
@@ -399,32 +455,42 @@
     clearTimeout(emitTimer);
     emitTimer = 0;
     activePre = null;
+    imageRange = null;
     hideToolbar();
   }
 
-  function setEditable(raw) {
+  function applyMode(edit) {
+    editable = edit;
     const root = $content();
-    document.body.classList.toggle('mp-editing', editable);
-    if (!editable) {
+    document.body.classList.toggle('mp-editing', edit);
+    if (edit) scheduleThumb();
+    if (blank) root.innerHTML = edit ? '<p><br></p>' : '<p class="empty-hint">空白文档 · 切换到「编辑」开始书写</p>';
+    for (const box of taskBoxes) box.disabled = !edit;
+    if (!edit) {
       root.removeAttribute('contenteditable');
+      if (editTail) editTail.remove();
+      editTail = null;
       return;
     }
     root.setAttribute('contenteditable', 'true');
     root.setAttribute('spellcheck', 'false');
     exec('defaultParagraphSeparator', 'p');
     exec('styleWithCSS', false);
-    const lines = raw.split('\n');
-    let firstLine = lines.length;
-    for (const el of root.querySelectorAll('[data-next]')) firstLine = Math.min(firstLine, Number(el.dataset.line));
-    const prefix = lines.slice(0, firstLine);
-    while (prefix.length && !prefix[prefix.length - 1].trim()) prefix.pop();
-    source = { lines, prefix, trailingNewline: !raw || raw.endsWith('\n') };
-    dirty = new WeakSet();
-    for (const box of root.querySelectorAll('input[type="checkbox"]')) box.removeAttribute('disabled');
-    // 源码里写的行内 HTML（如 <span style>）保存时保留；编辑过程中浏览器生成的 span 则丢弃
-    for (const el of root.querySelectorAll('span, font')) if (!el.closest('pre')) el.setAttribute('data-mp-keep', '');
+    if (!source) {
+      const lines = markdown.split('\n');
+      let firstLine = lines.length;
+      for (const el of root.querySelectorAll('[data-next]')) firstLine = Math.min(firstLine, Number(el.dataset.line));
+      const prefix = lines.slice(0, firstLine);
+      while (prefix.length && !prefix[prefix.length - 1].trim()) prefix.pop();
+      source = { lines, prefix, trailingNewline: !markdown || markdown.endsWith('\n') };
+      dirty = new WeakSet();
+      for (const el of root.querySelectorAll('span, font')) if (!el.closest('pre')) el.setAttribute('data-mp-keep', '');
+    }
     const last = root.lastElementChild;
-    if (!last || !/^(P|H[1-6])$/.test(last.tagName)) root.appendChild(emptyP());
+    if (!last || !/^(P|H[1-6])$/.test(last.tagName)) {
+      editTail = emptyP();
+      root.appendChild(editTail);
+    }
     observer = new MutationObserver(onMutations);
     observer.observe(root, { subtree: true, childList: true, characterData: true, attributes: true, attributeFilter: ['checked'] });
     lastState = '';
@@ -441,6 +507,7 @@
       const top = topOf(r.target);
       if (top) dirty.add(top);
     }
+    editedSinceRender = true;
     scheduleEmit();
   }
 
@@ -451,15 +518,8 @@
 
   function emit() {
     emitTimer = 0;
-    post({ type: 'edited', markdown: serializeDoc() });
-  }
-
-  // 切出所见即所得前取最新内容；没有待发送的改动时返回 null
-  function flushEdit() {
-    if (!emitTimer) return null;
-    clearTimeout(emitTimer);
-    emitTimer = 0;
-    return serializeDoc();
+    markdown = serializeDoc();
+    post({ type: 'edited', markdown, revision: renderRevision });
   }
 
   // ----- DOM → Markdown -----
@@ -480,8 +540,13 @@
   function serializeDoc() {
     const used = new Set();
     const parts = blockUnits($content()).map((unit) => {
+      let text;
+      if (originalImageBlocks.has(unit.el) && dirty.has(unit.el)) {
+        text = unitMd(unit);
+        if (text === originalImageBlocks.get(unit.el)) dirty.delete(unit.el);
+      }
       const info = unit.el ? infoOf(unit.el, used) : null;
-      return { info, text: info ? '' : unitMd(unit) };
+      return { info, text: info ? '' : (text ?? unitMd(unit)) };
     });
     const out = source.prefix.slice();
     if (out.length) out.push('');
@@ -639,7 +704,7 @@
     const extra = Array.from(img.attributes).some((a) => !/^(src|alt|title|data-mp-.*)$/.test(a.name));
     if (extra && !ctx.paste) return rawTag(img);
     const src = img.getAttribute('data-mp-src') || img.getAttribute('src') || '';
-    const alt = (img.getAttribute('alt') || '').replace(/[[\]\\]/g, '\\$&');
+    const alt = (img.getAttribute('alt') || '').replace(/[[\]\\|&*_`~<>!\x00-\x1f]/g, (c) => `&#${c.charCodeAt(0)};`);
     return `![${alt}](${destMd(src)}${titleMd(img)})`;
   }
 
@@ -1264,21 +1329,78 @@
     caretAt(p, false);
   }
 
-  // 插入图片：src 为写进 Markdown 的路径，display 为页面里显示用的地址
-  function insertImage(src, display, alt) {
-    if (!editable) return;
-    const root = $content();
+  function rememberImageSelection() {
     const sel = window.getSelection();
-    if (!sel.rangeCount || !root.contains(sel.anchorNode)) caretAt(root.lastElementChild || root, true);
-    const img = document.createElement('img');
-    img.setAttribute('src', display || src);
-    if (display && display !== src) img.setAttribute('data-mp-src', src);
-    img.setAttribute('alt', alt || '');
-    const p = document.createElement('p');
-    p.appendChild(img);
-    const after = emptyP();
-    insertBlocks(p, after);
-    caretAt(after, false);
+    const range = sel.rangeCount && sel.getRangeAt(0);
+    imageRange = range && $content().contains(range.commonAncestorContainer) ? range.cloneRange() : null;
+  }
+
+  function selectRange(range) {
+    const sel = window.getSelection();
+    sel.removeAllRanges();
+    sel.addRange(range);
+  }
+
+  // 以选区所在元素作为编辑根，避免 WebKit 的 insertHTML 拆开引用、链接或给标题重复套用字号。
+  function insertInlineImages(root, range, html) {
+    const node = range.commonAncestorContainer;
+    const host = node.nodeType === 1 ? node : node.parentElement;
+    if (host === root) return exec('insertHTML', html);
+    const wasInline = getComputedStyle(host).display === 'inline';
+    const style = host.getAttribute('style');
+    const editableAttr = host.getAttribute('contenteditable');
+    root.contentEditable = 'false';
+    host.contentEditable = 'true';
+    // WebKit 会给行内编辑根补一个换行。
+    if (wasInline) host.style.display = 'block';
+    try {
+      host.focus({ preventScroll: true });
+      selectRange(range);
+      return exec('insertHTML', html);
+    } finally {
+      const sel = window.getSelection();
+      const caret = sel.rangeCount && sel.getRangeAt(0).cloneRange();
+      if (wasInline) {
+        if (style === null) host.removeAttribute('style'); else host.setAttribute('style', style);
+      }
+      if (editableAttr === null) host.removeAttribute('contenteditable'); else host.setAttribute('contenteditable', editableAttr);
+      root.contentEditable = 'true';
+      root.focus({ preventScroll: true });
+      if (caret) selectRange(caret);
+    }
+  }
+
+  function insertImages(markdown) {
+    if (!editable || !markdown) return;
+    const root = $content();
+    root.focus({ preventScroll: true });
+    const sel = window.getSelection();
+    if (imageRange && root.contains(imageRange.commonAncestorContainer)) {
+      selectRange(imageRange);
+    } else if (!sel.rangeCount || !root.contains(sel.anchorNode)) {
+      caretAt(root.lastElementChild || root, true);
+    }
+    imageRange = null;
+    const range = sel.getRangeAt(0);
+    const atom = selClosest('[contenteditable="false"]');
+    if (atom) {
+      range.setStartAfter(atom);
+      range.collapse(true);
+      selectRange(range);
+    }
+    // 撤销到原始块时复用对应源码，保留原来的粗体标记、表格空格等写法。
+    const top = topOf(range.commonAncestorContainer);
+    if (top?.nodeType === 1 && !dirty.has(top) && !originalImageBlocks.has(top)) {
+      originalImageBlocks.set(top, blockMd(top));
+    }
+    if (selClosest('pre, code')) {
+      exec('insertText', markdown);
+    } else {
+      const box = document.createElement('div');
+      box.innerHTML = md.renderInline(markdown);
+      resolveURLs(box);
+      insertInlineImages(root, range, box.innerHTML);
+    }
     reportState();
   }
 
@@ -1449,9 +1571,9 @@
 
   // ----- 选中文字时的浮动格式工具栏 -----
   const TOOLS = [
-    ['p', '正文', '正文 ⌥⌘0'], ['h1', 'H1', '标题 1 ⌥⌘1'], ['h2', 'H2', '标题 2 ⌥⌘2'], ['h3', 'H3', '标题 3 ⌥⌘3'], null,
-    ['bold', 'B', '粗体 ⌘B'], ['italic', 'I', '斜体 ⌘I'], ['strike', 'S', '删除线 ⇧⌘X'], ['code', '</>', '行内代码 ⌘E'], ['link', '链接', '链接 ⌘K'], null,
-    ['quote', '引用', '引用 ⇧⌘.'], ['ul', '• 列表', '无序列表 ⇧⌘8'], ['ol', '1. 列表', '有序列表 ⇧⌘7'], ['task', '☑ 任务', '任务列表 ⇧⌘9'], ['codeblock', '代码块', '代码块 ⌥⌘C'],
+    ['p', '正文', '设为正文 ⌥⌘0'], ['h1', 'H1', '设为标题 1 ⌥⌘1'], ['h2', 'H2', '设为标题 2 ⌥⌘2'], ['h3', 'H3', '设为标题 3 ⌥⌘3'], null,
+    ['bold', 'B', '切换粗体 ⌘B'], ['italic', 'I', '切换斜体 ⌘I'], ['strike', 'S', '切换删除线 ⇧⌘X'], ['code', '</>', '切换行内代码 ⌘E'], ['link', '链接', '编辑链接 ⌘K'], null,
+    ['quote', '引用', '切换引用 ⇧⌘.'], ['ul', '• 列表', '切换无序列表 ⇧⌘8'], ['ol', '1. 列表', '切换有序列表 ⇧⌘7'], ['task', '☑ 任务', '切换任务列表 ⇧⌘9'], ['codeblock', '代码块', '切换代码块 ⌥⌘C'],
   ];
   let toolbar = null;
   let mouseDown = false;
@@ -1472,6 +1594,7 @@
       b.dataset.cmd = t[0];
       b.textContent = t[1];
       b.title = t[2];
+      b.setAttribute('aria-label', t[2]);
       b.className = `mp-tool mp-tool-${t[0]}`;
       toolbar.appendChild(b);
     }
@@ -1639,6 +1762,43 @@
     return prev ? prev.line : -1;
   }
 
+  // 文档仍由 WebKit 原生滚动。滑块仅负责指示位置和鼠标拖动。
+  let thumbFrame = 0;
+  function scheduleThumb() {
+    if (!editable || thumbFrame) return;
+    thumbFrame = requestAnimationFrame(() => {
+      thumbFrame = 0;
+      const thumb = document.getElementById('edit-scroll-thumb');
+      const viewport = document.documentElement.clientHeight;
+      const height = document.documentElement.scrollHeight;
+      thumb.hidden = height <= viewport;
+      if (thumb.hidden) return;
+      const size = Math.min(viewport, Math.max(28, viewport * viewport / height));
+      const y = (viewport - size) * window.scrollY / (height - viewport);
+      thumb.style.height = `${size}px`;
+      thumb.style.transform = `translateY(${y}px)`;
+    });
+  }
+  document.addEventListener('DOMContentLoaded', () => {
+    const thumb = document.getElementById('edit-scroll-thumb');
+    let offset = 0;
+    thumb.addEventListener('pointerdown', (event) => {
+      if (event.button !== 0) return;
+      event.preventDefault();
+      offset = event.clientY - thumb.getBoundingClientRect().top;
+      thumb.setPointerCapture(event.pointerId);
+    });
+    thumb.addEventListener('pointermove', (event) => {
+      if (!thumb.hasPointerCapture(event.pointerId)) return;
+      const viewport = document.documentElement.clientHeight;
+      const travel = viewport - thumb.offsetHeight;
+      if (travel > 0) window.scrollTo(0, (event.clientY - offset) / travel * (document.documentElement.scrollHeight - viewport));
+    });
+    new ResizeObserver(scheduleThumb).observe(document.body);
+  });
+  window.addEventListener('scroll', scheduleThumb, { passive: true });
+  window.addEventListener('resize', scheduleThumb);
+
   // 阅读位置锚点：宽度变化（切换预览 / 编辑、拖动分栏、缩放）和重新渲染后回到同一源码行，避免文字跳动
   let anchor = -1;
   let anchorWidth = window.innerWidth;
@@ -1668,8 +1828,15 @@
     findInfo,
     closeFind,
     format,
-    insertImage,
-    flushEdit,
+    rememberImageSelection,
+    insertImages,
+    setMode,
+    focusEditor() {
+      if (!editable) return;
+      $content().focus({ preventScroll: true });
+      lastState = '';
+      reportState();
+    },
     linkInfo,
     applyLink,
     setCodeLang,

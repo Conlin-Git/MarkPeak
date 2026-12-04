@@ -39,8 +39,11 @@ struct EditorView: NSViewRepresentable {
         textView.selectedTextAttributes = [.backgroundColor: NSColor.dynamic(light: 0xDCDDF7, dark: 0x34366A)]
         textView.delegate = context.coordinator
 
-        let scroll = NSScrollView()
+        let scroll = SourceScrollView()
+        scroll.verticalScroller = SourceScroller()
         scroll.hasVerticalScroller = true
+        scroll.scrollerStyle = .overlay
+        scroll.verticalScroller?.controlSize = .mini
         scroll.autohidesScrollers = true
         scroll.borderType = .noBorder
         scroll.drawsBackground = true
@@ -179,7 +182,7 @@ struct EditorView: NSViewRepresentable {
         }
 
         @objc func boundsDidChange(_ note: Notification) {
-            guard parent.session.mode == .edit, !syncScheduled, !suppressSync else { return }
+            guard parent.session.sourceVisible, !syncScheduled, !suppressSync else { return }
             syncScheduled = true
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
@@ -189,7 +192,7 @@ struct EditorView: NSViewRepresentable {
         }
 
         func syncPreview() {
-            guard !parent.session.aligningEditor, let textView, let layout = textView.layoutManager, let container = textView.textContainer,
+            guard parent.session.sourceVisible, !parent.session.aligningEditor, let textView, let layout = textView.layoutManager, let container = textView.textContainer,
                   let scroll = textView.enclosingScrollView else { return }
             let visible = scroll.contentView.bounds
             let atEnd = visible.maxY >= textView.bounds.height - 2 && visible.minY > 0
@@ -222,6 +225,28 @@ struct EditorView: NSViewRepresentable {
             return lo
         }
     }
+}
+
+/// AppKit 会在视图加入窗口时重新应用系统滚动条偏好。
+private final class SourceScrollView: NSScrollView {
+    override var scrollerStyle: NSScroller.Style {
+        get { super.scrollerStyle }
+        set { super.scrollerStyle = .overlay }
+    }
+}
+
+private final class SourceScroller: NSScroller {
+    override class var isCompatibleWithOverlayScrollers: Bool { true }
+
+    override func drawKnob() {
+        let knob = rect(for: .knob)
+        guard knob.height > 0 else { return }
+        let bar = NSRect(x: bounds.maxX - 6, y: knob.minY, width: 4, height: knob.height)
+        NSColor.secondaryLabelColor.withAlphaComponent(0.45).setFill()
+        NSBezierPath(roundedRect: bar, xRadius: 2, yRadius: 2).fill()
+    }
+
+    override func drawKnobSlot(in slotRect: NSRect, highlight flag: Bool) {}
 }
 
 /// 正文栏最大宽度 760pt，窗口更宽时左右留白居中

@@ -47,20 +47,22 @@ struct ContentView: View {
     private var editorArea: some View {
         GeometryReader { geo in
             let width = geo.size.width
-            let editorWidth: CGFloat = switch session.mode {
-            case .preview: 0
-            case .edit: (width * splitFraction).rounded()
-            }
+            let paneWidth = (width * splitFraction).rounded()
+            let visibleWidth = session.sourceVisible ? paneWidth : 0
             HStack(spacing: 0) {
                 EditorView(text: $document.text, session: session)
-                    .frame(width: editorWidth)
-                    .opacity(editorWidth > 0 ? 1 : 0)
-                    .allowsHitTesting(editorWidth > 0)
-                if session.mode == .edit {
+                    // 隐藏时保留文本容器的实际宽度，避免 TextKit 以零宽度重新折行。
+                    .frame(width: paneWidth)
+                    .frame(width: visibleWidth, alignment: .leading)
+                    .clipped()
+                    .allowsHitTesting(session.sourceVisible)
+                    .accessibilityHidden(!session.sourceVisible)
+                if session.sourceVisible {
                     SplitDivider(fraction: $splitFraction, totalWidth: width)
+                        .help("拖动调整源码面板宽度")
                 }
                 PreviewView(session: session)
-                    .frame(width: max(0, width - editorWidth - (session.mode == .edit ? SplitDivider.width : 0)))
+                    .frame(maxWidth: .infinity)
             }
         }
     }
@@ -71,12 +73,13 @@ struct ContentView: View {
             Picker("模式", selection: $session.mode) {
                 ForEach(DocumentSession.Mode.allCases) { mode in
                     Text(mode.title).tag(mode)
+                        .help(mode.isEditable ? "编辑文档（⌘2）" : "只读预览（⌘1）")
                 }
             }
             .pickerStyle(.segmented)
             .frame(width: 124)
             .pointingHandCursor()
-            .help("预览（只读）⌘1 · 编辑（左侧 Markdown 源码，右侧所见即所得）⌘2")
+            .help("只读预览 ⌘1 · 编辑文档 ⌘2")
         }
         ToolbarItemGroup(placement: .primaryAction) {
             Button {
@@ -105,7 +108,7 @@ struct ContentView: View {
             }
             .pointingHandCursor()
             .accessibilityLabel("导出")
-            .help("导出 PDF / HTML")
+            .help("导出 PDF、HTML 或打印")
         }
     }
 
@@ -199,15 +202,15 @@ private struct FindBar: View {
                 .foregroundStyle(.secondary)
                 .frame(minWidth: 46)
             Button(action: session.findPrevious) { Image(systemName: "chevron.up") }
-                .help("上一个（⇧⌘G）")
+                .help("查找上一个匹配（⇧⌘G）")
                 .pointingHandCursor()
                 .disabled(session.findCount == 0)
             Button(action: session.findNext) { Image(systemName: "chevron.down") }
-                .help("下一个（⌘G）")
+                .help("查找下一个匹配（⌘G）")
                 .pointingHandCursor()
                 .disabled(session.findCount == 0)
             Button(action: session.hideFind) { Image(systemName: "xmark") }
-                .help("关闭（Esc）")
+                .help("关闭查找（Esc）")
                 .pointingHandCursor()
         }
         .buttonStyle(.borderless)
@@ -305,8 +308,12 @@ private struct FormatBar: View {
         let inCode = state.block == "pre"
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 2) {
-                tool("arrow.uturn.backward", "撤销（⌘Z）") { session.undoEdit() }
-                tool("arrow.uturn.forward", "重做（⇧⌘Z）") { session.redoEdit() }
+                tool("sidebar.left", session.sourcePaneOpen ? "收起源码面板" : "展开源码面板", active: session.sourcePaneOpen) {
+                    session.toggleSourcePane()
+                }
+                separator
+                tool("arrow.uturn.backward", "撤销上一步（⌘Z）") { session.undoEdit() }
+                tool("arrow.uturn.forward", "重做上一步（⇧⌘Z）") { session.redoEdit() }
                 separator
 
                 Menu {
@@ -328,18 +335,18 @@ private struct FormatBar: View {
                 .disabled(inCode)
                 separator
 
-                tool("bold", "粗体（⌘B）", active: state.bold, disabled: inCode) { session.format("bold") }
-                tool("italic", "斜体（⌘I）", active: state.italic, disabled: inCode) { session.format("italic") }
-                tool("strikethrough", "删除线（⇧⌘X）", active: state.strike, disabled: inCode) { session.format("strike") }
-                tool("chevron.left.forwardslash.chevron.right", "行内代码（⌘E）", active: state.code, disabled: inCode) { session.format("code") }
-                tool("link", "链接（⌘K）", active: state.link, disabled: inCode) { session.editLink() }
+                tool("bold", "切换粗体（⌘B）", active: state.bold, disabled: inCode) { session.format("bold") }
+                tool("italic", "切换斜体（⌘I）", active: state.italic, disabled: inCode) { session.format("italic") }
+                tool("strikethrough", "切换删除线（⇧⌘X）", active: state.strike, disabled: inCode) { session.format("strike") }
+                tool("chevron.left.forwardslash.chevron.right", "切换行内代码（⌘E）", active: state.code, disabled: inCode) { session.format("code") }
+                tool("link", "编辑链接（⌘K）", active: state.link, disabled: inCode) { session.editLink() }
                 separator
 
-                tool("list.bullet", "无序列表（⇧⌘8）", active: state.list == "ul", disabled: inCode) { session.format("ul") }
-                tool("list.number", "有序列表（⇧⌘7）", active: state.list == "ol", disabled: inCode) { session.format("ol") }
-                tool("checklist", "任务列表（⇧⌘9）", active: state.list == "task", disabled: inCode) { session.format("task") }
-                tool("text.quote", "引用（⇧⌘.）", active: state.quote, disabled: inCode) { session.format("quote") }
-                tool("curlybraces", "代码块（⌥⌘C）", active: inCode) { session.format("codeblock") }
+                tool("list.bullet", "切换无序列表（⇧⌘8）", active: state.list == "ul", disabled: inCode) { session.format("ul") }
+                tool("list.number", "切换有序列表（⇧⌘7）", active: state.list == "ol", disabled: inCode) { session.format("ol") }
+                tool("checklist", "切换任务列表（⇧⌘9）", active: state.list == "task", disabled: inCode) { session.format("task") }
+                tool("text.quote", "切换引用（⇧⌘.）", active: state.quote, disabled: inCode) { session.format("quote") }
+                tool("curlybraces", "切换代码块（⌥⌘C）", active: inCode) { session.format("codeblock") }
                 separator
 
                 Menu {
@@ -364,8 +371,8 @@ private struct FormatBar: View {
                 .help(state.table ? "表格：插入 / 删除行和列（Tab 切换单元格）" : "插入表格")
                 .pointingHandCursor()
                 .disabled(inCode)
-                tool("minus", "分割线", disabled: inCode) { session.format("hr") }
-                tool("photo", "插入图片…") { session.insertImage() }
+                tool("minus", "插入分割线", disabled: inCode) { session.format("hr") }
+                tool("photo", "从文件插入图片") { session.insertImage() }
             }
             .padding(.horizontal, 12)
         }
