@@ -12,10 +12,43 @@ struct ContentView: View {
     @State private var didAppear = false
 
     var body: some View {
+        VStack(spacing: 0) {
+            if session.mode == .wysiwyg {
+                FormatBar(session: session)
+                Divider()
+            }
+            editorArea
+        }
+        .background(Color(nsColor: .markpeakPaper))
+        .overlay(alignment: .topTrailing) {
+            if session.findVisible {
+                FindBar(session: session)
+                    .padding(.top, session.mode == .wysiwyg ? 52 : 10)
+                    .padding(.trailing, 18)
+                    .transition(.move(edge: .top).combined(with: .opacity))
+            }
+        }
+        .animation(.easeOut(duration: 0.15), value: session.findVisible)
+        .overlay(alignment: .bottom) { toastView }
+        .toolbar { toolbarContent }
+        .focusedSceneObject(session)
+        .onAppear {
+            guard !didAppear else { return }
+            didAppear = true
+            if document.text.isEmpty { session.mode = .wysiwyg }
+            let binding = $document
+            session.onEdit = { binding.wrappedValue.text = $0 }
+            session.attach(fileURL: fileURL, markdown: document.text)
+        }
+        .onChange(of: document.text) { _, newValue in session.update(markdown: newValue) }
+        .onChange(of: fileURL) { _, newValue in session.fileURL = newValue }
+    }
+
+    private var editorArea: some View {
         GeometryReader { geo in
             let width = geo.size.width
             let editorWidth: CGFloat = switch session.mode {
-            case .preview: 0
+            case .preview, .wysiwyg: 0
             case .edit: width
             case .split: (width * splitFraction).rounded()
             }
@@ -33,18 +66,6 @@ struct ContentView: View {
                     .allowsHitTesting(session.mode != .edit)
             }
         }
-        .background(Color(nsColor: .markpeakPaper))
-        .overlay(alignment: .bottom) { toastView }
-        .toolbar { toolbarContent }
-        .focusedSceneObject(session)
-        .onAppear {
-            guard !didAppear else { return }
-            didAppear = true
-            if document.text.isEmpty { session.mode = .edit }
-            session.attach(fileURL: fileURL, markdown: document.text)
-        }
-        .onChange(of: document.text) { _, newValue in session.update(markdown: newValue) }
-        .onChange(of: fileURL) { _, newValue in session.fileURL = newValue }
     }
 
     @ToolbarContentBuilder
@@ -56,8 +77,8 @@ struct ContentView: View {
                 }
             }
             .pickerStyle(.segmented)
-            .frame(width: 180)
-            .help("预览 ⌘1 · 分栏 ⌘2 · 编辑 ⌘3")
+            .frame(width: 290)
+            .help("预览 ⌘1 · 分栏 ⌘2 · 编辑（Markdown 源码）⌘3 · 所见即所得 ⌘4")
         }
         ToolbarItemGroup(placement: .primaryAction) {
             Button {
@@ -154,4 +175,242 @@ struct PreviewView: NSViewRepresentable {
     }
 
     func updateNSView(_ nsView: NSView, context: Context) {}
+}
+
+/// 查找条：⌘F 打开，↩ / ⌘G 下一个，⇧↩ / ⇧⌘G 上一个，Esc 关闭
+private struct FindBar: View {
+    @ObservedObject var session: DocumentSession
+
+    var body: some View {
+        HStack(spacing: 4) {
+            FindField(text: $session.findQuery, focusRequest: session.findFocusRequest,
+                      onNext: session.findNext, onPrevious: session.findPrevious, onClose: session.hideFind)
+                .frame(width: 210)
+            Text(status)
+                .font(.system(size: 11.5).monospacedDigit())
+                .foregroundStyle(.secondary)
+                .frame(minWidth: 46)
+            Button(action: session.findPrevious) { Image(systemName: "chevron.up") }
+                .help("上一个（⇧⌘G）")
+                .disabled(session.findCount == 0)
+            Button(action: session.findNext) { Image(systemName: "chevron.down") }
+                .help("下一个（⌘G）")
+                .disabled(session.findCount == 0)
+            Button(action: session.hideFind) { Image(systemName: "xmark") }
+                .help("关闭（Esc）")
+        }
+        .buttonStyle(.borderless)
+        .padding(.leading, 6)
+        .padding(.trailing, 10)
+        .padding(.vertical, 6)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10))
+        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Color.primary.opacity(0.1)))
+        .shadow(color: .black.opacity(0.12), radius: 10, y: 3)
+    }
+
+    private var status: String {
+        if session.findQuery.isEmpty { return "" }
+        if session.findCount == 0 { return "无结果" }
+        return "\(session.findIndex)/\(session.findCount)"
+    }
+}
+
+/// 搜索框：用 NSSearchField 以便处理 ↩ / ⇧↩ / Esc
+private struct FindField: NSViewRepresentable {
+    @Binding var text: String
+    let focusRequest: Int
+    let onNext: () -> Void
+    let onPrevious: () -> Void
+    let onClose: () -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+
+    func makeNSView(context: Context) -> NSSearchField {
+        let field = NSSearchField()
+        field.placeholderString = "查找"
+        field.sendsSearchStringImmediately = true
+        field.sendsWholeSearchString = false
+        field.delegate = context.coordinator
+        field.target = context.coordinator
+        field.action = #selector(Coordinator.changed(_:))
+        field.stringValue = text
+        return field
+    }
+
+    func updateNSView(_ field: NSSearchField, context: Context) {
+        context.coordinator.parent = self
+        if field.stringValue != text, (field.currentEditor() as? NSTextView)?.hasMarkedText() != true { field.stringValue = text }
+        if context.coordinator.focusRequest != focusRequest {
+            context.coordinator.focusRequest = focusRequest
+            DispatchQueue.main.async {
+                guard let window = field.window else { return }
+                window.makeFirstResponder(field)
+                field.currentEditor()?.selectAll(nil)
+            }
+        }
+    }
+
+    final class Coordinator: NSObject, NSSearchFieldDelegate {
+        var parent: FindField
+        var focusRequest = -1
+
+        init(_ parent: FindField) { self.parent = parent }
+
+        @objc func changed(_ sender: NSSearchField) {
+            if parent.text != sender.stringValue { parent.text = sender.stringValue }
+        }
+
+        func controlTextDidChange(_ note: Notification) {
+            guard let field = note.object as? NSSearchField else { return }
+            // 输入法组字中不搜索
+            if (field.currentEditor() as? NSTextView)?.hasMarkedText() == true { return }
+            changed(field)
+        }
+
+        func control(_ control: NSControl, textView: NSTextView, doCommandBy selector: Selector) -> Bool {
+            switch selector {
+            case #selector(NSResponder.insertNewline(_:)):
+                if NSApp.currentEvent?.modifierFlags.contains(.shift) == true { parent.onPrevious() } else { parent.onNext() }
+                return true
+            case #selector(NSResponder.insertNewlineIgnoringFieldEditor(_:)):
+                parent.onPrevious()
+                return true
+            case #selector(NSResponder.cancelOperation(_:)):
+                parent.onClose()
+                return true
+            default:
+                return false
+            }
+        }
+    }
+}
+
+/// 所见即所得模式顶部的格式工具栏：不懂 Markdown 语法也能像富文本编辑器一样设置格式
+private struct FormatBar: View {
+    @ObservedObject var session: DocumentSession
+
+    var body: some View {
+        let state = session.formatState
+        let inCode = state.block == "pre"
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 2) {
+                tool("arrow.uturn.backward", "撤销（⌘Z）") { session.undoEdit() }
+                tool("arrow.uturn.forward", "重做（⇧⌘Z）") { session.redoEdit() }
+                separator
+
+                Menu {
+                    Button("正文") { session.format("p") }
+                    Divider()
+                    ForEach(1...6, id: \.self) { level in
+                        Button("标题 \(level)") { session.format("h\(level)") }
+                    }
+                } label: {
+                    Text(blockTitle(state.block))
+                        .font(.system(size: 12.5))
+                        .frame(width: 58, alignment: .leading)
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+                .padding(.horizontal, 6)
+                .help("段落样式：正文 ⌥⌘0 · 标题 ⌥⌘1–6")
+                .disabled(inCode)
+                separator
+
+                tool("bold", "粗体（⌘B）", active: state.bold, disabled: inCode) { session.format("bold") }
+                tool("italic", "斜体（⌘I）", active: state.italic, disabled: inCode) { session.format("italic") }
+                tool("strikethrough", "删除线（⇧⌘X）", active: state.strike, disabled: inCode) { session.format("strike") }
+                tool("chevron.left.forwardslash.chevron.right", "行内代码（⌘E）", active: state.code, disabled: inCode) { session.format("code") }
+                tool("link", "链接（⌘K）", active: state.link, disabled: inCode) { session.editLink() }
+                separator
+
+                tool("list.bullet", "无序列表（⇧⌘8）", active: state.list == "ul", disabled: inCode) { session.format("ul") }
+                tool("list.number", "有序列表（⇧⌘7）", active: state.list == "ol", disabled: inCode) { session.format("ol") }
+                tool("checklist", "任务列表（⇧⌘9）", active: state.list == "task", disabled: inCode) { session.format("task") }
+                tool("text.quote", "引用（⇧⌘.）", active: state.quote, disabled: inCode) { session.format("quote") }
+                tool("curlybraces", "代码块（⌥⌘C）", active: inCode) { session.format("codeblock") }
+                separator
+
+                Menu {
+                    Button("插入表格") { session.format("table") }
+                    Divider()
+                    Group {
+                        Button("在下方插入行") { session.format("addRow") }
+                        Button("在右侧插入列") { session.format("addCol") }
+                        Divider()
+                        Button("删除当前行") { session.format("delRow") }
+                        Button("删除当前列") { session.format("delCol") }
+                        Button("删除表格") { session.format("delTable") }
+                    }
+                    .disabled(!state.table)
+                } label: {
+                    Image(systemName: "tablecells")
+                }
+                .accessibilityLabel("表格")
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+                .padding(.horizontal, 6)
+                .help(state.table ? "表格：插入 / 删除行和列（Tab 切换单元格）" : "插入表格")
+                .disabled(inCode)
+                tool("minus", "分割线", disabled: inCode) { session.format("hr") }
+                tool("photo", "插入图片…") { session.insertImage() }
+            }
+            .padding(.horizontal, 12)
+        }
+        .frame(height: 40)
+        .background(Color(nsColor: .markpeakPaper))
+    }
+
+    private var separator: some View {
+        Rectangle()
+            .fill(Color.primary.opacity(0.12))
+            .frame(width: 1, height: 18)
+            .padding(.horizontal, 6)
+    }
+
+    private func blockTitle(_ block: String) -> String {
+        if block == "pre" { return "代码块" }
+        if block.hasPrefix("h"), let level = Int(block.dropFirst()) { return "标题 \(level)" }
+        return "正文"
+    }
+
+    private func tool(_ symbol: String, _ help: String, active: Bool = false, disabled: Bool = false,
+                      action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: symbol)
+        }
+        .buttonStyle(FormatButtonStyle(active: active))
+        .disabled(disabled)
+        .help(help)
+        .accessibilityLabel(help.components(separatedBy: "（").first ?? help)
+    }
+}
+
+private struct FormatButtonStyle: ButtonStyle {
+    let active: Bool
+
+    func makeBody(configuration: Configuration) -> some View {
+        FormatButtonBody(configuration: configuration, active: active)
+    }
+
+    private struct FormatButtonBody: View {
+        let configuration: ButtonStyleConfiguration
+        let active: Bool
+        @Environment(\.isEnabled) private var isEnabled
+        @State private var hovering = false
+
+        var body: some View {
+            configuration.label
+                .font(.system(size: 13, weight: .medium))
+                .frame(width: 30, height: 26)
+                .foregroundStyle(active ? Color.accentColor : Color.primary.opacity(isEnabled ? 0.78 : 0.25))
+                .background(
+                    RoundedRectangle(cornerRadius: 6)
+                        .fill(active ? Color.accentColor.opacity(0.16)
+                              : configuration.isPressed ? Color.primary.opacity(0.12)
+                              : hovering && isEnabled ? Color.primary.opacity(0.06) : Color.clear)
+                )
+                .contentShape(Rectangle())
+                .onHover { hovering = $0 }
+        }
+    }
 }

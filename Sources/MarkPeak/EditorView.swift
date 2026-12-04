@@ -104,7 +104,10 @@ struct EditorView: NSViewRepresentable {
             lineStarts = nil
             parent.text = textView.string
             // 输入法组字过程中不改属性，否则会打断中文输入
-            if !textView.hasMarkedText() { restyle() }
+            if !textView.hasMarkedText() {
+                restyle()
+                parent.session.editorTextDidChange()
+            }
         }
 
         func restyle() {

@@ -15,6 +15,11 @@
   --quote-bar: #BCD6F0;
   --th-bg: #F3F1EB;
   --mark: #FBE7A1;
+  --find: rgba(255, 204, 0, .32);
+  --find-current: #FFB020;
+  --find-current-fg: #1B1C20;
+  --toolbar-bg: rgba(255, 255, 255, .96);
+  --toolbar-hover: rgba(0, 0, 0, .06);
   --hl-keyword: #7C3AED; --hl-string: #0F7B6C; --hl-number: #B45309; --hl-comment: #8A8F98;
   --hl-title: #2457C5; --hl-type: #C2410C; --hl-attr: #0E6A9E; --hl-meta: #6B7280; --hl-tag: #9A3B52;
   --hl-add: #15803D; --hl-add-bg: rgba(21, 128, 61, .08); --hl-del: #B91C1C; --hl-del-bg: rgba(185, 28, 28, .08);
@@ -35,6 +40,11 @@
     --quote-bar: #2F4C70;
     --th-bg: #20212A;
     --mark: #6B5A1E;
+    --find: rgba(255, 204, 0, .26);
+    --find-current: #F5A623;
+    --find-current-fg: #141519;
+    --toolbar-bg: rgba(40, 41, 50, .96);
+    --toolbar-hover: rgba(255, 255, 255, .09);
     --hl-keyword: #C4A1FF; --hl-string: #7FD1B9; --hl-number: #F5B971; --hl-comment: #6E7383;
     --hl-title: #8DB4FF; --hl-type: #FF9E7A; --hl-attr: #79C6F2; --hl-meta: #9AA0AE; --hl-tag: #F2A7BB;
     --hl-add: #6EE7A0; --hl-add-bg: rgba(110, 231, 160, .08); --hl-del: #FF8A8A; --hl-del-bg: rgba(255, 138, 138, .08);
@@ -143,6 +153,45 @@ body {
 
 .markpeak .empty-hint { color: var(--muted); text-align: center; margin-top: 28vh; font-size: 15px; letter-spacing: .02em; }
 
+/* 查找高亮 */
+.markpeak mark.mp-find { background: var(--find); color: inherit; padding: 0; border-radius: 2px; }
+.markpeak mark.mp-find.current { background: var(--find-current); color: var(--find-current-fg); box-shadow: 0 0 0 1px var(--find-current); }
+
+/* 所见即所得编辑 */
+.markpeak[contenteditable] { outline: none; caret-color: var(--accent); }
+.mp-editing .markpeak { padding-bottom: 45vh; }
+.mp-editing .markpeak > p:only-child:has(> br:only-child) { position: relative; }
+.mp-editing .markpeak > p:only-child:has(> br:only-child)::before {
+  content: "直接在这里书写 · 用上方工具栏设置标题、列表、代码块等格式";
+  position: absolute; left: 0; top: 0; color: var(--muted); pointer-events: none;
+}
+.mp-editing .markpeak .code-lang { opacity: .8; cursor: pointer; }
+.mp-editing .markpeak .code-lang:empty::before { content: "纯文本"; }
+.mp-editing .markpeak .code-block:hover .code-lang { opacity: 1; color: var(--accent); }
+.mp-editing .markpeak .task-item input { cursor: pointer; }
+.mp-editing .markpeak .mp-raw { outline: 1px dashed var(--border); outline-offset: 4px; border-radius: 4px; }
+.mp-editing .markpeak a { cursor: text; }
+
+.mp-toolbar {
+  position: absolute; z-index: 10; display: none; align-items: center; gap: 1px;
+  padding: 4px; border-radius: 9px; background: var(--toolbar-bg);
+  border: 1px solid var(--border); box-shadow: 0 6px 20px rgba(0, 0, 0, .14);
+  -webkit-backdrop-filter: blur(12px); backdrop-filter: blur(12px);
+  font: 500 12px/1 -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif;
+  user-select: none; -webkit-user-select: none; white-space: nowrap;
+}
+.mp-toolbar.show { display: flex; }
+.mp-toolbar .mp-tool {
+  appearance: none; -webkit-appearance: none; border: 0; background: none; color: var(--fg);
+  font: inherit; padding: 6px 8px; border-radius: 6px; cursor: default;
+}
+.mp-toolbar .mp-tool:hover { background: var(--toolbar-hover); }
+.mp-toolbar .mp-tool-bold { font-weight: 800; }
+.mp-toolbar .mp-tool-italic { font-style: italic; font-family: Georgia, serif; }
+.mp-toolbar .mp-tool-strike { text-decoration: line-through; }
+.mp-toolbar .mp-tool-code { font-family: ui-monospace, "SF Mono", Menlo, monospace; }
+.mp-toolbar .mp-sep { width: 1px; height: 16px; margin: 0 4px; background: var(--border); }
+
 /* 代码高亮 */
 .hljs-keyword, .hljs-selector-tag, .hljs-doctag, .hljs-template-tag { color: var(--hl-keyword); }
 .hljs-string, .hljs-regexp, .hljs-char.escape_, .hljs-template-variable { color: var(--hl-string); }
@@ -172,7 +221,8 @@ body {
   body { font-size: 11pt; }
   .markpeak { max-width: none; padding: 0; }
   .markpeak pre { white-space: pre-wrap; overflow: visible; }
-  .markpeak .code-copy, .markpeak .code-lang { display: none; }
+  .markpeak .code-copy, .markpeak .code-lang, .mp-toolbar { display: none !important; }
+  .markpeak mark.mp-find { background: none !important; color: inherit !important; box-shadow: none !important; }
   .markpeak h1, .markpeak h2, .markpeak h3, .markpeak h4 { break-after: avoid; }
   .markpeak pre, .markpeak table, .markpeak img, .markpeak blockquote { break-inside: avoid; }
 }

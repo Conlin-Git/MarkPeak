@@ -94,6 +94,61 @@ struct MarkPeakCommands: Commands {
                 .disabled(session == nil)
         }
 
+        CommandGroup(replacing: .textEditing) {
+            Menu("查找") {
+                Button("查找…") { session?.showFind() }
+                    .keyboardShortcut("f")
+                Button("查找下一个") { session?.findNext() }
+                    .keyboardShortcut("g")
+                Button("查找上一个") { session?.findPrevious() }
+                    .keyboardShortcut("g", modifiers: [.command, .shift])
+            }
+            .disabled(session == nil)
+        }
+
+        CommandMenu("格式") {
+            let enabled = session?.mode == .wysiwyg
+            Group {
+                Button("正文") { session?.format("p") }
+                    .keyboardShortcut("0", modifiers: [.command, .option])
+                ForEach(1...6, id: \.self) { level in
+                    Button("标题 \(level)") { session?.format("h\(level)") }
+                        .keyboardShortcut(KeyEquivalent(Character("\(level)")), modifiers: [.command, .option])
+                }
+            }
+            .disabled(!enabled)
+            Divider()
+            Group {
+                Button("粗体") { session?.format("bold") }
+                    .keyboardShortcut("b")
+                Button("斜体") { session?.format("italic") }
+                    .keyboardShortcut("i")
+                Button("删除线") { session?.format("strike") }
+                    .keyboardShortcut("x", modifiers: [.command, .shift])
+                Button("行内代码") { session?.format("code") }
+                    .keyboardShortcut("e")
+                Button("链接…") { session?.editLink() }
+                    .keyboardShortcut("k")
+            }
+            .disabled(!enabled)
+            Divider()
+            Group {
+                Button("引用") { session?.format("quote") }
+                    .keyboardShortcut(".", modifiers: [.command, .shift])
+                Button("无序列表") { session?.format("ul") }
+                    .keyboardShortcut("8", modifiers: [.command, .shift])
+                Button("有序列表") { session?.format("ol") }
+                    .keyboardShortcut("7", modifiers: [.command, .shift])
+                Button("任务列表") { session?.format("task") }
+                    .keyboardShortcut("9", modifiers: [.command, .shift])
+                Button("代码块") { session?.format("codeblock") }
+                    .keyboardShortcut("c", modifiers: [.command, .option])
+                Button("分割线") { session?.format("hr") }
+                Button("表格") { session?.format("table") }
+            }
+            .disabled(!enabled)
+        }
+
         CommandGroup(before: .toolbar) {
             ForEach(DocumentSession.Mode.allCases) { mode in
                 Toggle(mode.title, isOn: Binding(

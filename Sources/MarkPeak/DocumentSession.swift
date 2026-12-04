@@ -7,13 +7,14 @@ import WebKit
 @MainActor
 final class DocumentSession: NSObject, ObservableObject {
     enum Mode: String, CaseIterable, Identifiable {
-        case preview, split, edit
+        case preview, split, edit, wysiwyg
         var id: String { rawValue }
         var title: String {
             switch self {
             case .preview: return "预览"
             case .split: return "分栏"
             case .edit: return "编辑"
+            case .wysiwyg: return "所见即所得"
             }
         }
         var shortcut: KeyEquivalent {
@@ -21,17 +22,63 @@ final class DocumentSession: NSObject, ObservableObject {
             case .preview: return "1"
             case .split: return "2"
             case .edit: return "3"
+            case .wysiwyg: return "4"
             }
         }
+        /// 预览区（WKWebView）是否为主区域：查找在预览区进行
+        var showsPreviewOnly: Bool { self == .preview || self == .wysiwyg }
     }
 
     static let zoomKey = "zoom"
 
     @Published var mode: Mode = .preview {
-        didSet { if mode != oldValue { modeDidChange() } }
+        didSet { if mode != oldValue { modeDidChange(from: oldValue) } }
     }
     @Published private(set) var toast: String?
     @Published private(set) var zoom: CGFloat
+
+    // 查找
+    @Published private(set) var findVisible = false
+    @Published var findQuery = "" {
+        didSet { if findQuery != oldValue { performFind(keep: false) } }
+    }
+    @Published private(set) var findCount = 0
+    @Published private(set) var findIndex = 0
+    @Published private(set) var findFocusRequest = 0
+
+    /// 所见即所得：光标所在处的格式，顶部工具栏据此高亮
+    struct FormatState: Equatable {
+        var inside = false
+        var block = "p"
+        var bold = false
+        var italic = false
+        var strike = false
+        var code = false
+        var link = false
+        var quote = false
+        var table = false
+        var list = ""
+
+        init() {}
+
+        init(_ dict: [String: Any]) {
+            inside = dict["inside"] as? Bool ?? false
+            block = dict["block"] as? String ?? "p"
+            bold = dict["bold"] as? Bool ?? false
+            italic = dict["italic"] as? Bool ?? false
+            strike = dict["strike"] as? Bool ?? false
+            code = dict["code"] as? Bool ?? false
+            link = dict["link"] as? Bool ?? false
+            quote = dict["quote"] as? Bool ?? false
+            table = dict["table"] as? Bool ?? false
+            list = dict["list"] as? String ?? ""
+        }
+    }
+
+    @Published private(set) var formatState = FormatState()
+
+    /// 所见即所得模式下的编辑结果写回文档
+    var onEdit: ((String) -> Void)?
 
     let webView: WKWebView
     weak var editor: NSTextView?
@@ -49,6 +96,9 @@ final class DocumentSession: NSObject, ObservableObject {
     private var renderWork: DispatchWorkItem?
     private var toastToken = 0
     private let templateURL: URL?
+    private var editorMatches: [NSRange] = []
+    private var editorMatchIndex = -1
+    private var editorFindWork: DispatchWorkItem?
 
     override init() {
         zoom = CGFloat(UserDefaults.standard.object(forKey: Self.zoomKey) as? Double ?? 1)
@@ -101,20 +151,50 @@ final class DocumentSession: NSObject, ObservableObject {
         let source = markdown
         lastRendered = source
         let base = fileURL?.deletingLastPathComponent().absoluteString ?? ""
-        webView.callAsyncJavaScript("return MarkPeak.render(src, base)", arguments: ["src": source, "base": base],
-                                    in: nil, in: .page) { [weak self] _ in
-            guard let self, self.mode == .split else { return }
-            self.syncPreviewToEditor()
+        webView.callAsyncJavaScript("return MarkPeak.render(src, base, editable)",
+                                    arguments: ["src": source, "base": base, "editable": mode == .wysiwyg],
+                                    in: nil, in: .page) { [weak self] result in
+            guard let self else { return }
+            if self.findVisible, self.mode.showsPreviewOnly, case .success(let value) = result { self.applyFindInfo(value) }
+            if self.mode == .split { self.syncPreviewToEditor() }
         }
+    }
+
+    /// 所见即所得编辑产生的新 Markdown：记为已渲染，避免重新渲染打断输入
+    private func applyEdit(_ source: String) {
+        guard source != markdown else { return }
+        markdown = source
+        lastRendered = source
+        onEdit?(source)
+    }
+
+    private func rerender() {
+        lastRendered = nil
+        scheduleRender(immediately: true)
     }
 
     // MARK: 模式与滚动同步
 
-    private func modeDidChange() {
+    private func modeDidChange(from old: Mode) {
+        // 进出所见即所得都要重新渲染（切换可编辑状态）；离开前先取回未发送的改动
+        if old == .wysiwyg, isLoaded {
+            webView.callAsyncJavaScript("return MarkPeak.flushEdit()", arguments: [:], in: nil, in: .page) { [weak self] result in
+                guard let self else { return }
+                if case .success(let value) = result, let source = value as? String { self.applyEdit(source) }
+                self.rerender()
+            }
+        } else if mode == .wysiwyg {
+            rerender()
+        }
+        if findVisible, old.showsPreviewOnly != mode.showsPreviewOnly {
+            clearFindHighlights(inPreview: old.showsPreviewOnly, select: false)
+            performFind(keep: false)
+        }
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
+            if self.findVisible { return }
             switch self.mode {
-            case .preview:
+            case .preview, .wysiwyg:
                 self.webView.window?.makeFirstResponder(self.webView)
             case .split, .edit:
                 if let editor = self.editor { editor.window?.makeFirstResponder(editor) }
@@ -133,6 +213,244 @@ final class DocumentSession: NSObject, ObservableObject {
 
     func syncPreviewToEditor() {
         editorScrollSync?()
+    }
+
+    // MARK: 查找（⌘F）：预览 / 所见即所得在渲染结果中查找，分栏 / 编辑在源码中查找
+
+    func showFind() {
+        findVisible = true
+        findFocusRequest += 1
+        if !findQuery.isEmpty { performFind(keep: true) }
+    }
+
+    func hideFind() {
+        guard findVisible else { return }
+        findVisible = false
+        clearFindHighlights(inPreview: mode.showsPreviewOnly, select: true)
+        findCount = 0
+        findIndex = 0
+        if mode.showsPreviewOnly {
+            webView.window?.makeFirstResponder(webView)
+        } else if let editor {
+            editor.window?.makeFirstResponder(editor)
+        }
+    }
+
+    func findNext() { stepFind(1) }
+    func findPrevious() { stepFind(-1) }
+
+    private func stepFind(_ delta: Int) {
+        guard findVisible else {
+            showFind()
+            return
+        }
+        if mode.showsPreviewOnly {
+            guard isLoaded else { return }
+            webView.callAsyncJavaScript("return MarkPeak.findStep(d)", arguments: ["d": delta], in: nil, in: .page) { [weak self] result in
+                if case .success(let value) = result { self?.applyFindInfo(value) }
+            }
+        } else if !editorMatches.isEmpty {
+            selectEditorMatch((editorMatchIndex + delta + editorMatches.count) % editorMatches.count, reveal: true)
+        }
+    }
+
+    private func performFind(keep: Bool) {
+        guard findVisible else { return }
+        if mode.showsPreviewOnly {
+            guard isLoaded else { return }
+            let script = keep ? "return MarkPeak.findInfo().count ? MarkPeak.findInfo() : MarkPeak.find(q)" : "return MarkPeak.find(q)"
+            webView.callAsyncJavaScript(script, arguments: ["q": findQuery], in: nil, in: .page) { [weak self] result in
+                if case .success(let value) = result { self?.applyFindInfo(value) }
+            }
+        } else {
+            searchEditor(reveal: true)
+        }
+    }
+
+    private func applyFindInfo(_ value: Any?) {
+        guard let dict = value as? [String: Any] else { return }
+        findCount = (dict["count"] as? NSNumber)?.intValue ?? 0
+        findIndex = (dict["index"] as? NSNumber)?.intValue ?? 0
+    }
+
+    private func clearFindHighlights(inPreview: Bool, select: Bool) {
+        if inPreview {
+            guard isLoaded else { return }
+            webView.callAsyncJavaScript("MarkPeak.closeFind(select)", arguments: ["select": select], in: nil, in: .page, completionHandler: nil)
+        } else if let editor, let layout = editor.layoutManager {
+            layout.removeTemporaryAttribute(.backgroundColor, forCharacterRange: NSRange(location: 0, length: (editor.string as NSString).length))
+            editorMatches = []
+            editorMatchIndex = -1
+        }
+    }
+
+    private static let editorFindColor = NSColor.systemYellow.withAlphaComponent(0.35)
+    private static let editorFindCurrentColor = NSColor.systemOrange.withAlphaComponent(0.75)
+
+    /// 源码查找：高亮全部匹配；reveal 为 true 时选中并滚动到当前项（源码改动后的刷新不移动光标）
+    private func searchEditor(reveal: Bool) {
+        guard let editor, let layout = editor.layoutManager else { return }
+        let string = editor.string as NSString
+        layout.removeTemporaryAttribute(.backgroundColor, forCharacterRange: NSRange(location: 0, length: string.length))
+        let previous = editorMatchIndex
+        editorMatches = []
+        editorMatchIndex = -1
+        if !findQuery.isEmpty {
+            var range = NSRange(location: 0, length: string.length)
+            while editorMatches.count < 5000 {
+                let found = string.range(of: findQuery, options: [.caseInsensitive], range: range)
+                if found.location == NSNotFound || found.length == 0 { break }
+                editorMatches.append(found)
+                let next = NSMaxRange(found)
+                range = NSRange(location: next, length: string.length - next)
+            }
+        }
+        for match in editorMatches {
+            layout.addTemporaryAttribute(.backgroundColor, value: Self.editorFindColor, forCharacterRange: match)
+        }
+        findCount = editorMatches.count
+        guard !editorMatches.isEmpty else {
+            findIndex = 0
+            return
+        }
+        let index: Int
+        if reveal {
+            let caret = editor.selectedRange().location
+            index = editorMatches.firstIndex { $0.location >= caret } ?? 0
+        } else {
+            index = min(max(previous, 0), editorMatches.count - 1)
+        }
+        selectEditorMatch(index, reveal: reveal)
+    }
+
+    private func selectEditorMatch(_ index: Int, reveal: Bool) {
+        guard let editor, let layout = editor.layoutManager, editorMatches.indices.contains(index) else { return }
+        if editorMatches.indices.contains(editorMatchIndex) {
+            layout.addTemporaryAttribute(.backgroundColor, value: Self.editorFindColor, forCharacterRange: editorMatches[editorMatchIndex])
+        }
+        editorMatchIndex = index
+        findIndex = index + 1
+        let match = editorMatches[index]
+        layout.addTemporaryAttribute(.backgroundColor, value: Self.editorFindCurrentColor, forCharacterRange: match)
+        guard reveal else { return }
+        editor.setSelectedRange(match)
+        editor.scrollRangeToVisible(match)
+        editor.showFindIndicator(for: match)
+    }
+
+    /// 源码编辑后刷新匹配（防抖，不移动光标）
+    func editorTextDidChange() {
+        guard findVisible, !mode.showsPreviewOnly else { return }
+        editorFindWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in self?.searchEditor(reveal: false) }
+        editorFindWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: work)
+    }
+
+    // MARK: 所见即所得格式
+
+    func format(_ command: String) {
+        guard mode == .wysiwyg, isLoaded else { return }
+        webView.window?.makeFirstResponder(webView)
+        webView.callAsyncJavaScript("MarkPeak.format(cmd)", arguments: ["cmd": command], in: nil, in: .page, completionHandler: nil)
+    }
+
+    // 与「编辑 › 撤销 / 重做」走同一个撤销管理器（窗口所属文档的）
+    func undoEdit() {
+        webView.window?.makeFirstResponder(webView)
+        if let manager = webView.undoManager, manager.canUndo { manager.undo() }
+    }
+
+    func redoEdit() {
+        webView.window?.makeFirstResponder(webView)
+        if let manager = webView.undoManager, manager.canRedo { manager.redo() }
+    }
+
+    /// 插入本地图片：已保存的文档写相对路径，未保存的写绝对路径
+    func insertImage() {
+        guard mode == .wysiwyg, isLoaded else { return }
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.image]
+        panel.allowsMultipleSelection = true
+        panel.canChooseDirectories = false
+        if let dir = fileURL?.deletingLastPathComponent() { panel.directoryURL = dir }
+        let done: (NSApplication.ModalResponse) -> Void = { [weak self] response in
+            guard let self, response == .OK else { return }
+            self.webView.window?.makeFirstResponder(self.webView)
+            let dir = self.fileURL?.deletingLastPathComponent()
+            for url in panel.urls {
+                let src = dir.map { Self.relativePath(of: url, from: $0) } ?? url.path
+                let alt = url.deletingPathExtension().lastPathComponent
+                self.webView.callAsyncJavaScript("MarkPeak.insertImage(src, display, alt)",
+                                                 arguments: ["src": src, "display": url.absoluteString, "alt": alt],
+                                                 in: nil, in: .page, completionHandler: nil)
+            }
+        }
+        if let window = webView.window {
+            panel.beginSheetModal(for: window, completionHandler: done)
+        } else {
+            done(panel.runModal())
+        }
+    }
+
+    static func relativePath(of url: URL, from dir: URL) -> String {
+        let base = dir.standardizedFileURL.pathComponents
+        let target = url.standardizedFileURL.pathComponents
+        var common = 0
+        while common < base.count, common < target.count, base[common] == target[common] { common += 1 }
+        let ups = Array(repeating: "..", count: base.count - common)
+        return (ups + target[common...]).joined(separator: "/")
+    }
+
+    func editLink() {
+        guard mode == .wysiwyg, isLoaded else { return }
+        webView.callAsyncJavaScript("return MarkPeak.linkInfo()", arguments: [:], in: nil, in: .page) { [weak self] result in
+            guard let self, case .success(let value) = result, let info = value as? [String: Any] else { return }
+            let hasLink = (info["hasLink"] as? Bool) ?? false
+            self.prompt(title: hasLink ? "编辑链接" : "插入链接", message: "输入链接地址（网址、相对路径或 #标题锚点）",
+                        value: info["href"] as? String ?? "", placeholder: "https://",
+                        removeTitle: hasLink ? "移除链接" : nil) { [weak self] url in
+                guard let self else { return }
+                self.webView.window?.makeFirstResponder(self.webView)
+                self.webView.callAsyncJavaScript("MarkPeak.applyLink(url)", arguments: ["url": url], in: nil, in: .page, completionHandler: nil)
+            }
+        }
+    }
+
+    private func editCodeLanguage(_ current: String) {
+        prompt(title: "代码块语言", message: "如 swift、js、python；留空为纯文本", value: current, placeholder: "纯文本", removeTitle: nil) { [weak self] lang in
+            guard let self else { return }
+            self.webView.window?.makeFirstResponder(self.webView)
+            self.webView.callAsyncJavaScript("MarkPeak.setCodeLang(lang)", arguments: ["lang": lang], in: nil, in: .page, completionHandler: nil)
+        }
+    }
+
+    /// 单行输入弹窗；点「移除」时回调空字符串
+    private func prompt(title: String, message: String, value: String, placeholder: String,
+                        removeTitle: String?, completion: @escaping (String) -> Void) {
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = message
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 300, height: 24))
+        field.stringValue = value
+        field.placeholderString = placeholder
+        alert.accessoryView = field
+        alert.addButton(withTitle: "确定")
+        alert.addButton(withTitle: "取消")
+        if let removeTitle { alert.addButton(withTitle: removeTitle) }
+        alert.window.initialFirstResponder = field
+        let handle: (NSApplication.ModalResponse) -> Void = { response in
+            switch response {
+            case .alertFirstButtonReturn: completion(field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines))
+            case .alertThirdButtonReturn: completion("")
+            default: break
+            }
+        }
+        if let window = webView.window {
+            alert.beginSheetModal(for: window, completionHandler: handle)
+        } else {
+            handle(alert.runModal())
+        }
     }
 
     // MARK: 缩放
@@ -328,9 +646,24 @@ final class DocumentSession: NSObject, ObservableObject {
 
     fileprivate func handleMessage(_ body: Any) {
         guard let dict = body as? [String: Any], let type = dict["type"] as? String else { return }
-        if type == "copyText", let text = dict["text"] as? String {
+        switch type {
+        case "copyText":
+            guard let text = dict["text"] as? String else { return }
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(text, forType: .string)
+        case "edited":
+            guard mode == .wysiwyg, let source = dict["markdown"] as? String else { return }
+            applyEdit(source)
+        case "formatState":
+            if let state = dict["state"] as? [String: Any] { formatState = FormatState(state) }
+        case "link":
+            editLink()
+        case "codeLang":
+            editCodeLanguage(dict["lang"] as? String ?? "")
+        case "openLink":
+            if let href = dict["href"] as? String, let url = URL(string: href) { open(url) }
+        default:
+            break
         }
     }
 
