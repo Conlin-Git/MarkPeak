@@ -1,6 +1,15 @@
 import SwiftUI
 import UniformTypeIdentifiers
 
+/// Swift String 的相等比较会折叠不同的 Unicode 写法，跨编辑器替换范围必须逐字节对应。
+struct MarkdownSource: Equatable {
+    let text: String
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.text.utf8.elementsEqual(rhs.text.utf8)
+    }
+}
+
 extension UTType {
     static let markdownText = UTType(importedAs: "net.daringfireball.markdown", conformingTo: .plainText)
 }

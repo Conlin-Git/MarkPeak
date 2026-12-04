@@ -32,7 +32,7 @@ final class DocumentSession: NSObject, ObservableObject {
     @Published var mode: Mode = .preview {
         didSet { if mode != oldValue { modeDidChange(from: oldValue) } }
     }
-    @Published private(set) var sourcePaneOpen = true
+    @Published private(set) var sourcePaneOpen = false
     var sourceVisible: Bool { mode.isEditable && sourcePaneOpen }
 
     @Published private(set) var toast: String?
@@ -80,6 +80,7 @@ final class DocumentSession: NSObject, ObservableObject {
 
     /// 所见即所得模式下的编辑结果写回文档
     var onEdit: ((String) -> Void)?
+    var applySourcePatch: ((String, NSRange, String) -> Void)?
 
     let webView: WKWebView
     weak var editor: NSTextView?
@@ -92,10 +93,15 @@ final class DocumentSession: NSObject, ObservableObject {
     }
 
     private var markdown = ""
-    private var lastRendered: String?
+    private var lastRendered: MarkdownSource?
+    private var matchesRenderedSource: Bool { MarkdownSource(text: markdown) == lastRendered }
     private var renderRevision = 0
+    private var editSequence = 0
+    private var recoveringRevision: Int?
     private var layoutRevision = 0
     private var isLoaded = false
+    private var focusEditorAfterLoad = false
+    private var sourceOpenRequest: UUID?
     private var renderWork: DispatchWorkItem?
     private var toastToken = 0
     private let templateURL: URL?
@@ -104,7 +110,7 @@ final class DocumentSession: NSObject, ObservableObject {
     private var editorFindWork: DispatchWorkItem?
     private var flagsMonitor: Any?
 
-    override init() {
+    init(templateURL: URL? = Bundle.main.url(forResource: "index", withExtension: "html", subdirectory: "web")) {
         zoom = CGFloat(UserDefaults.standard.object(forKey: Self.zoomKey) as? Double ?? 1)
         let config = WKWebViewConfiguration()
         config.preferences.isElementFullscreenEnabled = false
@@ -112,7 +118,7 @@ final class DocumentSession: NSObject, ObservableObject {
         let proxy = ScriptMessageProxy()
         config.userContentController.add(proxy, name: "markpeak")
         webView = WKWebView(frame: .zero, configuration: config)
-        templateURL = Bundle.main.url(forResource: "index", withExtension: "html", subdirectory: "web")
+        self.templateURL = templateURL
         super.init()
         proxy.target = self
         webView.navigationDelegate = self
@@ -161,7 +167,7 @@ final class DocumentSession: NSObject, ObservableObject {
 
     private func scheduleRender(immediately: Bool) {
         renderWork?.cancel()
-        guard isLoaded, markdown != lastRendered else { return }
+        guard isLoaded, !matchesRenderedSource else { return }
         if immediately {
             flushRender()
         } else {
@@ -173,14 +179,23 @@ final class DocumentSession: NSObject, ObservableObject {
 
     private func flushRender() {
         let source = markdown
-        lastRendered = source
+        lastRendered = MarkdownSource(text: source)
         renderRevision += 1
+        editSequence = 0
+        recoveringRevision = nil
         let revision = renderRevision
         let base = fileURL?.deletingLastPathComponent().absoluteString ?? ""
         webView.callAsyncJavaScript("return MarkPeak.render(src, base, editable, revision)",
                                     arguments: ["src": source, "base": base, "editable": mode.isEditable, "revision": revision],
                                     in: nil, in: .page) { [weak self] result in
             guard let self, self.renderRevision == revision else { return }
+            if self.focusEditorAfterLoad, case .success = result {
+                self.focusEditorAfterLoad = false
+                if self.mode.isEditable, !self.sourceVisible, !self.findVisible {
+                    self.webView.window?.makeFirstResponder(self.webView)
+                    self.webView.evaluateJavaScript("MarkPeak.focusEditor()")
+                }
+            }
             // 重新渲染后旧 DOM 上的撤销记录已失效（左侧源码用自己的撤销管理器，不受影响）
             if self.mode.isEditable { self.webView.undoManager?.removeAllActions() }
             if self.findVisible, !self.sourceVisible, case .success(let value) = result { self.applyFindInfo(value) }
@@ -189,18 +204,55 @@ final class DocumentSession: NSObject, ObservableObject {
     }
 
     /// 所见即所得编辑产生的新 Markdown：记为已渲染，避免重新渲染打断输入
-    private func applyEdit(_ source: String) {
-        guard source != markdown else { return }
+    private func applyEdit(_ source: String, sequence: Int) {
+        editSequence = sequence
         markdown = source
-        lastRendered = source
+        lastRendered = MarkdownSource(text: source)
         onEdit?(source)
+    }
+
+    private func receiveEdit(_ message: [String: Any]) {
+        guard message["revision"] as? Int == renderRevision, matchesRenderedSource,
+              let sequence = message["sequence"] as? Int, sequence > editSequence else { return }
+        guard sequence == editSequence + 1,
+              let offset = message["offset"] as? Int, let length = message["length"] as? Int,
+              let replacement = message["replacement"] as? String,
+              offset >= 0, length >= 0 else { recoverEditSnapshot(); return }
+        let previous = markdown as NSString
+        guard message["baseLength"] as? Int == previous.length,
+              offset <= previous.length, length <= previous.length - offset else { recoverEditSnapshot(); return }
+        let range = NSRange(location: offset, length: length)
+        let result = previous.replacingCharacters(in: range, with: replacement)
+        applySourcePatch?(markdown, range, replacement)
+        applyEdit(result, sequence: sequence)
+    }
+
+    /// 补丁序号跳跃时从同一渲染版本恢复全文，忽略已被源码编辑取代的结果。
+    private func recoverEditSnapshot() {
+        let revision = renderRevision
+        guard recoveringRevision != revision else { return }
+        recoveringRevision = revision
+        webView.callAsyncJavaScript("return MarkPeak.editSnapshot(revision)", arguments: ["revision": revision],
+                                    in: nil, in: .page) { [weak self] result in
+            guard let self, self.renderRevision == revision else { return }
+            self.recoveringRevision = nil
+            if case .success(let value) = result { self.applySnapshot(value, revision: revision) }
+        }
+    }
+
+    private func applySnapshot(_ value: Any?, revision: Int) {
+        guard revision == renderRevision, matchesRenderedSource,
+              let snapshot = value as? [String: Any], let sequence = snapshot["sequence"] as? Int,
+              sequence > editSequence, let text = snapshot["markdown"] as? String else { return }
+        applyEdit(text, sequence: sequence)
     }
 
     // MARK: 模式与滚动同步
 
     private func modeDidChange(from old: Mode) {
+        focusEditorAfterLoad = !isLoaded && mode.isEditable
         if isLoaded {
-            if markdown != lastRendered {
+            if !matchesRenderedSource {
                 scheduleRender(immediately: true)
             } else {
                 let revision = renderRevision
@@ -219,6 +271,26 @@ final class DocumentSession: NSObject, ObservableObject {
 
     func toggleSourcePane() {
         guard mode.isEditable else { return }
+        if sourceOpenRequest != nil {
+            sourceOpenRequest = nil
+            return
+        }
+        if !sourcePaneOpen && isLoaded {
+            // 用户可能在 80 ms 写回之前切换。先接收最后一笔右侧输入，再让源码接受按键。
+            let request = UUID()
+            let revision = renderRevision
+            sourceOpenRequest = request
+            webView.callAsyncJavaScript("return MarkPeak.finishVisualEdit(revision, sequence)",
+                                        arguments: ["revision": revision, "sequence": editSequence],
+                                        in: nil, in: .page) { [weak self] result in
+                guard let self, self.sourceOpenRequest == request else { return }
+                self.sourceOpenRequest = nil
+                if case .success(let value) = result { self.applySnapshot(value, revision: revision) }
+                self.sourcePaneOpen = true
+                if self.mode.isEditable { self.updateEditorLayout(previouslyShowingSource: false) }
+            }
+            return
+        }
         let wasVisible = sourceVisible
         sourcePaneOpen.toggle()
         updateEditorLayout(previouslyShowingSource: wasVisible)
@@ -231,7 +303,12 @@ final class DocumentSession: NSObject, ObservableObject {
         if findVisible, previouslyShowingSource != sourceVisible {
             editorFindWork?.cancel()
             clearFindHighlights(inPreview: !previouslyShowingSource, select: false)
-            performFind(keep: false)
+            if sourceVisible {
+                needsSourceFind = true
+            } else {
+                needsSourceFind = false
+                performFind(keep: false)
+            }
         }
         DispatchQueue.main.async { [weak self] in
             guard let self, self.layoutRevision == revision else { return }
@@ -343,7 +420,7 @@ final class DocumentSession: NSObject, ObservableObject {
             guard isLoaded else { return }
             webView.callAsyncJavaScript("MarkPeak.closeFind(select)", arguments: ["select": select], in: nil, in: .page, completionHandler: nil)
         } else if let editor, let layout = editor.layoutManager {
-            layout.removeTemporaryAttribute(.backgroundColor, forCharacterRange: NSRange(location: 0, length: (editor.string as NSString).length))
+            clearPaintedEditorMatches(layout, length: editor.textStorage?.length ?? 0)
             editorMatches = []
             editorMatchIndex = -1
         }
@@ -352,11 +429,37 @@ final class DocumentSession: NSObject, ObservableObject {
     private static let editorFindColor = NSColor.systemYellow.withAlphaComponent(0.35)
     private static let editorFindCurrentColor = NSColor.systemOrange.withAlphaComponent(0.75)
 
-    /// 源码查找：高亮全部匹配；reveal 为 true 时选中并滚动到当前项（源码改动后的刷新不移动光标）
+    private var paintedEditorMatches: [NSRange: Bool] = [:]
+    private var needsSourceFind = false
+    private var editorFindRevision: UInt64?
+    private var editorRevision: UInt64? { (editor as? MarkPeakTextView)?.sourceIndex.revision }
+
+    /// 首次创建或重新展开源码后，在文本追平时切换查找目标。
+    func sourceEditorDidAppear() {
+        guard sourceVisible, findVisible, needsSourceFind else { return }
+        needsSourceFind = false
+        searchEditor(reveal: true)
+    }
+
+    private func clearPaintedEditorMatches(_ layout: NSLayoutManager, length: Int) {
+        if editorFindRevision != editorRevision, !paintedEditorMatches.isEmpty {
+            // 组字或撤销会移动临时属性，旧命中的坐标已经失效。
+            layout.removeTemporaryAttribute(.backgroundColor, forCharacterRange: NSRange(location: 0, length: length))
+            paintedEditorMatches.removeAll(keepingCapacity: true)
+            return
+        }
+        for range in paintedEditorMatches.keys {
+            let valid = NSIntersectionRange(range, NSRange(location: 0, length: length))
+            if valid.length > 0 { layout.removeTemporaryAttribute(.backgroundColor, forCharacterRange: valid) }
+        }
+        paintedEditorMatches.removeAll(keepingCapacity: true)
+    }
+
     private func searchEditor(reveal: Bool) {
         guard let editor, let layout = editor.layoutManager else { return }
         let string = editor.string as NSString
-        layout.removeTemporaryAttribute(.backgroundColor, forCharacterRange: NSRange(location: 0, length: string.length))
+        clearPaintedEditorMatches(layout, length: string.length)
+        editorFindRevision = editorRevision
         let previous = editorMatchIndex
         editorMatches = []
         editorMatchIndex = -1
@@ -369,9 +472,6 @@ final class DocumentSession: NSObject, ObservableObject {
                 let next = NSMaxRange(found)
                 range = NSRange(location: next, length: string.length - next)
             }
-        }
-        for match in editorMatches {
-            layout.addTemporaryAttribute(.backgroundColor, value: Self.editorFindColor, forCharacterRange: match)
         }
         findCount = editorMatches.count
         guard !editorMatches.isEmpty else {
@@ -388,26 +488,61 @@ final class DocumentSession: NSObject, ObservableObject {
         selectEditorMatch(index, reveal: reveal)
     }
 
-    private func selectEditorMatch(_ index: Int, reveal: Bool) {
-        guard let editor, let layout = editor.layoutManager, editorMatches.indices.contains(index) else { return }
-        if editorMatches.indices.contains(editorMatchIndex) {
-            layout.addTemporaryAttribute(.backgroundColor, value: Self.editorFindColor, forCharacterRange: editorMatches[editorMatchIndex])
+    func updateEditorFindHighlights() {
+        guard sourceVisible, findVisible, !editorMatches.isEmpty, editorFindRevision == editorRevision, let editor,
+              let container = editor.textContainer, let layout = editor.layoutManager else { return }
+        let origin = editor.textContainerOrigin
+        let viewport = editor.visibleRect.offsetBy(dx: -origin.x, dy: -origin.y)
+        let glyphs = layout.glyphRange(forBoundingRect: viewport, in: container)
+        let visible = layout.characterRange(forGlyphRange: glyphs, actualGlyphRange: nil)
+        var low = 0, high = editorMatches.count
+        while low < high {
+            let mid = (low + high) / 2
+            if NSMaxRange(editorMatches[mid]) <= visible.location { low = mid + 1 } else { high = mid }
         }
+        var desired: [NSRange: Bool] = [:]
+        for i in low..<editorMatches.count {
+            let range = editorMatches[i]
+            if range.location >= NSMaxRange(visible) { break }
+            desired[range] = i == editorMatchIndex
+        }
+        for (range, _) in paintedEditorMatches where desired[range] == nil {
+            layout.removeTemporaryAttribute(.backgroundColor, forCharacterRange: range)
+        }
+        for (range, current) in desired where paintedEditorMatches[range] != current {
+            layout.addTemporaryAttribute(.backgroundColor, value: current ? Self.editorFindCurrentColor : Self.editorFindColor,
+                                         forCharacterRange: range)
+        }
+        paintedEditorMatches = desired
+    }
+
+    private func selectEditorMatch(_ index: Int, reveal: Bool) {
+        guard let editor, !editor.hasMarkedText(), editorFindRevision == editorRevision, editorMatches.indices.contains(index),
+              NSMaxRange(editorMatches[index]) <= (editor.textStorage?.length ?? 0) else { return }
         editorMatchIndex = index
         findIndex = index + 1
         let match = editorMatches[index]
-        layout.addTemporaryAttribute(.backgroundColor, value: Self.editorFindCurrentColor, forCharacterRange: match)
-        guard reveal else { return }
-        editor.setSelectedRange(match)
-        editor.scrollRangeToVisible(match)
-        editor.showFindIndicator(for: match)
+        if reveal {
+            editor.setSelectedRange(match)
+            editor.scrollRangeToVisible(match)
+            editor.showFindIndicator(for: match)
+        }
+        updateEditorFindHighlights()
     }
 
-    /// 源码编辑后刷新匹配（防抖，不移动光标）
     func editorTextDidChange() {
         guard findVisible, sourceVisible else { return }
+        // TextKit 会随文本移动临时属性，下一次滚动前先丢弃旧坐标。
+        if !paintedEditorMatches.isEmpty, let editor, let layout = editor.layoutManager {
+            layout.removeTemporaryAttribute(.backgroundColor, forCharacterRange: NSRange(location: 0, length: editor.textStorage?.length ?? 0))
+            paintedEditorMatches.removeAll(keepingCapacity: true)
+        }
+        editorMatches.removeAll(keepingCapacity: true)
         editorFindWork?.cancel()
-        let work = DispatchWorkItem { [weak self] in self?.searchEditor(reveal: false) }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.findVisible, self.sourceVisible else { return }
+            self.searchEditor(reveal: false)
+        }
         editorFindWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: work)
     }
@@ -580,21 +715,38 @@ final class DocumentSession: NSObject, ObservableObject {
 
     // MARK: 复制
 
-    func copyRich() {
+    // 所有文档共用系统剪贴板，后台编码完成时仅允许最新的复制操作写入。
+    private static var richCopyRequest = UUID()
+
+    func copyRich(to pasteboard: NSPasteboard = .general) {
         guard isLoaded else { return }
+        let request = UUID()
+        Self.richCopyRequest = request
+        let changeCount = pasteboard.changeCount
         webView.callAsyncJavaScript("return MarkPeak.richCopy(true)", arguments: [:], in: nil, in: .page) { [weak self] result in
             guard let self, case .success(let value) = result, let dict = value as? [String: Any],
                   let html = dict["html"] as? String, let text = dict["text"] as? String else {
                 self?.flash("复制失败")
                 return
             }
-            let item = NSPasteboardItem()
-            item.setString(ImageEmbedder.embedLocalImages(in: html), forType: .html)
-            if let rtf = Self.rtf(fromHTML: html) { item.setData(rtf, forType: .rtf) }
-            item.setString(text, forType: .string)
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.writeObjects([item])
-            self.flash("已复制为富文本，可直接粘贴到公众号、文档或邮件")
+            Task { @MainActor [weak self] in
+                let embedded = await Task.detached(priority: .userInitiated) {
+                    ImageEmbedder.clipboardHTML(html)
+                }.value
+                guard Self.richCopyRequest == request, pasteboard.changeCount == changeCount else { return }
+                let item = NSPasteboardItem()
+                item.setData(embedded, forType: .html)
+                // AppKit 的 HTML 导入在主线程执行，保留原本的 RTF 格式兼容性。
+                if let rtf = Self.rtf(fromHTML: html) { item.setData(rtf, forType: .rtf) }
+                item.setString(text, forType: .string)
+                guard Self.richCopyRequest == request, pasteboard.changeCount == changeCount else { return }
+                pasteboard.clearContents()
+                if pasteboard.writeObjects([item]) {
+                    self?.flash("已复制为富文本，可直接粘贴到公众号、文档或邮件")
+                } else {
+                    self?.flash("复制失败")
+                }
+            }
         }
     }
 
@@ -609,6 +761,8 @@ final class DocumentSession: NSObject, ObservableObject {
     }
 
     // MARK: 导出
+
+    private static let htmlExportQueue = DispatchQueue(label: "MarkPeak.htmlExport", qos: .userInitiated)
 
     private var exportBaseName: String {
         fileURL?.deletingPathExtension().lastPathComponent ?? "未命名"
@@ -644,33 +798,33 @@ final class DocumentSession: NSObject, ObservableObject {
             }
             let body = dict["body"] as? String ?? ""
             let title = (dict["title"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? self.exportBaseName
-            let css = Bundle.main.url(forResource: "style", withExtension: "css", subdirectory: "web")
-                .flatMap { try? String(contentsOf: $0, encoding: .utf8) } ?? ""
-            let page = """
-            <!doctype html>
-            <html lang="zh-CN">
-            <head>
-            <meta charset="utf-8">
-            <meta name="viewport" content="width=device-width, initial-scale=1">
-            <meta name="generator" content="MarkPeak">
-            <title>\(Self.escapeHTML(title))</title>
-            <style>
-            \(css)
-            </style>
-            </head>
-            <body>
-            <article class="markpeak">
-            \(body)
-            </article>
-            </body>
-            </html>
+            let escapedTitle = Self.escapeHTML(title)
+            let cssURL = Bundle.main.url(forResource: "style", withExtension: "css", subdirectory: "web")
+            Self.htmlExportQueue.async {
+                let css = cssURL.flatMap { try? String(contentsOf: $0, encoding: .utf8) } ?? ""
+                let header = """
+                <!doctype html>
+                <html lang="zh-CN">
+                <head>
+                <meta charset="utf-8">
+                <meta name="viewport" content="width=device-width, initial-scale=1">
+                <meta name="generator" content="MarkPeak">
+                <title>\(escapedTitle)</title>
+                <style>
+                \(css)
+                </style>
+                </head>
+                <body>
+                <article class="markpeak">
 
-            """
-            do {
-                try ImageEmbedder.embedLocalImages(in: page).write(to: url, atomically: true, encoding: .utf8)
-                completion(nil)
-            } catch {
-                completion(error)
+                """
+                let footer = "\n</article>\n</body>\n</html>\n"
+                do {
+                    try ImageEmbedder.writePage(header: header, body: body, footer: footer, to: url)
+                    DispatchQueue.main.async { completion(nil) }
+                } catch {
+                    DispatchQueue.main.async { completion(error) }
+                }
             }
         }
     }
@@ -761,7 +915,7 @@ final class DocumentSession: NSObject, ObservableObject {
         }
     }
 
-    fileprivate func handleMessage(_ body: Any) {
+    func handleMessage(_ body: Any) {
         guard let dict = body as? [String: Any], let type = dict["type"] as? String else { return }
         switch type {
         case "copyText":
@@ -769,9 +923,9 @@ final class DocumentSession: NSObject, ObservableObject {
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(text, forType: .string)
         case "edited":
-            guard dict["revision"] as? Int == renderRevision, markdown == lastRendered,
-                  let source = dict["markdown"] as? String else { return }
-            applyEdit(source)
+            receiveEdit(dict)
+        case "findChanged":
+            applyFindInfo(dict)
         case "formatState":
             guard mode.isEditable, !sourceFocused, let state = dict["state"] as? [String: Any] else { return }
             formatState = FormatState(state)

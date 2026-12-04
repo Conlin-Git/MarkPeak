@@ -14,7 +14,6 @@ enum SourceFormatter {
     private static let taskRx = rx(#"^[ \t]*[-*+][ \t]+\[[ xX]\](?:[ \t]|$)"#)
     private static let bulletRx = rx(#"^[ \t]*[-*+][ \t]+"#)
     private static let orderedRx = rx(#"^[ \t]*\d{1,9}[.)][ \t]+"#)
-    private static let fenceLineRx = rx(#"^ {0,3}(`{3,}|~{3,})"#)
 
     /// 行内格式：标记、匹配整段的正则、正文所在的捕获组
     private struct Inline {
@@ -38,7 +37,7 @@ enum SourceFormatter {
         state.inside = true
         let text = textView.string as NSString
         let selection = textView.selectedRange()
-        if fence(in: text, at: selection.location) != nil {
+        if (textView as? MarkPeakTextView)?.sourceIndex.fence(at: selection.location, in: text) != nil {
             state.block = "pre"
             return state
         }
@@ -278,39 +277,10 @@ enum SourceFormatter {
 
     // MARK: 代码块
 
-    /// 光标所在的围栏代码块：开始行、结束行（未闭合时为 nil）
-    private static func fence(in text: NSString, at location: Int) -> (open: NSRange, close: NSRange?)? {
-        var open: (range: NSRange, char: Character, count: Int)?
-        var index = 0
-        while index < text.length {
-            let line = text.lineRange(for: NSRange(location: index, length: 0))
-            if open == nil, line.location > location { return nil }
-            let content = text.substring(with: line).trimmingCharacters(in: .newlines)
-            if let match = first(fenceLineRx, in: content) {
-                let ns = content as NSString
-                let marks = ns.substring(with: match.range(at: 1))
-                if let current = open {
-                    let rest = ns.substring(from: NSMaxRange(match.range))
-                    if marks.first == current.char, marks.count >= current.count, rest.trimmingCharacters(in: .whitespaces).isEmpty {
-                        if location >= current.range.location, location <= line.location + ns.length {
-                            return (current.range, line)
-                        }
-                        open = nil
-                    }
-                } else {
-                    open = (line, marks.first!, marks.count)
-                }
-            }
-            index = NSMaxRange(line)
-        }
-        if let current = open, location >= current.range.location { return (current.range, nil) }
-        return nil
-    }
-
     private static func toggleCodeBlock(in textView: NSTextView) {
         let text = textView.string as NSString
         let selection = textView.selectedRange()
-        if let block = fence(in: text, at: selection.location) {
+        if let block = (textView as? MarkPeakTextView)?.sourceIndex.fence(at: selection.location, in: text) {
             // 已在代码块里：去掉上下两行围栏
             let end = block.close.map { NSMaxRange($0) } ?? text.length
             let whole = NSRange(location: block.open.location, length: end - block.open.location)

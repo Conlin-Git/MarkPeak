@@ -1,0 +1,162 @@
+import AppKit
+import XCTest
+import SwiftUI
+@testable import MarkPeak
+
+final class NativeEditorTests: XCTestCase {
+    /// The full pass is the oracle for dirty ranges, including inherited attributes on inserted text.
+    @MainActor func testIncrementalEditsMatchFullStylesAndIndices() {
+        let initial = "---\ntitle: 示例\n---\n\n## 标题\n\n正文 **粗体** [link](x)\n\n```js\nconst a = 1;\n```\n\n~~~\nend\n"
+        let storage = NSTextStorage(string: initial)
+        let index = SourceTextIndex()
+        index.rebuild(initial as NSString)
+        MarkdownHighlighter.apply(to: storage, fontSize: 14, index: index)
+        var seed: UInt64 = 198631
+        func pick(_ limit: Int) -> Int {
+            seed = seed &* 6364136223846793005 &+ 1
+            return Int(seed >> 32) % limit
+        }
+        let insertions = ["", " abc", "＊", "测", "🙂", "\r", "\n", "\r\n", "\n\n", "```", "~~~\n", "---\n", "...\n", "# ", "~~x~~", "\n````\n"]
+        for step in 0..<350 {
+            let old = storage.string as NSString
+            var from = pick(old.length + 1)
+            var to = min(old.length, from + pick(7))
+            if from < old.length, CFStringIsSurrogateLowCharacter(old.character(at: from)) { from -= 1 }
+            if to < old.length, CFStringIsSurrogateLowCharacter(old.character(at: to)) { to += 1 }
+            let before = NSRange(location: from, length: to - from)
+            let inserted = insertions[pick(insertions.count)]
+            let after = NSRange(location: from, length: inserted.utf16.count)
+            storage.replaceCharacters(in: before, with: inserted)
+            let text = storage.string as NSString
+            let dirty = index.update(text, editedRange: after, delta: after.length - before.length)
+            MarkdownHighlighter.apply(to: storage, fontSize: 14, index: index, range: dirty)
+            let reference = SourceTextIndex()
+            reference.rebuild(text)
+            XCTAssertEqual(index.starts, reference.starts, "step \(step)")
+            XCTAssertEqual(index.codeStyles, reference.codeStyles, "step \(step)")
+            XCTAssertEqual(index.frontStyle, reference.frontStyle, "step \(step)")
+            let whole = NSTextStorage(string: text as String)
+            MarkdownHighlighter.apply(to: whole, fontSize: 14, index: reference)
+            if !storage.isEqual(to: whole) {
+                XCTFail("attributes differ on edit \(step) at \(before), inserted \(inserted.debugDescription), dirty \(dirty), text \(text)")
+                return
+            }
+            for pos in Set([0, from, text.length]) {
+                XCTAssertEqual(index.fence(at: pos, in: text)?.open, reference.fence(at: pos, in: text)?.open)
+                XCTAssertEqual(index.fence(at: pos, in: text)?.close, reference.fence(at: pos, in: text)?.close)
+            }
+        }
+    }
+
+    @MainActor func testAlternativeLineEndingsMatchWholeDocumentRules() {
+        for separator in ["\r", "\u{2028}", "\u{2029}", "\u{0085}", "\u{000B}", "\u{000C}"] {
+            let prefix = "~~~" + separator
+            let storage = NSTextStorage(string: prefix)
+            let index = SourceTextIndex()
+            index.rebuild(prefix as NSString)
+            MarkdownHighlighter.apply(to: storage, fontSize: 14, index: index)
+            XCTAssertTrue(index.codeStyles.isEmpty)
+            // Adding an LF on a later TextKit line turns the preceding opener into an unclosed fence.
+            let pos = storage.length
+            storage.replaceCharacters(in: NSRange(location: pos, length: 0), with: "x\n")
+            let dirty = index.update(storage.string as NSString, editedRange: NSRange(location: pos, length: 2), delta: 2)
+            MarkdownHighlighter.apply(to: storage, fontSize: 14, index: index, range: dirty)
+            let full = NSRange(location: 0, length: storage.length)
+            XCTAssertEqual(dirty, full)
+            XCTAssertEqual(index.codeStyles, [full])
+            XCTAssertEqual(storage.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? NSColor, MarkdownHighlighter.fence)
+        }
+        let text = NSMutableString(string: String(repeating: "line\r\n", count: 100))
+        let index = SourceTextIndex()
+        index.rebuild(text)
+        func replace(_ range: NSRange, with replacement: String) -> NSRange {
+            text.replaceCharacters(in: range, with: replacement)
+            let new = NSRange(location: range.location, length: replacement.utf16.count)
+            return index.update(text, editedRange: new, delta: new.length - range.length)
+        }
+        XCTAssertLessThan(replace(NSRange(location: 1, length: 1), with: "x").length, 25)
+        XCTAssertEqual(replace(NSRange(location: 5, length: 1), with: "").length, text.length)
+        XCTAssertEqual(replace(NSRange(location: 5, length: 0), with: "\n").length, text.length)
+        XCTAssertLessThan(replace(NSRange(location: 1, length: 1), with: "y").length, 25)
+    }
+
+    func testFenceBoundariesAndLargerCloser() {
+        let text = "plain\r\n  ~~~~swift\r\ncode\r\n~~~\r\n~~~~~ \r\nafter\r\n```\nopen" as NSString
+        let index = SourceTextIndex()
+        index.rebuild(text)
+        let block = index.fence(at: text.range(of: "code").location, in: text)
+        XCTAssertEqual(block.map { text.substring(with: $0.open) }, "  ~~~~swift\r\n")
+        XCTAssertEqual(block?.close.map(text.substring(with:)), "~~~~~ \r\n")
+        XCTAssertNil(index.fence(at: text.range(of: "after").location, in: text))
+        XCTAssertNotNil(index.fence(at: text.length, in: text))
+        XCTAssertNil(index.fence(at: text.length, in: text)?.close)
+    }
+
+    func testSmallEditKeepsHighlightLocalAndCrossingLimitRestylesAll() {
+        let text = NSMutableString(string: String(repeating: "### title\nplain\n", count: 8000))
+        let index = SourceTextIndex()
+        index.rebuild(text)
+        let pos = text.length / 2
+        text.insert("中", at: pos)
+        let dirty = index.update(text, editedRange: NSRange(location: pos, length: 1), delta: 1)
+        XCTAssertLessThan(dirty.length, 30)
+        let count = SourceTextIndex.highlightLimit + 1 - text.length
+        text.append(String(repeating: "x", count: count))
+        let bigRange = index.update(text, editedRange: NSRange(location: text.length - count, length: count), delta: count)
+        XCTAssertEqual(bigRange, NSRange(location: 0, length: text.length))
+    }
+    @MainActor func testSearchKeepsOffscreenMatchesNavigableAndIgnoresStaleRanges() async throws {
+        _ = NSApplication.shared
+        let session = DocumentSession(templateURL: nil)
+        let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 230, height: 90))
+        let view = MarkPeakTextView(frame: NSRect(x: 0, y: 0, width: 230, height: 20_000))
+        scroll.documentView = view
+        let text = String(repeating: "hit text\n", count: 600)
+        view.string = text
+        view.sourceIndex.rebuild(text as NSString)
+        session.editor = view
+        session.mode = .edit
+        if !session.sourceVisible { session.toggleSourcePane() }
+        session.showFind()
+        session.findQuery = "hit"
+        XCTAssertEqual(session.findCount, 600)
+        XCTAssertEqual(session.findIndex, 1)
+        let last = (text as NSString).range(of: "hit", options: .backwards)
+        let layout = try XCTUnwrap(view.layoutManager)
+        XCTAssertNil(layout.temporaryAttribute(.backgroundColor, atCharacterIndex: last.location, effectiveRange: nil))
+        session.findPrevious()
+        XCTAssertEqual(session.findIndex, 600)
+        XCTAssertEqual(view.selectedRange(), last)
+
+        // Simulate TextKit's synchronous character edit before the deferred search refresh (as during IME).
+        view.string = "final"
+        view.sourceIndex.rebuild("final")
+        view.setSelectedRange(NSRange(location: 5, length: 0))
+        session.updateEditorFindHighlights()
+        session.findNext()
+        XCTAssertEqual(view.selectedRange(), NSRange(location: 5, length: 0))
+        session.editorTextDidChange()
+        try await Task.sleep(nanoseconds: 230_000_000)
+        XCTAssertEqual(session.findCount, 0)
+        XCTAssertEqual(session.findIndex, 0)
+    }
+
+    @MainActor func testExternalUpdatePreservesUnicodeAndSelection() {
+        _ = NSApplication.shared
+        let session = DocumentSession(templateURL: nil)
+        let editor = EditorView(text: .constant(""), session: session)
+        let coordinator = editor.makeCoordinator()
+        let view = MarkPeakTextView(frame: NSRect(x: 0, y: 0, width: 250, height: 150))
+        view.string = "🙂文字😀 END"
+        view.sourceIndex.rebuild(view.string as NSString)
+        view.textStorage?.delegate = coordinator
+        coordinator.textView = view
+        view.setSelectedRange(NSRange(location: (view.string as NSString).length, length: 0))
+        coordinator.applyExternal("🙃文字😁 END")
+        XCTAssertEqual(view.string, "🙃文字😁 END")
+        XCTAssertEqual(view.selectedRange().location, view.string.utf16.count)
+        coordinator.replaceExternal(NSRange(location: 2, length: 2), with: "中文输入")
+        XCTAssertEqual(view.string, "🙃中文输入😁 END")
+        XCTAssertEqual(view.selectedRange().location, view.string.utf16.count)
+    }
+}

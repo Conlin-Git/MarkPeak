@@ -4,9 +4,35 @@
 
   // 节点在用到时再取：脚本在 <head> 中执行时 body 尚未解析
   const $content = () => document.getElementById('content');
+  const $hint = () => document.getElementById('document-hint');
   const post = (msg) => { try { window.webkit.messageHandlers.markpeak.postMessage(msg); } catch (_) { /* 非 App 环境 */ } };
   const escapeHtml = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   const fenceLang = (info) => (info || '').trim().split(/\s+/)[0].toLowerCase();
+  // 每窗口限定缓存的文本总量及条目数，大型单个代码块直接走常规渲染。
+  const highlights = new Map();
+  const highlightBudget = 512 * 1024;
+  let highlightSize = 0;
+  function highlightedCode(code, lang) {
+    const key = lang + '\0' + code;
+    if (highlights.has(key)) {
+      const html = highlights.get(key);
+      highlights.delete(key);
+      highlights.set(key, html);
+      return html;
+    }
+    const html = hljs.highlight(code, { language: lang, ignoreIllegals: true }).value;
+    const size = key.length + html.length;
+    if (size <= highlightBudget) {
+      while (highlights.size >= 128 || highlightSize + size > highlightBudget) {
+        const oldest = highlights.keys().next().value;
+        highlightSize -= oldest.length + highlights.get(oldest).length;
+        highlights.delete(oldest);
+      }
+      highlights.set(key, html);
+      highlightSize += size;
+    }
+    return html;
+  }
 
   const md = window.markdownit({
     html: true,
@@ -16,7 +42,7 @@
       lang = fenceLang(lang);
       if (lang && window.hljs && hljs.getLanguage(lang)) {
         try {
-          const body = hljs.highlight(code, { language: lang, ignoreIllegals: true }).value;
+          const body = highlightedCode(code, lang);
           return `<pre><code class="hljs language-${escapeHtml(lang)}">${body}</code></pre>`;
         } catch (_) { /* 退回纯文本 */ }
       }
@@ -67,22 +93,21 @@
   // GFM 任务列表：- [ ] / - [x]
   md.core.ruler.after('inline', 'markpeak_task_lists', (state) => {
     const tokens = state.tokens;
-    for (let i = 2; i < tokens.length; i++) {
+    const lists = [];
+    for (let i = 0; i < tokens.length; i++) {
       const t = tokens[i];
-      if (t.type !== 'inline' || tokens[i - 1].type !== 'paragraph_open' || tokens[i - 2].type !== 'list_item_open') continue;
+      if (t.type === 'bullet_list_open' || t.type === 'ordered_list_open') lists[t.level] = t;
+      if (i < 2 || t.type !== 'inline' || tokens[i - 1].type !== 'paragraph_open' || tokens[i - 2].type !== 'list_item_open') continue;
       const m = /^\[([ xX])\][ \t]/.exec(t.content);
       if (!m || !t.children.length || t.children[0].type !== 'text') continue;
       t.children[0].content = t.children[0].content.slice(4);
       const box = new state.Token('html_inline', '', 0);
+      box.meta = { taskCheckbox: true };
       box.content = `<input type="checkbox" disabled${m[1] === ' ' ? '' : ' checked'}>`;
       t.children.unshift(box);
       tokens[i - 2].attrJoin('class', 'task-item');
-      for (let j = i - 3; j >= 0; j--) {
-        if ((tokens[j].type === 'bullet_list_open' || tokens[j].type === 'ordered_list_open') && tokens[j].level === tokens[i - 2].level - 1) {
-          if (!(tokens[j].attrGet('class') || '').includes('task-list')) tokens[j].attrJoin('class', 'task-list');
-          break;
-        }
-      }
+      const list = lists[tokens[i - 2].level - 1];
+      if (list && !list.attrGet('class')?.split(/\s+/).includes('task-list')) list.attrJoin('class', 'task-list');
     }
   });
 
@@ -125,6 +150,8 @@
   const isRelative = (u) => u && !/^([a-z][a-z0-9+.-]*:|#|\/\/)/i.test(u);
   let baseHref = '';
   let blocks = [];
+  let lastAnchorBlock = 0;
+  let orderedBlockLines = true;
   let editable = false;
 
   function resolveURLs(root) {
@@ -160,23 +187,96 @@
   let blank = false;
   let editTail = null;
   let taskBoxes = [];
+  let renderedBlocks = [];
+
+  // 全文解析负责解析跨段引用和标题重名。比较最终 HTML，确保其他段落的编辑
+  // 改变引用或标题 ID 时，相应 DOM 也能更新。
+  function renderBlocks(root, text, canReuse) {
+    const env = { editable: true };
+    const tokens = md.parse(text, env);
+    const renderTokens = (group) => md.renderer.render(group, md.options, env);
+    // 原始 HTML 可以跨 Markdown 块闭合标签，必须作为一个 HTML 片段解析。
+    const hasRawHTML = tokens.some((t) => t.type === 'html_block' ||
+      t.children?.some((c) => c.type === 'html_inline' && !c.meta?.taskCheckbox));
+    if (hasRawHTML || blank) {
+      root.innerHTML = blank ? '<p><br></p>' : renderTokens(tokens);
+      resolveURLs(root);
+      renderedBlocks = [];
+      return;
+    }
+    const chunks = [];
+    for (let i = 0; i < tokens.length;) {
+      const start = i++;
+      if (tokens[start].nesting === 1) {
+        while (i < tokens.length && !(tokens[i].level === 0 && tokens[i].nesting === -1)) i++;
+        if (i < tokens.length) i++;
+      }
+      const html = renderTokens(tokens.slice(start, i));
+      const line = tokens[start].map?.[0] ?? 0;
+      const key = html.replace(/ data-(line|end|next)="(\d+)"/g, (_, name, value) => ` data-${name}="${value - line}"`);
+      chunks.push({ html, key, line });
+    }
+    const previous = renderedBlocks;
+    const reusable = canReuse && previous.length > 0 && previous.length === root.childElementCount;
+    let prefix = 0;
+    let suffix = 0;
+    if (reusable) {
+      const limit = Math.min(chunks.length, previous.length);
+      while (prefix < limit && chunks[prefix].key === previous[prefix].key) prefix++;
+      while (suffix < limit - prefix && chunks[chunks.length - 1 - suffix].key === previous[previous.length - 1 - suffix].key) suffix++;
+    }
+    if (!reusable || prefix + suffix < Math.max(chunks.length, previous.length)) {
+      const replacement = document.createElement('template');
+      replacement.innerHTML = chunks.slice(prefix, chunks.length - suffix).map((c) => c.html).join('');
+      resolveURLs(replacement.content);
+      if (prefix || suffix) {
+        const first = root.children[prefix];
+        const after = suffix ? previous[previous.length - suffix].el : null;
+        const cut = document.createRange();
+        if (first) cut.setStartBefore(first); else cut.setStart(root, root.childNodes.length);
+        if (after) cut.setEndBefore(after); else cut.setEnd(root, root.childNodes.length);
+        cut.deleteContents();
+        root.insertBefore(replacement.content, after);
+      } else {
+        root.replaceChildren(replacement.content);
+      }
+    }
+    // 内容相同、位置移动的块保留节点（包括图片与滚动容器），仅平移源码映射。
+    renderedBlocks = chunks.map(({ line, key }, i) => {
+      const el = root.children[i];
+      const old = i < prefix ? previous[i] : i >= chunks.length - suffix ? previous[i + previous.length - chunks.length] : null;
+      if (old && line !== old.line) {
+        const delta = line - old.line;
+        for (const node of [el, ...el.querySelectorAll('[data-line], [data-end], [data-next]')]) {
+          for (const name of ['line', 'end', 'next']) {
+            if (node.hasAttribute('data-' + name)) node.dataset[name] = String(Number(node.dataset[name]) + delta);
+          }
+        }
+      }
+      return { el, line, key };
+    });
+  }
 
   function render(src, base, edit, revision) {
+    const canReuse = !editedSinceRender && !observer?.takeRecords().length && baseHref === (base || '');
     stopObserving();
     baseHref = base || '';
     markdown = String(src || '');
+    if (renderRevision !== revision) editSequence = 0;
     renderRevision = revision;
     editedSinceRender = false;
     source = null;
+    editTail?.remove();
     editTail = null;
     const text = stripFrontMatter(markdown);
     blank = !text.trim();
     const root = $content();
-    find.hits = [];
-    find.ranges = [];
-    root.innerHTML = blank ? '' : md.render(text, { editable: true });
-    resolveURLs(root);
+    resetSearchPaint();
+    find.index = null;
+    renderBlocks(root, text, canReuse);
     blocks = Array.from(root.querySelectorAll('[data-line]'), (el) => ({ el, line: Number(el.dataset.line) }));
+    lastAnchorBlock = 0;
+    orderedBlockLines = blocks.every((b, i) => !i || b.line >= blocks[i - 1].line);
     taskBoxes = root.querySelectorAll('.task-item input[type="checkbox"]');
     applyMode(!!edit);
     restoreAnchor();
@@ -187,12 +287,7 @@
   function setMode(edit) {
     if (editable === edit) return;
     if (observer) {
-      const pending = observer.takeRecords();
-      if (pending.length) onMutations(pending);
-      if (emitTimer) {
-        clearTimeout(emitTimer);
-        emit();
-      }
+      flushEdits();
       stopObserving();
     }
     // 实际编辑后重建源码行映射，单纯切换模式则复用已高亮的 DOM。
@@ -201,17 +296,27 @@
       render(markdown, baseHref, edit, renderRevision);
     } else {
       applyMode(edit);
-      if (blank && find.q) runFind(find.q, true, false);
     }
     return { rebuilt, ...findInfo() };
   }
 
+  function firstAfter(count, isAfter) {
+    let lo = 0;
+    let hi = count;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (isAfter(mid)) hi = mid; else lo = mid + 1;
+    }
+    return lo;
+  }
+
   function scrollToLine(line, atEnd) {
     if (atEnd) { window.scrollTo(0, document.documentElement.scrollHeight); return; }
-    let prev = null; let next = null;
-    for (const b of blocks) {
-      if (b.line <= line) prev = b; else { next = b; break; }
-    }
+    const nextIndex = orderedBlockLines ? firstAfter(blocks.length, (i) => blocks[i].line > line) :
+      blocks.findIndex((b) => b.line > line);
+    const i = nextIndex < 0 ? blocks.length : nextIndex;
+    const prev = blocks[i - 1];
+    const next = blocks[i];
     if (!prev) { window.scrollTo(0, 0); return; }
     const top = (el) => el.getBoundingClientRect().top + window.scrollY;
     let y = top(prev.el);
@@ -256,12 +361,14 @@
   window.addEventListener('blur', () => setMeta(false));
 
   // ---------- 查找：在渲染结果中高亮全部匹配，当前项另色 ----------
-  const find = { q: '', hits: [], ranges: [], cur: -1 };
+  const find = { q: '', hits: [], cur: -1, index: null, visibility: null, refresh: 0, repaint: null, paintFrame: 0 };
+  const customHighlights = !!(window.CSS?.highlights && window.Highlight && window.IntersectionObserver);
   const FIND_SKIP = '.code-copy, .code-lang, style, script';
   const FIND_BLOCK = 'p, li, h1, h2, h3, h4, h5, h6, pre, td, th, blockquote, dt, dd, figcaption, div, table, ul, ol';
 
   // 文本节点按文档顺序拼成一个字符串，块之间插入分隔符，避免跨段落匹配
   function textIndex() {
+    if (find.index) return find.index;
     const nodes = [];
     let str = '';
     let lastBlock = null;
@@ -274,10 +381,11 @@
         if (str) str += '\u0000';
         lastBlock = block;
       }
-      nodes.push({ node: n, start: str.length, len: n.data.length });
+      nodes.push({ node: n, block: block || n.parentElement, start: str.length, len: n.data.length });
       str += n.data;
     }
-    return { str, nodes };
+    find.index = { str, nodes };
+    return find.index;
   }
 
   function clearMarks() {
@@ -302,62 +410,197 @@
     return mark;
   }
 
-  function runFind(q, keep, scroll) {
-    const prev = find.cur;
-    quiet(() => {
-      clearMarks();
-      find.q = q || '';
-      find.hits = [];
-      find.ranges = [];
-      find.cur = -1;
-      if (!find.q) return;
-      const { str, nodes } = textIndex();
-      const re = new RegExp(find.q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'giu');
-      for (let m = re.exec(str); m && find.ranges.length < 5000; m = re.exec(str)) {
-        find.ranges.push([m.index, m.index + m[0].length]);
-      }
-      // 倒序包裹：拆分文本节点时前半段留在原节点，前面匹配的偏移不受影响
-      find.hits = new Array(find.ranges.length);
-      let ni = nodes.length - 1;
-      for (let h = find.ranges.length - 1; h >= 0; h--) {
-        const [s, e] = find.ranges[h];
-        while (ni >= 0 && nodes[ni].start >= e) ni--;
-        const marks = [];
-        for (let k = ni; k >= 0; k--) {
-          const nd = nodes[k];
-          if (nd.start + nd.len <= s) break;
-          marks.unshift(wrapText(nd.node, Math.max(s, nd.start) - nd.start, Math.min(e, nd.start + nd.len) - nd.start));
+  function resetSearchPaint() {
+    cancelAnimationFrame(find.refresh);
+    cancelAnimationFrame(find.paintFrame);
+    find.refresh = 0;
+    find.paintFrame = 0;
+    find.repaint = null;
+    find.visibility?.disconnect();
+    find.visibility = null;
+    if (customHighlights) {
+      CSS.highlights.delete('mp-find');
+      CSS.highlights.delete('mp-current');
+    } else if (find.hits.length) {
+      quiet(clearMarks);
+      find.index = null; // 回退分支拆分、合并了真实文本节点
+    }
+  }
+
+  function invalidateFindIndex() {
+    find.index = null;
+    if (!find.q || find.refresh) return;
+    find.refresh = requestAnimationFrame(refreshFind);
+  }
+
+  function refreshFind() {
+    if (!find.q || find.index) return;
+    const info = runFind(find.q, true, false);
+    post({ type: 'findChanged', ...info });
+  }
+
+  function hitRange(hit) {
+    const range = document.createRange();
+    range.setStart(hit.a.node, hit.start - hit.a.start);
+    range.setEnd(hit.b.node, hit.end - hit.b.start);
+    return range;
+  }
+
+  function observeSearchGroups(groups) {
+    const visible = new Set();
+    function paint() {
+      if (find.visibility !== observer || !find.index) return;
+      const ranges = [];
+      function collect(hits, start, end) {
+        if (end - start > 32) {
+          // 同一超长段落或代码块可包含数千项；用涵盖整段匹配的 Range
+          // 剔除屏外的一半。折行、RTL、行内元素也包含在该矩形中。
+          const span = hitRange(hits[start]);
+          const last = hits[end - 1];
+          span.setEnd(last.b.node, last.end - last.b.start);
+          const box = span.getBoundingClientRect();
+          if (box.bottom < -100 || box.top > innerHeight + 100) return;
+          if (box.top < -100 || box.bottom > innerHeight + 100) {
+            const mid = (start + end) >>> 1;
+            collect(hits, start, mid);
+            collect(hits, mid, end);
+            return;
+          }
         }
-        find.hits[h] = marks;
+        for (let i = start; i < end; i++) ranges.push(hitRange(hits[i]));
+      }
+      for (const el of visible) collect(groups.get(el), 0, groups.get(el).length);
+      CSS.highlights.set('mp-find', new Highlight(...ranges));
+      const current = CSS.highlights.get('mp-current');
+      if (current) {
+        CSS.highlights.delete('mp-current');
+        CSS.highlights.set('mp-current', current);
+      }
+    }
+    const observer = new IntersectionObserver((entries) => {
+      for (const entry of entries) {
+        if (entry.isIntersecting) visible.add(entry.target);
+        else visible.delete(entry.target);
+      }
+      paint();
+    }, { rootMargin: '100px 0px' });
+    find.visibility = observer;
+    for (const [el, hits] of groups) {
+      observer.observe(el);
+      if (hits.length > 32) find.repaint = paint;
+    }
+  }
+
+  function scheduleFindPaint() {
+    if (!find.repaint || find.paintFrame) return;
+    find.paintFrame = requestAnimationFrame(() => {
+      find.paintFrame = 0;
+      find.repaint?.();
+    });
+  }
+  window.addEventListener('scroll', scheduleFindPaint, { passive: true, capture: true });
+  window.addEventListener('resize', scheduleFindPaint);
+
+  // 旧 WebKit 没有自定义高亮 API 时，保留原有的文本标记显示方式。
+  function paintLegacyHits(nodes) {
+    quiet(() => {
+      let i = nodes.length - 1;
+      for (let h = find.hits.length - 1; h >= 0; h--) {
+        const hit = find.hits[h];
+        while (nodes[i].start >= hit.end) i--;
+        hit.marks = [];
+        for (let j = i; j >= 0 && nodes[j].start + nodes[j].len > hit.start; j--) {
+          const nd = nodes[j];
+          hit.marks.unshift(wrapText(nd.node, Math.max(hit.start - nd.start, 0), Math.min(hit.end - nd.start, nd.len)));
+        }
       }
     });
+  }
+
+  function runFind(q, keep, scroll) {
+    const pending = observer?.takeRecords();
+    if (pending?.length) onMutations(pending);
+    const prev = find.cur;
+    resetSearchPaint();
+    find.q = q || '';
+    find.hits = [];
+    find.cur = -1;
+    if (!find.q) return findInfo();
+    const { str, nodes } = textIndex();
+    const re = new RegExp(find.q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'giu');
+    const groups = new Map();
+    let i = 0;
+    for (let m = re.exec(str); m && find.hits.length < 5000; m = re.exec(str)) {
+      const start = m.index;
+      const end = start + m[0].length;
+      while (i < nodes.length && nodes[i].start + nodes[i].len <= start) i++;
+      if (!nodes[i] || nodes[i].start > start) continue;
+      const a = nodes[i];
+      while (i + 1 < nodes.length && nodes[i + 1].start < end) i++;
+      const b = nodes[i];
+      if (a.block !== b.block || end > b.start + b.len) continue;
+      const hit = { start, end, a, b, index: find.hits.length };
+      find.hits.push(hit);
+      if (!groups.has(a.block)) groups.set(a.block, []);
+      groups.get(a.block).push(hit);
+    }
     if (!find.hits.length) return findInfo();
+    if (customHighlights) observeSearchGroups(groups);
+    else paintLegacyHits(nodes);
     let idx = 0;
     if (keep && prev >= 0) {
       idx = Math.min(prev, find.hits.length - 1);
-    } else {
-      // 从当前可见位置往下找第一个
-      const i = find.hits.findIndex((marks) => marks[0] && marks[0].getBoundingClientRect().bottom >= 0);
-      idx = i < 0 ? 0 : i;
+    } else if (window.scrollY > 0) {
+      // 跳过在视口上方的整段文字，避免逐个读取这些匹配的布局。
+      let first = find.hits.length;
+      for (const [el, hits] of groups) {
+        if (hits[0].index >= first) break;
+        if (el.getBoundingClientRect().bottom < 0) continue;
+        const hit = hits.find((h) => h.index < first && (h.marks?.[0] || hitRange(h)).getBoundingClientRect().bottom >= 0);
+        if (hit) first = hit.index;
+      }
+      if (first < find.hits.length) idx = first;
     }
     setCurrent(idx, scroll);
     return findInfo();
   }
 
   function setCurrent(i, scroll) {
-    (find.hits[find.cur] || []).forEach((m) => m.classList.remove('current'));
+    const prev = find.hits[find.cur];
+    const hit = find.hits[i];
     find.cur = i;
-    const marks = find.hits[i] || [];
-    marks.forEach((m) => m.classList.add('current'));
-    if (scroll && marks[0]) {
-      const r = marks[0].getBoundingClientRect();
-      if (r.top < 64 || r.bottom > window.innerHeight - 24 || r.left < 0 || r.right > window.innerWidth) {
-        marks[0].scrollIntoView({ block: 'center', inline: 'nearest' });
+    if (!customHighlights) {
+      prev?.marks.forEach((m) => m.classList.remove('current'));
+      hit.marks.forEach((m) => m.classList.add('current'));
+      if (scroll) {
+        const rect = hit.marks[0].getBoundingClientRect();
+        if (rect.top < 64 || rect.bottom > window.innerHeight - 24 || rect.left < 0 || rect.right > window.innerWidth)
+          hit.marks[0].scrollIntoView({ block: 'center', inline: 'nearest' });
       }
+      return;
+    }
+    const range = hitRange(hit);
+    const paint = new Highlight(range);
+    // 部分 WebKit 版本按注册顺序决定重叠颜色，当前项亦最后注册。
+    paint.priority = 1;
+    CSS.highlights.delete('mp-current');
+    CSS.highlights.set('mp-current', paint);
+    if (scroll) {
+      const rect = () => range.getClientRects()[0] || range.getBoundingClientRect();
+      const pane = hit.a.node.parentElement.closest('pre, .table-wrap');
+      if (pane && pane.scrollWidth > pane.clientWidth) {
+        const box = pane.getBoundingClientRect();
+        const r = rect();
+        if (r.left < box.left) pane.scrollLeft += r.left - box.left;
+        else if (r.right > box.right) pane.scrollLeft += r.right - box.right;
+      }
+      const r = rect();
+      if (r.top < 64 || r.bottom > window.innerHeight - 24) window.scrollBy(0, r.top - (window.innerHeight - r.height) / 2);
     }
   }
 
   function stepFind(delta) {
+    if (find.refresh) refreshFind();
     if (find.hits.length) setCurrent((find.cur + delta + find.hits.length) % find.hits.length, true);
     return findInfo();
   }
@@ -366,39 +609,41 @@
     return { count: find.hits.length, index: find.cur + 1 };
   }
 
-  // 关闭查找：去掉高亮，并选中当前匹配，方便接着复制或编辑
   function closeFind(select) {
-    const range = select ? find.ranges[find.cur] : null;
-    quiet(clearMarks);
+    if (find.refresh) refreshFind();
+    const hit = select && find.hits[find.cur];
+    resetSearchPaint();
+    if (hit) {
+      let range;
+      if (customHighlights) {
+        range = hitRange(hit);
+      } else {
+        const { nodes } = textIndex();
+        const a = nodes.find((n) => n.start <= hit.start && n.start + n.len > hit.start);
+        const b = nodes.find((n) => n.start < hit.end && n.start + n.len >= hit.end);
+        if (a && b) range = hitRange({ ...hit, a, b });
+      }
+      if (range) {
+        const sel = window.getSelection();
+        sel.removeAllRanges();
+        sel.addRange(range);
+      }
+    }
     find.q = '';
     find.hits = [];
-    find.ranges = [];
     find.cur = -1;
-    if (range) selectOffsets(range[0], range[1]);
-  }
-
-  function selectOffsets(s, e) {
-    const { nodes } = textIndex();
-    const at = (o) => {
-      const nd = nodes.find((x) => o >= x.start && o <= x.start + x.len);
-      return nd ? [nd.node, o - nd.start] : null;
-    };
-    const a = at(s);
-    const b = at(e);
-    if (!a || !b) return;
-    const r = document.createRange();
-    r.setStart(a[0], a[1]);
-    r.setEnd(b[0], b[1]);
-    const sel = window.getSelection();
-    sel.removeAllRanges();
-    sel.addRange(r);
+    find.index = null;
   }
 
   // ---------- 所见即所得：直接编辑渲染结果，按 Markdown 写回 ----------
   // 只支持 Markdown 能表达的格式；未改动的顶层块原样写回源码，只有改过的块重新生成 Markdown。
   let source = null;
   let dirty = new WeakSet();
-  const originalImageBlocks = new WeakMap();
+  let originalImageBlocks = new WeakMap();
+  let editSequence = 0;
+  let pendingBlock = null;
+  let changedStructure = false;
+  let lastEditedBlock = null;
   let observer = null;
   let emitTimer = 0;
   let codeLangTarget = null;
@@ -455,6 +700,7 @@
     clearTimeout(emitTimer);
     emitTimer = 0;
     activePre = null;
+    composing = false;
     imageRange = null;
     hideToolbar();
   }
@@ -464,7 +710,9 @@
     const root = $content();
     document.body.classList.toggle('mp-editing', edit);
     if (edit) scheduleThumb();
-    if (blank) root.innerHTML = edit ? '<p><br></p>' : '<p class="empty-hint">空白文档 · 切换到「编辑」开始书写</p>';
+    const hint = $hint();
+    hint.textContent = edit ? '直接在这里书写…' : '空白文档 · 切换到「编辑」开始书写';
+    hint.hidden = !blank;
     for (const box of taskBoxes) box.disabled = !edit;
     if (!edit) {
       root.removeAttribute('contenteditable');
@@ -484,6 +732,10 @@
       while (prefix.length && !prefix[prefix.length - 1].trim()) prefix.pop();
       source = { lines, prefix, trailingNewline: !markdown || markdown.endsWith('\n') };
       dirty = new WeakSet();
+      originalImageBlocks = new WeakMap();
+      lastEditedBlock = null;
+      pendingBlock = null;
+      changedStructure = false;
       for (const el of root.querySelectorAll('span, font')) if (!el.closest('pre')) el.setAttribute('data-mp-keep', '');
     }
     const last = root.lastElementChild;
@@ -497,16 +749,48 @@
     reportState();
   }
 
+  // WebKit 清空编辑区后可能保留一个段落或一个换行。文字、图片及其他块都属于正文。
+  function updateEditingHint() {
+    const root = $content();
+    const block = root.firstChild;
+    const line = block?.nodeName === 'P' || block?.nodeName === 'DIV' ? block : root;
+    const child = line.firstChild;
+    const empty = block === root.lastChild && (!child || (child === line.lastChild &&
+      (child.nodeName === 'BR' || (child.nodeType === Node.TEXT_NODE && child.data === ''))));
+    $hint().hidden = composing || !empty;
+  }
+
+  let composing = false;
+  document.addEventListener('compositionstart', (event) => {
+    if (!editable || !$content().contains(event.target)) return;
+    composing = true;
+    $hint().hidden = true;
+  });
+  document.addEventListener('compositionend', () => {
+    if (!composing) return;
+    composing = false;
+    if (editable) updateEditingHint();
+  });
+
   function onMutations(records) {
+    invalidateFindIndex();
     const root = $content();
     for (const r of records) {
       if (r.target === root) {
+        changedStructure = true;
         r.addedNodes.forEach((n) => dirty.add(n));
         continue;
       }
       const top = topOf(r.target);
-      if (top) dirty.add(top);
+      if (top) {
+        dirty.add(top);
+        if (pendingBlock && pendingBlock !== top) changedStructure = true;
+        pendingBlock = top;
+      } else {
+        changedStructure = true;
+      }
     }
+    updateEditingHint();
     editedSinceRender = true;
     scheduleEmit();
   }
@@ -516,10 +800,63 @@
     emitTimer = setTimeout(emit, 80);
   }
 
+  function flushEdits() {
+    const pending = observer?.takeRecords();
+    if (pending?.length) onMutations(pending);
+    if (emitTimer) {
+      clearTimeout(emitTimer);
+      emit();
+    }
+  }
+
+  document.addEventListener('focusout', (event) => {
+    if (editable && $content().contains(event.target) && !$content().contains(event.relatedTarget)) flushEdits();
+  });
+
   function emit() {
     emitTimer = 0;
-    markdown = serializeDoc();
-    post({ type: 'edited', markdown, revision: renderRevision });
+    const block = changedStructure ? null : pendingBlock;
+    pendingBlock = null;
+    changedStructure = false;
+    let offset = 0;
+    let before = markdown;
+    const baseLength = markdown.length;
+    let after;
+    // 连续编辑同一个非空块时，外围空行和相邻原始块的拼接方式已经确定。
+    if (block && lastEditedBlock?.el === block && block.parentNode === $content() && !originalImageBlocks.has(block)) {
+      const lines = blockMd(block).split('\n');
+      while (lines.length && !lines[lines.length - 1].trim()) lines.pop();
+      if (lines.length) {
+        offset = lastEditedBlock.offset;
+        before = lastEditedBlock.text;
+        after = lines.join('\n');
+        lastEditedBlock.text = after;
+      }
+    }
+    const fullDocument = after === undefined;
+    if (fullDocument) {
+      lastEditedBlock = null;
+      after = serializeDoc(block);
+    }
+    if (before === after) return;
+    const patch = textChange(before, after);
+    patch.offset += offset;
+    markdown = fullDocument ? after :
+      markdown.slice(0, patch.offset) + patch.replacement + markdown.slice(patch.offset + patch.length);
+    post({ type: 'edited', revision: renderRevision, sequence: ++editSequence, baseLength, ...patch });
+  }
+
+  // JS 与 NSString 都以 UTF-16 计数，传递的字符串边界必须保留完整的代理对。
+  function textChange(before, after) {
+    let start = 0;
+    const common = Math.min(before.length, after.length);
+    while (start < common && before.charCodeAt(start) === after.charCodeAt(start)) start++;
+    let tail = 0;
+    while (tail < common - start && before.charCodeAt(before.length - 1 - tail) === after.charCodeAt(after.length - 1 - tail)) tail++;
+    const low = (n) => n >= 0xdc00 && n <= 0xdfff;
+    if (start && low(before.charCodeAt(start))) start--;
+    if (tail && low(before.charCodeAt(before.length - tail))) tail--;
+    return { offset: start, length: before.length - start - tail, replacement: after.slice(start, after.length - tail) };
   }
 
   // ----- DOM → Markdown -----
@@ -537,7 +874,7 @@
     return { start, end: Number(src.dataset.end), next: Number(src.dataset.next) };
   }
 
-  function serializeDoc() {
+  function serializeDoc(track) {
     const used = new Set();
     const parts = blockUnits($content()).map((unit) => {
       let text;
@@ -546,21 +883,30 @@
         if (text === originalImageBlocks.get(unit.el)) dirty.delete(unit.el);
       }
       const info = unit.el ? infoOf(unit.el, used) : null;
-      return { info, text: info ? '' : (text ?? unitMd(unit)) };
+      return { el: unit.el, info, text: info ? '' : (text ?? unitMd(unit)) };
     });
     const out = source.prefix.slice();
     if (out.length) out.push('');
+    let offset = 0;
+    const append = (lines) => {
+      for (const line of lines) out.push(line);
+    };
     for (let i = 0; i < parts.length; i++) {
       const p = parts[i];
       const n = parts[i + 1];
       if (p.info && n && n.info && n.info.start === p.info.next) {
-        out.push(...source.lines.slice(p.info.start, p.info.next));
+        append(source.lines.slice(p.info.start, p.info.next));
         continue;
       }
       const body = p.info ? source.lines.slice(p.info.start, p.info.end) : (p.text ? p.text.split('\n') : []);
       while (body.length && !body[body.length - 1].trim()) body.pop();
       if (!body.length) continue;
-      out.push(...body, '');
+      if (track && track === p.el && !p.info && !originalImageBlocks.has(track)) {
+        for (const line of out) offset += line.length + 1;
+        lastEditedBlock = { el: track, offset, text: body.join('\n') };
+      }
+      append(body);
+      out.push('');
     }
     while (out.length && !out[out.length - 1].trim()) out.pop();
     return out.join('\n') + (out.length && source.trailingNewline ? '\n' : '');
@@ -972,7 +1318,7 @@
     const lang = (label ? label.textContent : '').trim().toLowerCase();
     const text = codeText(pre);
     if (lang && window.hljs && hljs.getLanguage(lang)) {
-      code.innerHTML = hljs.highlight(text, { language: lang, ignoreIllegals: true }).value;
+      code.innerHTML = highlightedCode(text, lang);
     } else {
       code.textContent = text;
     }
@@ -1697,7 +2043,7 @@
 
   // 去掉界面元素与内部属性
   function clean(root) {
-    root.querySelectorAll('.code-copy, .code-lang, .empty-hint').forEach((el) => el.remove());
+    root.querySelectorAll('.code-copy, .code-lang').forEach((el) => el.remove());
     root.querySelectorAll('mark.mp-find, .mp-raw').forEach((el) => el.replaceWith(...el.childNodes));
     root.querySelectorAll('*').forEach((el) => {
       for (const a of Array.from(el.attributes)) {
@@ -1729,6 +2075,7 @@
 
   function fragment(selectionOnly) {
     const root = document.createElement('div');
+    if (!editable && blank) return root;
     const sel = window.getSelection();
     if (selectionOnly && sel && !sel.isCollapsed && $content().contains(sel.anchorNode)) {
       for (let i = 0; i < sel.rangeCount; i++) root.appendChild(sel.getRangeAt(i).cloneContents());
@@ -1749,17 +2096,25 @@
   // 视口顶部（留白 28px 处）对应的源码行，可带小数；在文档最顶部时为 -1。与 scrollToLine 互逆
   function anchorLine() {
     if (window.scrollY <= 0 || !blocks.length) return -1;
-    const y = window.scrollY + 28;
-    const top = (el) => el.getBoundingClientRect().top + window.scrollY;
-    let prev = null; let prevTop = 0;
-    for (const b of blocks) {
-      const t = top(b.el);
-      if (t <= y) { prev = b; prevTop = t; continue; }
-      if (!prev) return -1;
-      if (b.line > prev.line && t > prevTop) return prev.line + (b.line - prev.line) * Math.min(1, (y - prevTop) / (t - prevTop));
-      return prev.line;
+    const top = (i) => blocks[i].el.getBoundingClientRect().top;
+    let i = lastAnchorBlock;
+    // 自定义 HTML 或直接编辑后的节点布局可能没有单调性，保留文档顺序。
+    if (renderedBlocks.length && !editedSinceRender) {
+      if (top(i) > 28 || (i + 1 < blocks.length && top(i + 1) <= 28)) {
+        i = firstAfter(blocks.length, (n) => top(n) > 28) - 1;
+      }
+    } else {
+      const next = blocks.findIndex((_, n) => top(n) > 28);
+      i = (next === -1 ? blocks.length : next) - 1;
     }
-    return prev ? prev.line : -1;
+    if (i < 0) return -1;
+    lastAnchorBlock = i;
+    const prev = blocks[i];
+    const next = blocks[i + 1];
+    if (!next || next.line <= prev.line) return prev.line;
+    const prevTop = top(i);
+    const nextTop = top(i + 1);
+    return nextTop > prevTop ? prev.line + (next.line - prev.line) * Math.min(1, (28 - prevTop) / (nextTop - prevTop)) : prev.line;
   }
 
   // 文档仍由 WebKit 原生滚动。滑块仅负责指示位置和鼠标拖动。
@@ -1821,6 +2176,11 @@
 
   window.MarkPeak = {
     render,
+    editSnapshot: (revision) => revision === renderRevision ? { markdown, sequence: editSequence } : null,
+    finishVisualEdit(revision, sequence) {
+      flushEdits();
+      return revision === renderRevision && sequence < editSequence ? { markdown, sequence: editSequence } : null;
+    },
     scrollToLine,
     anchor: () => anchor,
     find: (q) => runFind(q, false, true),

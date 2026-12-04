@@ -55,19 +55,35 @@ struct EditorView: NSViewRepresentable {
         coordinator.textView = textView
         coordinator.fontSize = 14 * session.zoom
         textView.string = text
+        textView.sourceIndex.rebuild(storage.string as NSString)
+        storage.delegate = coordinator
         coordinator.restyle()
         NotificationCenter.default.addObserver(coordinator, selector: #selector(Coordinator.boundsDidChange),
                                                name: NSView.boundsDidChangeNotification, object: scroll.contentView)
         session.editor = textView
         session.editorScrollSync = { [weak coordinator] in coordinator?.syncPreview() }
         session.editorScrollToLine = { [weak coordinator] line in coordinator?.scroll(toLine: line) }
+        session.applySourcePatch = { [weak coordinator] oldText, range, replacement in
+            guard let coordinator, let view = coordinator.textView, coordinator.parent.session.sourceVisible,
+                  !view.hasMarkedText(), (view.string as NSString).isEqual(to: oldText) else { return }
+            coordinator.replaceExternal(range, with: replacement)
+        }
+        DispatchQueue.main.async { [weak session] in session?.sourceEditorDidAppear() }
         return scroll
     }
 
     func updateNSView(_ scroll: NSScrollView, context: Context) {
         let coordinator = context.coordinator
         coordinator.parent = self
-        guard let textView = coordinator.textView else { return }
+        guard session.sourceVisible else {
+            coordinator.wasVisible = false
+            return
+        }
+        guard let textView = coordinator.textView, !textView.hasMarkedText() else { return }
+        if !coordinator.wasVisible {
+            coordinator.wasVisible = true
+            DispatchQueue.main.async { [weak session] in session?.sourceEditorDidAppear() }
+        }
         let size = 14 * session.zoom
         var needsRestyle = false
         if coordinator.fontSize != size {
@@ -75,9 +91,8 @@ struct EditorView: NSViewRepresentable {
             needsRestyle = true
         }
         // 外部改动（分栏右侧的可视化编辑、撤销到文件、外部编辑器修改后重新载入）
-        if textView.string != text, !textView.hasMarkedText() {
+        if !(textView.string as NSString).isEqual(to: text) {
             coordinator.applyExternal(text)
-            needsRestyle = true
         }
         if needsRestyle { coordinator.restyle() }
     }
@@ -87,11 +102,12 @@ struct EditorView: NSViewRepresentable {
     }
 
     @MainActor
-    final class Coordinator: NSObject, NSTextViewDelegate {
+    final class Coordinator: NSObject, NSTextViewDelegate, @preconcurrency NSTextStorageDelegate {
         var parent: EditorView
-        weak var textView: NSTextView?
+        weak var textView: MarkPeakTextView?
         var fontSize: CGFloat = 14
-        private var lineStarts: [Int]?
+        var wasVisible = true
+        private var pendingStyle: NSRange?
         private var syncScheduled = false
         /// 程序改动文字 / 滚动时不反向同步预览，避免打断右侧的编辑
         private var suppressSync = false
@@ -108,7 +124,7 @@ struct EditorView: NSViewRepresentable {
 
         /// 只替换变化的部分：保留滚动位置和选区
         func applyExternal(_ text: String) {
-            guard let textView, let storage = textView.textStorage else { return }
+            guard let textView else { return }
             let old = textView.string as NSString
             let new = text as NSString
             let common = min(old.length, new.length)
@@ -117,28 +133,35 @@ struct EditorView: NSViewRepresentable {
             var suffix = 0
             while suffix < common - prefix,
                   old.character(at: old.length - 1 - suffix) == new.character(at: new.length - 1 - suffix) { suffix += 1 }
-            let range = NSRange(location: prefix, length: old.length - prefix - suffix)
+            // 不同 emoji 可能共享一个 UTF-16 代理项，替换范围必须覆盖完整字符。
+            if prefix > 0, prefix < old.length, CFStringIsSurrogateLowCharacter(old.character(at: prefix)) { prefix -= 1 }
+            if suffix > 0, suffix < old.length, CFStringIsSurrogateLowCharacter(old.character(at: old.length - suffix)) { suffix -= 1 }
             let replacement = new.substring(with: NSRange(location: prefix, length: new.length - prefix - suffix))
-            let delta = new.length - old.length
+            replaceExternal(NSRange(location: prefix, length: old.length - prefix - suffix), with: replacement)
+        }
+
+        func replaceExternal(_ range: NSRange, with replacement: String) {
+            guard let textView, let storage = textView.textStorage, NSMaxRange(range) <= storage.length else { return }
+            let delta = (replacement as NSString).length - range.length
             let selection = textView.selectedRanges.map { $0.rangeValue }
             beginSuppressingSync()
             storage.replaceCharacters(in: range, with: replacement)
             textView.selectedRanges = selection.map { r in
                 var loc = r.location
                 if loc >= NSMaxRange(range) { loc += delta } else if loc > range.location { loc = range.location }
-                loc = min(max(0, loc), new.length)
-                return NSValue(range: NSRange(location: loc, length: min(r.length, new.length - loc)))
+                loc = min(max(0, loc), storage.length)
+                return NSValue(range: NSRange(location: loc, length: min(r.length, storage.length - loc)))
             }
-            lineStarts = nil
             undo.removeAllActions()
+            applyPendingStyles()
+            parent.session.editorTextDidChange()
         }
 
         /// 滚动到源码第 line 行（从 0 开始，可带小数表示行内位置；负数为文档顶部）
         func scroll(toLine line: Double) {
             guard let textView, let layout = textView.layoutManager, let container = textView.textContainer,
                   let scroll = textView.enclosingScrollView else { return }
-            _ = self.line(at: 0)
-            guard let starts = lineStarts else { return }
+            let starts = textView.sourceIndex.starts
             func top(_ line: Int) -> CGFloat {
                 let index = starts[min(max(0, line), starts.count - 1)]
                 let glyphs = layout.glyphRange(forCharacterRange: NSRange(location: index, length: 0), actualCharacterRange: nil)
@@ -166,27 +189,47 @@ struct EditorView: NSViewRepresentable {
 
         func textDidChange(_ notification: Notification) {
             guard let textView else { return }
-            lineStarts = nil
             parent.text = textView.string
             // 输入法组字过程中不改属性，否则会打断中文输入
             if !textView.hasMarkedText() {
-                restyle()
+                applyPendingStyles()
                 parent.session.editorTextDidChange()
             }
         }
 
-        func restyle() {
+        func textStorage(_ storage: NSTextStorage, didProcessEditing actions: NSTextStorageEditActions,
+                         range editedRange: NSRange, changeInLength delta: Int) {
+            guard actions.contains(.editedCharacters), let textView else { return }
+            // IME 可能在 didChangeText 前多次编辑，此时先前的待着色范围也会移动。
+            let dirty = textView.sourceIndex.update(storage.string as NSString, editedRange: editedRange, delta: delta)
+            if let pending = pendingStyle {
+                let start = min(pending.location, editedRange.location)
+                let end = min(storage.length, max(NSMaxRange(editedRange), NSMaxRange(pending) + max(0, delta)))
+                pendingStyle = NSUnionRange(dirty, NSRange(location: start, length: max(0, end - start)))
+            } else {
+                pendingStyle = dirty
+            }
+        }
+
+        private func applyPendingStyles() {
+            guard let dirty = pendingStyle else { return }
+            restyle(range: dirty)
+        }
+
+        func restyle(range: NSRange? = nil) {
             guard let textView, let storage = textView.textStorage else { return }
-            MarkdownHighlighter.apply(to: storage, fontSize: fontSize)
+            pendingStyle = nil
+            MarkdownHighlighter.apply(to: storage, fontSize: fontSize, index: textView.sourceIndex, range: range)
             textView.typingAttributes = MarkdownHighlighter.baseAttributes(fontSize: fontSize)
         }
 
         @objc func boundsDidChange(_ note: Notification) {
-            guard parent.session.sourceVisible, !syncScheduled, !suppressSync else { return }
+            guard parent.session.sourceVisible, !syncScheduled else { return }
             syncScheduled = true
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.syncScheduled = false
+                self.parent.session.updateEditorFindHighlights()
                 if !self.suppressSync { self.syncPreview() }
             }
         }
@@ -201,28 +244,7 @@ struct EditorView: NSViewRepresentable {
             point.y = max(0, point.y - textView.textContainerOrigin.y)
             let glyph = layout.glyphIndex(for: point, in: container)
             let index = layout.characterIndexForGlyph(at: glyph)
-            parent.session.scrollPreview(toLine: line(at: index), atEnd: atEnd)
-        }
-
-        private func line(at index: Int) -> Int {
-            if lineStarts == nil, let string = textView?.string as NSString? {
-                var starts = [0]
-                var range = NSRange(location: 0, length: string.length)
-                while true {
-                    let found = string.range(of: "\n", options: .literal, range: range)
-                    if found.location == NSNotFound { break }
-                    starts.append(found.location + 1)
-                    range = NSRange(location: found.location + 1, length: string.length - found.location - 1)
-                }
-                lineStarts = starts
-            }
-            guard let starts = lineStarts else { return 0 }
-            var lo = 0, hi = starts.count - 1
-            while lo < hi {
-                let mid = (lo + hi + 1) / 2
-                if starts[mid] <= index { lo = mid } else { hi = mid - 1 }
-            }
-            return lo
+            parent.session.scrollPreview(toLine: textView.sourceIndex.line(at: index), atEnd: atEnd)
         }
     }
 }
@@ -251,6 +273,8 @@ private final class SourceScroller: NSScroller {
 
 /// 正文栏最大宽度 760pt，窗口更宽时左右留白居中
 final class MarkPeakTextView: NSTextView {
+    let sourceIndex = SourceTextIndex()
+
     override func setFrameSize(_ newSize: NSSize) {
         let horizontal = max(32, (newSize.width - 760) / 2)
         if textContainerInset.width != horizontal {
@@ -269,8 +293,6 @@ enum MarkdownHighlighter {
     static let code = NSColor.dynamic(light: 0x9A3B52, dark: 0xF2A7BB)
     static let fence = NSColor.dynamic(light: 0x36597A, dark: 0x9CC3E6)
 
-    private static let maxLength = 400_000
-
     private static func rx(_ pattern: String, _ options: NSRegularExpression.Options = [.anchorsMatchLines]) -> NSRegularExpression {
         try! NSRegularExpression(pattern: pattern, options: options)
     }
@@ -286,9 +308,6 @@ enum MarkdownHighlighter {
     private static let strikeRx = rx(#"~~(?=\S)(.+?)(?<=\S)~~"#)
     private static let linkRx = rx(#"!?\[[^\]\n]*\]\([^)\n]*\)|<https?://[^>\s]+>"#)
     private static let inlineCodeRx = rx(#"(`+)(?!`)(.+?)(?<!`)\1(?!`)"#)
-    private static let fenceRx = rx(#"^ {0,3}(`{3,}|~{3,})[^\n]*\n[\s\S]*?(?:^ {0,3}\1[ \t]*$|\z)"#)
-    private static let frontMatterRx = rx(#"\A---[ \t]*\n[\s\S]*?\n(?:---|\.\.\.)[ \t]*$"#)
-
     static func baseAttributes(fontSize: CGFloat) -> [NSAttributedString.Key: Any] {
         let paragraph = NSMutableParagraphStyle()
         paragraph.lineHeightMultiple = 1.32
@@ -298,41 +317,52 @@ enum MarkdownHighlighter {
                 .paragraphStyle: paragraph]
     }
 
-    static func apply(to storage: NSTextStorage, fontSize: CGFloat) {
-        let full = NSRange(location: 0, length: storage.length)
-        let string = storage.string
+    static func apply(to storage: NSTextStorage, fontSize: CGFloat, index: SourceTextIndex, range requested: NSRange? = nil) {
+        let all = NSRange(location: 0, length: storage.length)
+        let full = requested.map { NSIntersectionRange($0, all) } ?? all
+        guard full.length > 0 else { return }
         storage.beginEditing()
         defer { storage.endEditing() }
         storage.setAttributes(baseAttributes(fontSize: fontSize), range: full)
-        guard storage.length <= maxLength else { return }
+        guard storage.length <= SourceTextIndex.highlightLimit else { return }
 
         let bold = NSFont.monospacedSystemFont(ofSize: fontSize, weight: .bold)
         let semibold = NSFont.monospacedSystemFont(ofSize: fontSize, weight: .semibold)
         let italic = NSFontManager.shared.convert(NSFont.monospacedSystemFont(ofSize: fontSize, weight: .regular), toHaveTrait: .italicFontMask)
 
-        func each(_ regex: NSRegularExpression, _ body: (NSTextCheckingResult) -> Void) {
-            regex.enumerateMatches(in: string, range: full) { match, _, _ in if let match { body(match) } }
+        let string = (storage.string as NSString).substring(with: full)
+        let local = NSRange(location: 0, length: full.length)
+        func each(_ regex: NSRegularExpression, _ body: (NSRange) -> Void) {
+            regex.enumerateMatches(in: string, range: local) { match, _, _ in
+                if let range = match?.range { body(NSRange(location: range.location + full.location, length: range.length)) }
+            }
         }
 
-        each(headingRx) { storage.addAttributes([.font: bold, .foregroundColor: heading], range: $0.range) }
-        each(headingMarkRx) { storage.addAttribute(.foregroundColor, value: accent, range: $0.range) }
-        each(quoteRx) { storage.addAttribute(.foregroundColor, value: muted, range: $0.range) }
-        each(listRx) { storage.addAttribute(.foregroundColor, value: accent, range: $0.range) }
-        each(taskRx) { storage.addAttribute(.foregroundColor, value: accent, range: $0.range) }
-        each(hrRx) { storage.addAttribute(.foregroundColor, value: muted, range: $0.range) }
-        each(boldRx) { storage.addAttribute(.font, value: semibold, range: $0.range) }
-        each(italicRx) { storage.addAttribute(.font, value: italic, range: $0.range) }
+        each(headingRx) { storage.addAttributes([.font: bold, .foregroundColor: heading], range: $0) }
+        each(headingMarkRx) { storage.addAttribute(.foregroundColor, value: accent, range: $0) }
+        each(quoteRx) { storage.addAttribute(.foregroundColor, value: muted, range: $0) }
+        each(listRx) { storage.addAttribute(.foregroundColor, value: accent, range: $0) }
+        each(taskRx) { storage.addAttribute(.foregroundColor, value: accent, range: $0) }
+        each(hrRx) { storage.addAttribute(.foregroundColor, value: muted, range: $0) }
+        each(boldRx) { storage.addAttribute(.font, value: semibold, range: $0) }
+        each(italicRx) { storage.addAttribute(.font, value: italic, range: $0) }
         each(strikeRx) {
-            storage.addAttributes([.strikethroughStyle: NSUnderlineStyle.single.rawValue, .foregroundColor: muted], range: $0.range)
+            storage.addAttributes([.strikethroughStyle: NSUnderlineStyle.single.rawValue, .foregroundColor: muted], range: $0)
         }
-        each(linkRx) { storage.addAttribute(.foregroundColor, value: accent, range: $0.range) }
-        each(inlineCodeRx) { storage.addAttribute(.foregroundColor, value: code, range: $0.range) }
+        each(linkRx) { storage.addAttribute(.foregroundColor, value: accent, range: $0) }
+        each(inlineCodeRx) { storage.addAttribute(.foregroundColor, value: code, range: $0) }
         // 代码块与 front matter 最后处理，覆盖内部的其他着色
         let plain = NSFont.monospacedSystemFont(ofSize: fontSize, weight: .regular)
-        each(fenceRx) {
-            storage.addAttributes([.font: plain, .foregroundColor: fence], range: $0.range)
-            storage.removeAttribute(.strikethroughStyle, range: $0.range)
+        for range in index.codeStyles {
+            if range.location >= NSMaxRange(full) { break }
+            let overlap = NSIntersectionRange(range, full)
+            guard overlap.length > 0 else { continue }
+            storage.addAttributes([.font: plain, .foregroundColor: fence], range: overlap)
+            storage.removeAttribute(.strikethroughStyle, range: overlap)
         }
-        each(frontMatterRx) { storage.addAttributes([.font: plain, .foregroundColor: muted], range: $0.range) }
+        if let range = index.frontStyle {
+            let overlap = NSIntersectionRange(range, full)
+            if overlap.length > 0 { storage.addAttributes([.font: plain, .foregroundColor: muted], range: overlap) }
+        }
     }
 }

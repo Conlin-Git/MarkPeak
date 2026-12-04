@@ -64,7 +64,8 @@ body {
 }
 ::selection { background: var(--selection); }
 
-.markpeak { max-width: 780px; margin: 0 auto; padding: 52px 56px 140px; overflow-wrap: break-word; }
+.markpeak, #document-hint { --content-top: 52px; max-width: 780px; margin: 0 auto; padding-inline: 56px; }
+.markpeak { padding-block: var(--content-top) 140px; overflow-wrap: break-word; }
 .markpeak > :first-child { margin-top: 0 !important; }
 
 .markpeak h1, .markpeak h2, .markpeak h3, .markpeak h4, .markpeak h5, .markpeak h6 {
@@ -155,20 +156,23 @@ body {
 .markpeak th, .markpeak td { border: 1px solid var(--border); padding: 8px 14px; text-align: left; vertical-align: top; }
 .markpeak th { background: var(--th-bg); font-weight: 600; color: var(--heading); }
 
-.markpeak .empty-hint { color: var(--muted); text-align: center; margin-top: 28vh; font-size: 15px; letter-spacing: .02em; }
+#document-hint {
+  position: absolute; inset: var(--content-top) 0 auto; color: var(--muted);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  pointer-events: none; user-select: none; -webkit-user-select: none;
+}
 
 /* 查找高亮 */
 .markpeak mark.mp-find { background: var(--find); color: inherit; padding: 0; border-radius: 2px; }
 .markpeak mark.mp-find.current { background: var(--find-current); color: var(--find-current-fg); box-shadow: 0 0 0 1px var(--find-current); }
+@media screen {
+  ::highlight(mp-find) { background-color: var(--find); }
+  ::highlight(mp-current) { background-color: var(--find-current); color: var(--find-current-fg); }
+}
 
 /* 所见即所得编辑 */
 .markpeak[contenteditable] { outline: none; caret-color: var(--accent); }
 .mp-editing .markpeak { padding-bottom: 45vh; }
-.mp-editing .markpeak > p:only-child:has(> br:only-child) { position: relative; }
-.mp-editing .markpeak > p:only-child:has(> br:only-child)::before {
-  content: "直接在这里书写 · 用上方工具栏设置标题、列表、代码块等格式";
-  position: absolute; left: 0; top: 0; color: var(--muted); pointer-events: none;
-}
 .mp-editing .markpeak .code-lang { opacity: .8; cursor: pointer; }
 .mp-editing .markpeak .code-lang:empty::before { content: "纯文本"; }
 .mp-editing .markpeak .code-block:hover .code-lang { opacity: 1; color: var(--accent); }
@@ -213,6 +217,7 @@ body {
 .hljs-strong { font-weight: 700; }
 
 @media print {
+  #document-hint { display: none; }
   :root {
     --bg: #FFFFFF; --fg: #1F2128; --heading: #111318; --muted: #5F6370; --border: #DEDBD2;
     --accent: #2463B5; --accent-line: rgba(36, 99, 181, .3); --code-inline-bg: #F1EFE8; --code-inline-fg: #8E3550;

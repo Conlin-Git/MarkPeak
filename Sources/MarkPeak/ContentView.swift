@@ -6,11 +6,18 @@ struct ContentView: View {
     @Binding var document: MarkdownDocument
     let fileURL: URL?
 
-    @StateObject private var session = DocumentSession()
+    @StateObject private var session: DocumentSession
     @AppStorage("splitFraction") private var splitFraction = 0.5
     @Environment(\.colorScheme) private var colorScheme
     @State private var didAppear = false
+    @State private var sourceCreated = false
 
+    init(document: Binding<MarkdownDocument>, fileURL: URL?,
+         session: @autoclosure @escaping @MainActor () -> DocumentSession = DocumentSession()) {
+        _document = document
+        self.fileURL = fileURL
+        _session = StateObject(wrappedValue: session())
+    }
     var body: some View {
         VStack(spacing: 0) {
             if session.mode.isEditable {
@@ -40,7 +47,7 @@ struct ContentView: View {
             session.onEdit = { binding.wrappedValue.text = $0 }
             session.attach(fileURL: fileURL, markdown: document.text)
         }
-        .onChange(of: document.text) { _, newValue in session.update(markdown: newValue) }
+        .onChange(of: MarkdownSource(text: document.text)) { _, source in session.update(markdown: source.text) }
         .onChange(of: fileURL) { _, newValue in session.fileURL = newValue }
     }
 
@@ -50,13 +57,16 @@ struct ContentView: View {
             let paneWidth = (width * splitFraction).rounded()
             let visibleWidth = session.sourceVisible ? paneWidth : 0
             HStack(spacing: 0) {
-                EditorView(text: $document.text, session: session)
-                    // 隐藏时保留文本容器的实际宽度，避免 TextKit 以零宽度重新折行。
-                    .frame(width: paneWidth)
-                    .frame(width: visibleWidth, alignment: .leading)
-                    .clipped()
-                    .allowsHitTesting(session.sourceVisible)
-                    .accessibilityHidden(!session.sourceVisible)
+                if session.sourceVisible || sourceCreated {
+                    EditorView(text: $document.text, session: session)
+                        // 隐藏时保留文本容器的实际宽度，避免 TextKit 以零宽度重新折行。
+                        .frame(width: paneWidth)
+                        .frame(width: visibleWidth, alignment: .leading)
+                        .clipped()
+                        .allowsHitTesting(session.sourceVisible)
+                        .accessibilityHidden(!session.sourceVisible)
+                        .onAppear { sourceCreated = true }
+                }
                 if session.sourceVisible {
                     SplitDivider(fraction: $splitFraction, totalWidth: width)
                         .help("拖动调整源码面板宽度")
