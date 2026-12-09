@@ -55,8 +55,7 @@ final class NativeEditorTests: XCTestCase {
             let index = SourceTextIndex()
             index.rebuild(prefix as NSString)
             MarkdownHighlighter.apply(to: storage, fontSize: 14, index: index)
-            XCTAssertTrue(index.codeStyles.isEmpty)
-            // Adding an LF on a later TextKit line turns the preceding opener into an unclosed fence.
+            XCTAssertEqual(index.codeStyles, [NSRange(location: 0, length: storage.length)])
             let pos = storage.length
             storage.replaceCharacters(in: NSRange(location: pos, length: 0), with: "x\n")
             let dirty = index.update(storage.string as NSString, editedRange: NSRange(location: pos, length: 2), delta: 2)
@@ -88,8 +87,37 @@ final class NativeEditorTests: XCTestCase {
         XCTAssertEqual(block.map { text.substring(with: $0.open) }, "  ~~~~swift\r\n")
         XCTAssertEqual(block?.close.map(text.substring(with:)), "~~~~~ \r\n")
         XCTAssertNil(index.fence(at: text.range(of: "after").location, in: text))
+        XCTAssertEqual(index.codeStyles.count, 2)
+        XCTAssertEqual(text.substring(with: index.codeStyles[0]), "  ~~~~swift\r\ncode\r\n~~~\r\n~~~~~ ")
+        XCTAssertEqual(text.substring(with: index.codeStyles[1]), "```\nopen")
         XCTAssertNotNil(index.fence(at: text.length, in: text))
         XCTAssertNil(index.fence(at: text.length, in: text)?.close)
+    }
+
+    @MainActor func testEditingLongerClosersKeepsFollowingTextOutOfCodeStyle() {
+        for marker in ["~", "`"] {
+            let opening = String(repeating: marker, count: 3)
+            let storage = NSTextStorage(string: "\(opening)\nbody\n\(opening)\n**after**")
+            let index = SourceTextIndex()
+            index.rebuild(storage.string as NSString)
+            MarkdownHighlighter.apply(to: storage, fontSize: 14, index: index)
+            let closer = (storage.string as NSString).range(of: opening, options: .backwards)
+            func edit(length: Int, replacement: String) {
+                storage.replaceCharacters(in: NSRange(location: closer.location, length: length), with: replacement)
+                let edited = NSRange(location: closer.location, length: replacement.utf16.count)
+                let text = storage.string as NSString
+                let dirty = index.update(text, editedRange: edited, delta: edited.length - length)
+                MarkdownHighlighter.apply(to: storage, fontSize: 14, index: index, range: dirty)
+                let position = text.range(of: "after").location
+                let closes = replacement.count >= 3
+                XCTAssertEqual(index.fence(at: position, in: text) == nil, closes)
+                let color = storage.attribute(.foregroundColor, at: position, effectiveRange: nil) as? NSColor
+                XCTAssertEqual(color != MarkdownHighlighter.fence, closes)
+            }
+            edit(length: 3, replacement: opening + marker)
+            edit(length: 4, replacement: marker)
+            edit(length: 1, replacement: opening)
+        }
     }
 
     func testSmallEditKeepsHighlightLocalAndCrossingLimitRestylesAll() {
@@ -111,21 +139,28 @@ final class NativeEditorTests: XCTestCase {
         let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 230, height: 90))
         let view = MarkPeakTextView(frame: NSRect(x: 0, y: 0, width: 230, height: 20_000))
         scroll.documentView = view
-        let text = String(repeating: "hit text\n", count: 600)
+        let text = String(repeating: "hit 文本 😀\n", count: 5_000) + "hit last"
         view.string = text
         view.sourceIndex.rebuild(text as NSString)
         session.editor = view
         session.mode = .edit
         if !session.sourceVisible { session.toggleSourcePane() }
         session.showFind()
+        session.findQuery = "文本"
         session.findQuery = "hit"
-        XCTAssertEqual(session.findCount, 600)
+        XCTAssertTrue(session.findSearching)
+        try await waitForSearch(in: session)
+        XCTAssertEqual(session.findCount, 5_001)
         XCTAssertEqual(session.findIndex, 1)
         let last = (text as NSString).range(of: "hit", options: .backwards)
         let layout = try XCTUnwrap(view.layoutManager)
         XCTAssertNil(layout.temporaryAttribute(.backgroundColor, atCharacterIndex: last.location, effectiveRange: nil))
         session.findPrevious()
-        XCTAssertEqual(session.findIndex, 600)
+        XCTAssertEqual(session.findIndex, 5_001)
+        XCTAssertEqual(view.selectedRange(), last)
+        session.findPrevious()
+        XCTAssertEqual(session.findIndex, 5_000)
+        session.findNext()
         XCTAssertEqual(view.selectedRange(), last)
 
         // Simulate TextKit's synchronous character edit before the deferred search refresh (as during IME).
@@ -136,9 +171,16 @@ final class NativeEditorTests: XCTestCase {
         session.findNext()
         XCTAssertEqual(view.selectedRange(), NSRange(location: 5, length: 0))
         session.editorTextDidChange()
-        try await Task.sleep(nanoseconds: 230_000_000)
+        try await waitForSearch(in: session)
         XCTAssertEqual(session.findCount, 0)
         XCTAssertEqual(session.findIndex, 0)
+    }
+
+    @MainActor private func waitForSearch(in session: DocumentSession) async throws {
+        for _ in 0..<200 where session.findSearching {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertFalse(session.findSearching)
     }
 
     @MainActor func testExternalUpdatePreservesUnicodeAndSelection() {

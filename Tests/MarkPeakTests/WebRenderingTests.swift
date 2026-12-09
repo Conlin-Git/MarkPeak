@@ -100,10 +100,13 @@ final class WebRenderingTests: XCTestCase {
               await Promise.resolve();
               if (MarkPeak.findStep(1).count !== 1) return 'edit invalidation';
               MarkPeak.closeFind(false);
-              MarkPeak.render('word '.repeat(5100), '', false, 2);
-              if (MarkPeak.find('word').count !== 5000 || MarkPeak.findStep(-1).index !== 5000) return 'limit';
+              MarkPeak.render('word '.repeat(5000) + 'word after', '', false, 2);
+              window.scrollTo(0, 0);
+              if (MarkPeak.find('word').count !== 5001 || MarkPeak.findStep(-1).index !== 5001) return 'overflow';
+              if (MarkPeak.findStep(-1).index !== 5000 || MarkPeak.findStep(1).index !== 5001) return 'batch navigation';
               MarkPeak.closeFind(true);
-              return getSelection().toString() === 'word' ? 'ok' : 'dense selection';
+              const selected = getSelection().getRangeAt(0);
+              return selected.toString() === 'word' && selected.startOffset === 5000 * 5 ? 'ok' : 'dense selection';
               """#)
         }
     }

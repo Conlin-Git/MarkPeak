@@ -6,6 +6,7 @@ final class SourceTextIndex {
         var line: Int
         let character: unichar
         let count: Int
+        let canOpen: Bool
         let canClose: Bool
     }
     struct Fence {
@@ -13,8 +14,6 @@ final class SourceTextIndex {
         let close: NSRange?
     }
     static let highlightLimit = 400_000
-    private static let fenceStyle = try! NSRegularExpression(
-        pattern: #"^ {0,3}(`{3,}|~{3,})[^\n]*\n[\s\S]*?(?:^ {0,3}\1[ \t]*$|\z)"#, options: .anchorsMatchLines)
     private static let frontStyle = try! NSRegularExpression(
         pattern: #"\A---[ \t]*\n[\s\S]*?\n(?:---|\.\.\.)[ \t]*$"#, options: .anchorsMatchLines)
 
@@ -188,7 +187,8 @@ final class SourceTextIndex {
             guard begin == start, count == 3 else { return nil }
         }
         let tail = text.substring(with: NSRange(location: i, length: end - i))
-        return Marker(line: line, character: c, count: count, canClose: tail.trimmingCharacters(in: .whitespaces).isEmpty)
+        return Marker(line: line, character: c, count: count, canOpen: c != 96 || !tail.contains("`"),
+                      canClose: tail.utf16.allSatisfy { $0 == 32 || $0 == 9 })
     }
 
     private func rebuildFences() {
@@ -200,7 +200,7 @@ final class SourceTextIndex {
                     fences.append((current.line, marker.line))
                     open = nil
                 }
-            } else { open = marker }
+            } else if marker.canOpen { open = marker }
         }
         if let open { fences.append((open.line, nil)) }
     }
@@ -213,13 +213,16 @@ final class SourceTextIndex {
         codeStyles = []
         frontStyle = nil
         guard length <= Self.highlightLimit else { return }
-        let range = NSRange(location: 0, length: length)
-        let string = text as String
-        if wholeLineHighlight || markers.contains(where: { $0.character == 96 || $0.character == 126 }) {
-            codeStyles = Self.fenceStyle.matches(in: string, range: range).map(\.range)
+        codeStyles = fences.map { fence in
+            let start = starts[fence.open]
+            var end = length
+            if let close = fence.close {
+                text.getLineStart(nil, end: nil, contentsEnd: &end, for: NSRange(location: starts[close], length: 0))
+            }
+            return NSRange(location: start, length: end - start)
         }
         if markers.first?.line == 0, markers.first?.character == 45 {
-            frontStyle = Self.frontStyle.firstMatch(in: string, range: range)?.range
+            frontStyle = Self.frontStyle.firstMatch(in: text as String, range: NSRange(location: 0, length: length))?.range
         }
     }
 }

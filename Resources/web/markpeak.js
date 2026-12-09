@@ -361,7 +361,10 @@
   window.addEventListener('blur', () => setMeta(false));
 
   // ---------- 查找：在渲染结果中高亮全部匹配，当前项另色 ----------
-  const find = { q: '', hits: [], cur: -1, index: null, visibility: null, refresh: 0, repaint: null, paintFrame: 0 };
+  const FIND_PAINT_LIMIT = 5000;
+  const find = { q: '', offsets: [], cur: -1, index: null, visibility: null, refresh: 0, repaint: null,
+    paintFrame: 0, legacyStart: 0, legacyMarks: [] };
+  const hitCount = () => find.offsets.length / 2;
   const customHighlights = !!(window.CSS?.highlights && window.Highlight && window.IntersectionObserver);
   const FIND_SKIP = '.code-copy, .code-lang, style, script';
   const FIND_BLOCK = 'p, li, h1, h2, h3, h4, h5, h6, pre, td, th, blockquote, dt, dd, figcaption, div, table, ul, ol';
@@ -421,9 +424,8 @@
     if (customHighlights) {
       CSS.highlights.delete('mp-find');
       CSS.highlights.delete('mp-current');
-    } else if (find.hits.length) {
-      quiet(clearMarks);
-      find.index = null; // 回退分支拆分、合并了真实文本节点
+    } else {
+      clearLegacyPaint();
     }
   }
 
@@ -439,6 +441,23 @@
     post({ type: 'findChanged', ...info });
   }
 
+  // 计数与导航只存 UTF-16 起止偏移。DOM Range 按需生成。
+  function hitAt(i) {
+    const { nodes } = textIndex();
+    const start = find.offsets[i * 2];
+    const end = find.offsets[i * 2 + 1];
+    const after = (offset) => {
+      let lo = 0, hi = nodes.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        if (nodes[mid].start + nodes[mid].len <= offset) lo = mid + 1;
+        else hi = mid;
+      }
+      return nodes[lo];
+    };
+    return { start, end, a: after(start), b: after(end - 1) };
+  }
+
   function hitRange(hit) {
     const range = document.createRange();
     range.setStart(hit.a.node, hit.start - hit.a.start);
@@ -447,29 +466,35 @@
   }
 
   function observeSearchGroups(groups) {
+    const byBlock = new Map();
+    for (const group of groups) {
+      if (!byBlock.has(group.block)) byBlock.set(group.block, []);
+      byBlock.get(group.block).push(group);
+    }
     const visible = new Set();
     function paint() {
       if (find.visibility !== observer || !find.index) return;
       const ranges = [];
-      function collect(hits, start, end) {
+      function collect(start, end) {
+        if (ranges.length >= FIND_PAINT_LIMIT) return;
         if (end - start > 32) {
           // 同一超长段落或代码块可包含数千项；用涵盖整段匹配的 Range
           // 剔除屏外的一半。折行、RTL、行内元素也包含在该矩形中。
-          const span = hitRange(hits[start]);
-          const last = hits[end - 1];
+          const span = hitRange(hitAt(start));
+          const last = hitAt(end - 1);
           span.setEnd(last.b.node, last.end - last.b.start);
           const box = span.getBoundingClientRect();
           if (box.bottom < -100 || box.top > innerHeight + 100) return;
           if (box.top < -100 || box.bottom > innerHeight + 100) {
             const mid = (start + end) >>> 1;
-            collect(hits, start, mid);
-            collect(hits, mid, end);
+            collect(start, mid);
+            collect(mid, end);
             return;
           }
         }
-        for (let i = start; i < end; i++) ranges.push(hitRange(hits[i]));
+        for (let i = start; i < end && ranges.length < FIND_PAINT_LIMIT; i++) ranges.push(hitRange(hitAt(i)));
       }
-      for (const el of visible) collect(groups.get(el), 0, groups.get(el).length);
+      for (const el of visible) for (const group of byBlock.get(el)) collect(group.start, group.end);
       CSS.highlights.set('mp-find', new Highlight(...ranges));
       const current = CSS.highlights.get('mp-current');
       if (current) {
@@ -485,10 +510,8 @@
       paint();
     }, { rootMargin: '100px 0px' });
     find.visibility = observer;
-    for (const [el, hits] of groups) {
-      observer.observe(el);
-      if (hits.length > 32) find.repaint = paint;
-    }
+    for (const el of byBlock.keys()) observer.observe(el);
+    if (groups.some((group) => group.end - group.start > 32)) find.repaint = paint;
   }
 
   function scheduleFindPaint() {
@@ -501,18 +524,32 @@
   window.addEventListener('scroll', scheduleFindPaint, { passive: true, capture: true });
   window.addEventListener('resize', scheduleFindPaint);
 
-  // 旧 WebKit 没有自定义高亮 API 时，保留原有的文本标记显示方式。
-  function paintLegacyHits(nodes) {
+  function clearLegacyPaint() {
+    if (!find.legacyMarks.length) return;
+    quiet(clearMarks);
+    find.legacyMarks = [];
+    find.index = null; // 旧版高亮拆分、合并了真实文本节点
+  }
+
+  // 旧 WebKit 只为当前批次添加 DOM 标记。跨批次时按需恢复原节点并更新。
+  function paintLegacyHits(index) {
+    clearLegacyPaint();
+    const start = Math.floor(index / FIND_PAINT_LIMIT) * FIND_PAINT_LIMIT;
+    const end = Math.min(start + FIND_PAINT_LIMIT, hitCount());
+    const { nodes } = textIndex();
+    find.legacyStart = start;
     quiet(() => {
       let i = nodes.length - 1;
-      for (let h = find.hits.length - 1; h >= 0; h--) {
-        const hit = find.hits[h];
-        while (nodes[i].start >= hit.end) i--;
-        hit.marks = [];
-        for (let j = i; j >= 0 && nodes[j].start + nodes[j].len > hit.start; j--) {
+      for (let h = end - 1; h >= start; h--) {
+        const from = find.offsets[h * 2];
+        const to = find.offsets[h * 2 + 1];
+        while (nodes[i].start >= to) i--;
+        const marks = [];
+        for (let j = i; j >= 0 && nodes[j].start + nodes[j].len > from; j--) {
           const nd = nodes[j];
-          hit.marks.unshift(wrapText(nd.node, Math.max(hit.start - nd.start, 0), Math.min(hit.end - nd.start, nd.len)));
+          marks.unshift(wrapText(nd.node, Math.max(from - nd.start, 0), Math.min(to - nd.start, nd.len)));
         }
+        find.legacyMarks[h - start] = marks;
       }
     });
   }
@@ -523,14 +560,14 @@
     const prev = find.cur;
     resetSearchPaint();
     find.q = q || '';
-    find.hits = [];
+    find.offsets = [];
     find.cur = -1;
     if (!find.q) return findInfo();
     const { str, nodes } = textIndex();
     const re = new RegExp(find.q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'giu');
-    const groups = new Map();
+    const groups = [];
     let i = 0;
-    for (let m = re.exec(str); m && find.hits.length < 5000; m = re.exec(str)) {
+    for (let m = re.exec(str); m; m = re.exec(str)) {
       const start = m.index;
       const end = start + m[0].length;
       while (i < nodes.length && nodes[i].start + nodes[i].len <= start) i++;
@@ -539,46 +576,48 @@
       while (i + 1 < nodes.length && nodes[i + 1].start < end) i++;
       const b = nodes[i];
       if (a.block !== b.block || end > b.start + b.len) continue;
-      const hit = { start, end, a, b, index: find.hits.length };
-      find.hits.push(hit);
-      if (!groups.has(a.block)) groups.set(a.block, []);
-      groups.get(a.block).push(hit);
+      const index = hitCount();
+      find.offsets.push(start, end);
+      const group = groups[groups.length - 1];
+      if (group?.block === a.block) group.end++;
+      else groups.push({ block: a.block, start: index, end: index + 1 });
     }
-    if (!find.hits.length) return findInfo();
+    if (!hitCount()) return findInfo();
     if (customHighlights) observeSearchGroups(groups);
-    else paintLegacyHits(nodes);
     let idx = 0;
     if (keep && prev >= 0) {
-      idx = Math.min(prev, find.hits.length - 1);
+      idx = Math.min(prev, hitCount() - 1);
     } else if (window.scrollY > 0) {
-      // 跳过在视口上方的整段文字，避免逐个读取这些匹配的布局。
-      let first = find.hits.length;
-      for (const [el, hits] of groups) {
-        if (hits[0].index >= first) break;
-        if (el.getBoundingClientRect().bottom < 0) continue;
-        const hit = hits.find((h) => h.index < first && (h.marks?.[0] || hitRange(h)).getBoundingClientRect().bottom >= 0);
-        if (hit) first = hit.index;
+      for (const group of groups) {
+        if (group.block.getBoundingClientRect().bottom < 0) continue;
+        let first = group.start;
+        while (first < group.end && hitRange(hitAt(first)).getBoundingClientRect().bottom < 0) first++;
+        if (first < group.end) {
+          idx = first;
+          break;
+        }
       }
-      if (first < find.hits.length) idx = first;
     }
     setCurrent(idx, scroll);
     return findInfo();
   }
 
   function setCurrent(i, scroll) {
-    const prev = find.hits[find.cur];
-    const hit = find.hits[i];
+    const prev = find.cur;
     find.cur = i;
     if (!customHighlights) {
-      prev?.marks.forEach((m) => m.classList.remove('current'));
-      hit.marks.forEach((m) => m.classList.add('current'));
+      if (!find.legacyMarks[i - find.legacyStart]) paintLegacyHits(i);
+      find.legacyMarks[prev - find.legacyStart]?.forEach((m) => m.classList.remove('current'));
+      const marks = find.legacyMarks[i - find.legacyStart];
+      marks.forEach((m) => m.classList.add('current'));
       if (scroll) {
-        const rect = hit.marks[0].getBoundingClientRect();
+        const rect = marks[0].getBoundingClientRect();
         if (rect.top < 64 || rect.bottom > window.innerHeight - 24 || rect.left < 0 || rect.right > window.innerWidth)
-          hit.marks[0].scrollIntoView({ block: 'center', inline: 'nearest' });
+          marks[0].scrollIntoView({ block: 'center', inline: 'nearest' });
       }
       return;
     }
+    const hit = hitAt(i);
     const range = hitRange(hit);
     const paint = new Highlight(range);
     // 部分 WebKit 版本按注册顺序决定重叠颜色，当前项亦最后注册。
@@ -601,36 +640,25 @@
 
   function stepFind(delta) {
     if (find.refresh) refreshFind();
-    if (find.hits.length) setCurrent((find.cur + delta + find.hits.length) % find.hits.length, true);
+    if (hitCount()) setCurrent((find.cur + delta + hitCount()) % hitCount(), true);
     return findInfo();
   }
 
   function findInfo() {
-    return { count: find.hits.length, index: find.cur + 1 };
+    return { count: hitCount(), index: find.cur + 1, query: find.q };
   }
 
   function closeFind(select) {
     if (find.refresh) refreshFind();
-    const hit = select && find.hits[find.cur];
     resetSearchPaint();
-    if (hit) {
-      let range;
-      if (customHighlights) {
-        range = hitRange(hit);
-      } else {
-        const { nodes } = textIndex();
-        const a = nodes.find((n) => n.start <= hit.start && n.start + n.len > hit.start);
-        const b = nodes.find((n) => n.start < hit.end && n.start + n.len >= hit.end);
-        if (a && b) range = hitRange({ ...hit, a, b });
-      }
-      if (range) {
-        const sel = window.getSelection();
-        sel.removeAllRanges();
-        sel.addRange(range);
-      }
+    if (select && find.cur >= 0) {
+      const range = hitRange(hitAt(find.cur));
+      const sel = window.getSelection();
+      sel.removeAllRanges();
+      sel.addRange(range);
     }
     find.q = '';
-    find.hits = [];
+    find.offsets = [];
     find.cur = -1;
     find.index = null;
   }

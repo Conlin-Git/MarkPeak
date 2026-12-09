@@ -234,8 +234,10 @@ private struct FindBar: View {
 
     private var status: String {
         if session.findQuery.isEmpty { return "" }
+        if session.findSearching { return "查找中…" }
         if session.findCount == 0 { return "无结果" }
-        return "\(session.findIndex)/\(session.findCount)"
+        let total = session.findCount > DocumentSession.findDisplayLimit ? "5,000+" : "\(session.findCount)"
+        return "\(session.findIndex)/\(total)"
     }
 }
 

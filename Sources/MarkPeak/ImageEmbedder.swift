@@ -11,8 +11,16 @@ enum ImageEmbedder {
 
     static func clipboardHTML(_ html: String) -> Data {
         var data = Data()
-        writeEmbeddedHTML(html, write: { data.append($0) }, position: { UInt64(data.count) }) { range in
-            data.append(data[Int(range.lowerBound)..<Int(range.upperBound)])
+        writeEmbeddedHTML(html, write: { data.append($0) }, position: { UInt64(data.count) },
+                          rewind: { data.removeSubrange(Int($0)..<data.count) }) { range in
+            let destination = data.count
+            data.count += range.count
+            // 扩展后直接复制已有字节，避免 Data 切片共享底层存储触发整段复制。
+            data.withUnsafeMutableBytes { (buffer: UnsafeMutableRawBufferPointer) in
+                guard let base = buffer.baseAddress else { return }
+                base.advanced(by: destination).copyMemory(from: base.advanced(by: Int(range.lowerBound)),
+                                                          byteCount: range.count)
+            }
         }
         return data
     }
@@ -20,7 +28,11 @@ enum ImageEmbedder {
     static func writePage(header: String, body: String, footer: String, to url: URL) throws {
         try writeAtomically(to: url) { file in
             try file.write(contentsOf: Data(header.utf8))
-            try writeEmbeddedHTML(body, write: { try file.write(contentsOf: $0) }, position: { try file.offset() }) { range in
+            try writeEmbeddedHTML(body, write: { try file.write(contentsOf: $0) }, position: { try file.offset() },
+                                  rewind: { offset in
+                                      try file.truncate(atOffset: offset)
+                                      try file.seek(toOffset: offset)
+                                  }) { range in
                 try copyBytes(range, within: file)
             }
             try file.write(contentsOf: Data(footer.utf8))
@@ -53,6 +65,7 @@ enum ImageEmbedder {
     /// 重复引用直接复用已经输出的 URI 字节。导出只记录位置，图片本身不会留在内存里。
     private static func writeEmbeddedHTML(_ html: String, write: (Data) throws -> Void,
                                           position: () throws -> UInt64,
+                                          rewind: (UInt64) throws -> Void,
                                           copy: (Range<UInt64>) throws -> Void) rethrows {
         let ns = html as NSString
         let matches = pattern.matches(in: html, range: NSRange(location: 0, length: ns.length))
@@ -70,15 +83,18 @@ enum ImageEmbedder {
                 if let previous = locations[raw] {
                     try writePrefix(upTo: range.location)
                     try copy(previous)
-                } else if let (data, mime) = loadImage(raw) {
+                } else if let image = openImage(raw) {
+                    defer { try? image.file.close() }
                     try writePrefix(upTo: range.location)
                     let start = try position()
-                    try write(Data("data:\(mime);base64,".utf8))
-                    for offset in stride(from: 0, to: data.count, by: chunkSize) {
-                        let end = min(offset + chunkSize, data.count)
-                        try write(data[offset..<end].base64EncodedData())
+                    try write(Data("data:\(image.mime);base64,".utf8))
+                    if try writeBase64(image.file, size: image.size, write: write) {
+                        locations[raw] = start..<(try position())
+                    } else {
+                        // 文件可能在读取期间变动。撤销残缺的 URI，保留原链接。
+                        try rewind(start)
+                        try write(Data(raw.utf8))
                     }
-                    locations[raw] = start..<(try position())
                 } else {
                     return
                 }
@@ -97,22 +113,46 @@ enum ImageEmbedder {
         var source = range.lowerBound
         var destination = try file.offset()
         while source < range.upperBound {
-            try file.seek(toOffset: source)
-            let count = min(chunkSize, Int(range.upperBound - source))
-            guard let bytes = try file.read(upToCount: count), !bytes.isEmpty else { throw CocoaError(.fileReadCorruptFile) }
-            try file.seek(toOffset: destination)
-            try file.write(contentsOf: bytes)
-            source += UInt64(bytes.count)
-            destination += UInt64(bytes.count)
+            try autoreleasepool {
+                try file.seek(toOffset: source)
+                let count = min(chunkSize, Int(range.upperBound - source))
+                guard let bytes = try file.read(upToCount: count), !bytes.isEmpty else { throw CocoaError(.fileReadCorruptFile) }
+                try file.seek(toOffset: destination)
+                try file.write(contentsOf: bytes)
+                source += UInt64(bytes.count)
+                destination += UInt64(bytes.count)
+            }
         }
     }
 
-    private static func loadImage(_ raw: String) -> (Data, String)? {
+    private static func openImage(_ raw: String) -> (file: FileHandle, size: Int, mime: String)? {
         let unescaped = raw.replacingOccurrences(of: "&amp;", with: "&")
         guard let url = URL(string: unescaped), url.isFileURL,
-              let size = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize, size <= maxBytes,
-              let data = try? Data(contentsOf: url), data.count <= maxBytes else { return nil }
+              let values = try? url.resolvingSymlinksInPath().resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+              values.isRegularFile == true, let size = values.fileSize, size <= maxBytes,
+              let file = try? FileHandle(forReadingFrom: url) else { return nil }
         let mime = UTType(filenameExtension: url.pathExtension)?.preferredMIMEType ?? "application/octet-stream"
-        return (data, mime)
+        return (file, size, mime)
+    }
+
+    private static func writeBase64(_ file: FileHandle, size: Int, write: (Data) throws -> Void) rethrows -> Bool {
+        for offset in stride(from: 0, to: size, by: chunkSize) {
+            let count = min(chunkSize, size - offset)
+            let complete = try autoreleasepool {
+                guard var bytes = try? file.read(upToCount: count), !bytes.isEmpty else { return false }
+                while bytes.count < count {
+                    guard let part = try? file.read(upToCount: count - bytes.count), !part.isEmpty else { return false }
+                    bytes.append(part)
+                }
+                try write(bytes.base64EncodedData())
+                return true
+            }
+            if !complete { return false }
+        }
+        do {
+            return try file.read(upToCount: 1)?.isEmpty ?? true
+        } catch {
+            return false
+        }
     }
 }

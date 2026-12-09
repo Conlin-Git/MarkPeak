@@ -41,11 +41,13 @@ final class DocumentSession: NSObject, ObservableObject {
     // 查找
     @Published private(set) var findVisible = false
     @Published var findQuery = "" {
-        didSet { if findQuery != oldValue { performFind(keep: false) } }
+        didSet { if !findQuery.utf8.elementsEqual(oldValue.utf8) { performFind() } }
     }
     @Published private(set) var findCount = 0
     @Published private(set) var findIndex = 0
+    @Published private(set) var findSearching = false
     @Published private(set) var findFocusRequest = 0
+    static let findDisplayLimit = 5_000
 
     /// 所见即所得：光标所在处的格式，顶部工具栏据此高亮
     struct FormatState: Equatable {
@@ -107,7 +109,8 @@ final class DocumentSession: NSObject, ObservableObject {
     private let templateURL: URL?
     private var editorMatches: [NSRange] = []
     private var editorMatchIndex = -1
-    private var editorFindWork: DispatchWorkItem?
+    private var editorFindWork: Task<Void, Never>?
+    private var editorFindRequest: UInt64 = 0
     private var flagsMonitor: Any?
 
     init(templateURL: URL? = Bundle.main.url(forResource: "index", withExtension: "html", subdirectory: "web")) {
@@ -301,13 +304,13 @@ final class DocumentSession: NSObject, ObservableObject {
         let revision = layoutRevision
         aligningEditor = sourceVisible
         if findVisible, previouslyShowingSource != sourceVisible {
-            editorFindWork?.cancel()
             clearFindHighlights(inPreview: !previouslyShowingSource, select: false)
             if sourceVisible {
+                resetFindInfo(searching: !findQuery.isEmpty)
                 needsSourceFind = true
             } else {
                 needsSourceFind = false
-                performFind(keep: false)
+                performFind()
             }
         }
         DispatchQueue.main.async { [weak self] in
@@ -360,17 +363,17 @@ final class DocumentSession: NSObject, ObservableObject {
     // MARK: 查找（⌘F）：预览在渲染结果中查找，编辑在左侧源码中查找
 
     func showFind() {
+        let wasVisible = findVisible
         findVisible = true
         findFocusRequest += 1
-        if !findQuery.isEmpty { performFind(keep: true) }
+        if !wasVisible, !findQuery.isEmpty { performFind() }
     }
 
     func hideFind() {
         guard findVisible else { return }
         findVisible = false
         clearFindHighlights(inPreview: !sourceVisible, select: true)
-        findCount = 0
-        findIndex = 0
+        resetFindInfo(searching: false)
         if !sourceVisible {
             webView.window?.makeFirstResponder(webView)
         } else if let editor {
@@ -396,13 +399,18 @@ final class DocumentSession: NSObject, ObservableObject {
         }
     }
 
-    private func performFind(keep: Bool) {
+    private func performFind() {
         guard findVisible else { return }
         if !sourceVisible {
             guard isLoaded else { return }
-            let script = keep ? "return MarkPeak.findInfo().count ? MarkPeak.findInfo() : MarkPeak.find(q)" : "return MarkPeak.find(q)"
-            webView.callAsyncJavaScript(script, arguments: ["q": findQuery], in: nil, in: .page) { [weak self] result in
-                if case .success(let value) = result { self?.applyFindInfo(value) }
+            resetFindInfo(searching: !findQuery.isEmpty)
+            let query = findQuery
+            webView.callAsyncJavaScript("return MarkPeak.find(q)", arguments: ["q": query], in: nil, in: .page) { [weak self] result in
+                guard let self, self.findVisible, !self.sourceVisible, query.utf8.elementsEqual(self.findQuery.utf8) else { return }
+                switch result {
+                case .success(let value): self.applyFindInfo(value)
+                case .failure: self.resetFindInfo(searching: false)
+                }
             }
         } else {
             searchEditor(reveal: true)
@@ -410,17 +418,30 @@ final class DocumentSession: NSObject, ObservableObject {
     }
 
     private func applyFindInfo(_ value: Any?) {
-        guard findVisible, !sourceVisible, let dict = value as? [String: Any] else { return }
+        guard findVisible, !sourceVisible, let dict = value as? [String: Any],
+              let query = dict["query"] as? String, query.utf8.elementsEqual(findQuery.utf8) else { return }
         findCount = (dict["count"] as? NSNumber)?.intValue ?? 0
         findIndex = (dict["index"] as? NSNumber)?.intValue ?? 0
+        findSearching = false
+    }
+
+    private func resetFindInfo(searching: Bool) {
+        findSearching = searching
+        findCount = 0
+        findIndex = 0
     }
 
     private func clearFindHighlights(inPreview: Bool, select: Bool) {
         if inPreview {
             guard isLoaded else { return }
             webView.callAsyncJavaScript("MarkPeak.closeFind(select)", arguments: ["select": select], in: nil, in: .page, completionHandler: nil)
-        } else if let editor, let layout = editor.layoutManager {
-            clearPaintedEditorMatches(layout, length: editor.textStorage?.length ?? 0)
+        } else {
+            editorFindWork?.cancel()
+            editorFindRequest &+= 1
+            needsSourceFind = false
+            if let editor, let layout = editor.layoutManager {
+                clearPaintedEditorMatches(layout, length: editor.textStorage?.length ?? 0)
+            }
             editorMatches = []
             editorMatchIndex = -1
         }
@@ -455,37 +476,73 @@ final class DocumentSession: NSObject, ObservableObject {
         paintedEditorMatches.removeAll(keepingCapacity: true)
     }
 
-    private func searchEditor(reveal: Bool) {
-        guard let editor, let layout = editor.layoutManager else { return }
-        let string = editor.string as NSString
-        clearPaintedEditorMatches(layout, length: string.length)
-        editorFindRevision = editorRevision
-        let previous = editorMatchIndex
+    private func searchEditor(reveal: Bool, debounced: Bool = false) {
+        editorFindWork?.cancel()
+        editorFindRequest &+= 1
+        let request = editorFindRequest
+        let query = findQuery
+        resetFindInfo(searching: !query.isEmpty)
         editorMatches = []
-        editorMatchIndex = -1
-        if !findQuery.isEmpty {
-            var range = NSRange(location: 0, length: string.length)
-            while editorMatches.count < 5000 {
-                let found = string.range(of: findQuery, options: [.caseInsensitive], range: range)
-                if found.location == NSNotFound || found.length == 0 { break }
-                editorMatches.append(found)
-                let next = NSMaxRange(found)
-                range = NSRange(location: next, length: string.length - next)
-            }
+        if reveal || query.isEmpty { editorMatchIndex = -1 }
+        guard let editor, let layout = editor.layoutManager else {
+            needsSourceFind = !query.isEmpty
+            return
         }
-        findCount = editorMatches.count
-        guard !editorMatches.isEmpty else {
-            findIndex = 0
+        needsSourceFind = false
+        clearPaintedEditorMatches(layout, length: editor.textStorage?.length ?? 0)
+        guard !query.isEmpty else { return }
+        let revision = editorRevision
+        let editorID = ObjectIdentifier(editor)
+        // 编辑器和布局只在主线程访问，工作任务持有不可变文本快照。
+        editorFindWork = Task.detached(priority: .userInitiated) { [weak self, snapshot = editor.string] in
+            if debounced { try? await Task.sleep(for: .milliseconds(150)) }
+            guard !Task.isCancelled else { return }
+            let string = snapshot as NSString
+            var matches: [NSRange] = []
+            let length = string.length
+            var start = 0
+            while start < length, !Task.isCancelled {
+                let range = NSRange(location: start, length: length - start)
+                let found = string.range(of: query, options: [.caseInsensitive], range: range)
+                if found.location == NSNotFound || found.length == 0 { break }
+                matches.append(found)
+                start = NSMaxRange(found)
+            }
+            guard !Task.isCancelled else { return }
+            await self?.applyEditorFind(matches, request: request, editorID: editorID, revision: revision, reveal: reveal)
+        }
+    }
+
+    private func applyEditorFind(_ matches: [NSRange], request: UInt64, editorID: ObjectIdentifier,
+                                 revision: UInt64?, reveal: Bool) {
+        guard request == editorFindRequest, findVisible, sourceVisible, editorRevision == revision,
+              let editor, ObjectIdentifier(editor) == editorID else { return }
+        editorFindRevision = revision
+        editorMatches = matches
+        findCount = matches.count
+        findSearching = false
+        guard !matches.isEmpty else {
+            editorMatchIndex = -1
             return
         }
         let index: Int
         if reveal {
             let caret = editor.selectedRange().location
-            index = editorMatches.firstIndex { $0.location >= caret } ?? 0
+            let next = editorMatchBoundary { $0.location < caret }
+            index = next < matches.count ? next : 0
         } else {
-            index = min(max(previous, 0), editorMatches.count - 1)
+            index = min(max(editorMatchIndex, 0), matches.count - 1)
         }
         selectEditorMatch(index, reveal: reveal)
+    }
+
+    private func editorMatchBoundary(precedes: (NSRange) -> Bool) -> Int {
+        var low = 0, high = editorMatches.count
+        while low < high {
+            let mid = (low + high) / 2
+            if precedes(editorMatches[mid]) { low = mid + 1 } else { high = mid }
+        }
+        return low
     }
 
     func updateEditorFindHighlights() {
@@ -495,16 +552,16 @@ final class DocumentSession: NSObject, ObservableObject {
         let viewport = editor.visibleRect.offsetBy(dx: -origin.x, dy: -origin.y)
         let glyphs = layout.glyphRange(forBoundingRect: viewport, in: container)
         let visible = layout.characterRange(forGlyphRange: glyphs, actualGlyphRange: nil)
-        var low = 0, high = editorMatches.count
-        while low < high {
-            let mid = (low + high) / 2
-            if NSMaxRange(editorMatches[mid]) <= visible.location { low = mid + 1 } else { high = mid }
-        }
+        let low = editorMatchBoundary { NSMaxRange($0) <= visible.location }
         var desired: [NSRange: Bool] = [:]
-        for i in low..<editorMatches.count {
+        for i in low..<min(editorMatches.count, low + Self.findDisplayLimit) {
             let range = editorMatches[i]
             if range.location >= NSMaxRange(visible) { break }
             desired[range] = i == editorMatchIndex
+        }
+        if editorMatches.indices.contains(editorMatchIndex) {
+            let current = editorMatches[editorMatchIndex]
+            if NSIntersectionRange(current, visible).length > 0 { desired[current] = true }
         }
         for (range, _) in paintedEditorMatches where desired[range] == nil {
             layout.removeTemporaryAttribute(.backgroundColor, forCharacterRange: range)
@@ -532,19 +589,7 @@ final class DocumentSession: NSObject, ObservableObject {
 
     func editorTextDidChange() {
         guard findVisible, sourceVisible else { return }
-        // TextKit 会随文本移动临时属性，下一次滚动前先丢弃旧坐标。
-        if !paintedEditorMatches.isEmpty, let editor, let layout = editor.layoutManager {
-            layout.removeTemporaryAttribute(.backgroundColor, forCharacterRange: NSRange(location: 0, length: editor.textStorage?.length ?? 0))
-            paintedEditorMatches.removeAll(keepingCapacity: true)
-        }
-        editorMatches.removeAll(keepingCapacity: true)
-        editorFindWork?.cancel()
-        let work = DispatchWorkItem { [weak self] in
-            guard let self, self.findVisible, self.sourceVisible else { return }
-            self.searchEditor(reveal: false)
-        }
-        editorFindWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: work)
+        searchEditor(reveal: false, debounced: true)
     }
 
     // MARK: 所见即所得格式
@@ -970,6 +1015,7 @@ extension DocumentSession: WKNavigationDelegate, WKUIDelegate {
         isLoaded = true
         lastRendered = nil
         scheduleRender(immediately: true)
+        if findVisible, !sourceVisible, !findQuery.isEmpty { performFind() }
     }
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
