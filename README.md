@@ -24,9 +24,21 @@
 ./scripts/build.sh            # 生成 .build/app.noindex/MarkPeak.app
 ./scripts/build.sh --install  # 安装到 /Applications 并向系统注册
 swift scripts/make-icon.swift Resources/AppIcon.icns  # 重新生成图标
-./scripts/release.sh          # 发布 GitHub Release（版本号取 Info.plist，需先提交并推送）
+./scripts/release.sh package  # 本地打包并验签
 ```
 
 检查更新读取 Info.plist 的 `MarkPeakUpdateRepository`（默认 `Conlin-Git/MarkPeak`）的最新 Release，安装包为 `MarkPeak-<版本>.zip`。
 
 渲染依赖 markdown-it 14.3.2 与 highlight.js 11.11.1（已打包在 `Resources/web/`）。
+
+## 签名与发版
+
+构建正式应用需要本项目的品牌证书和私钥。签名指纹、仓库与产物路径见 [release.conf](scripts/release.conf)。证书缺失时构建停止。请保留 Bundle ID 和签名身份，避免影响已有系统授权。自签名无法替代 Apple 公证。
+
+请把 Sparkle 的 `generate_keys` 和 `sign_update` 放在 `~/Library/Developer/Sparkle/bin`，或设置 `SPARKLE_BIN`。脚本使用钥匙串中的更新密钥，为每个安装包生成同名 `.sig`。应用内下载会在使用安装包前验证 Ed25519 签名。发布前递增版本号和构建号。
+
+```bash
+./scripts/release.sh package   # 只在本地构建、打包并验签
+./scripts/release.sh verify    # 复验本地产物
+./scripts/release.sh publish   # 提交并推送后，重新打包并创建 GitHub Release
+```
