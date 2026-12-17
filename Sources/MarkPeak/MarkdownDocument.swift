@@ -1,4 +1,5 @@
 import SwiftUI
+import os
 import UniformTypeIdentifiers
 
 /// Swift String 的相等比较会折叠不同的 Unicode 写法，跨编辑器替换范围必须逐字节对应。
@@ -18,7 +19,15 @@ struct MarkdownDocument: FileDocument {
     static var readableContentTypes: [UTType] { [.markdownText] }
     static var writableContentTypes: [UTType] { [.markdownText] }
 
-    var text: String
+    // Every mutation and external reload gets a distinct token, even after undo.
+    private static let sequence = OSAllocatedUnfairLock(initialState: UInt64.zero)
+    static func nextVersion() -> UInt64 { sequence.withLock { $0 &+= 1; return $0 } }
+    private(set) var sourceVersion = nextVersion()
+    var text: String { didSet { sourceVersion = Self.nextVersion() } }
+    mutating func applyVisualEdit(_ value: String, version: UInt64) {
+        text = value
+        sourceVersion = version
+    }
     private var format = Format(encoding: .utf8)
 
     private struct Format {

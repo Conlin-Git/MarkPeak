@@ -11,10 +11,11 @@ final class WebRenderingTests: XCTestCase {
         if (\(legacyFind)) Object.defineProperty(window, 'Highlight', { value: undefined });
         const observed = { count: 0 };
         Object.defineProperty(window, 'highlightCalls', { get: () => observed.count });
-        window.addEventListener('DOMContentLoaded', () => {
+        document.addEventListener('load', (event) => {
+          if (!event.target.src?.endsWith('highlight.min.js')) return;
           const original = hljs.highlight;
           hljs.highlight = (...args) => { observed.count++; return original(...args); };
-        });
+        }, true);
         """
         config.userContentController.addUserScript(WKUserScript(source: hook, injectionTime: .atDocumentStart, forMainFrameOnly: true))
         let web = WKWebView(frame: CGRect(x: 0, y: 0, width: 850, height: 640), configuration: config)
@@ -37,6 +38,54 @@ final class WebRenderingTests: XCTestCase {
         XCTAssertEqual(result, "ok", file: file, line: line)
     }
 
+    func testCommonHTMLSearchAndUndo() async throws {
+        let web = try await open()
+        try await check(web, #"""
+          const root = document.getElementById('content');
+          const tail = '\n\n<!-- note -->\n\n<kbd>X</kbd><br>next\n\n![abc](pic.png)';
+          MarkPeak.render('first' + tail, 'file:///tmp/', false, 1);
+          if (window.hljs || window.katex || window.mermaid) return 'eager loading';
+          const img = root.querySelector('img');
+          MarkPeak.render('changed' + tail, 'file:///tmp/', false, 2);
+          if (!img || img !== root.querySelector('img')) return 'replaced image';
+          MarkPeak.render('hit '.repeat(24000), '', false, 3);
+          if (MarkPeak.find('hit').count !== 5001) return 'limit';
+          MarkPeak.closeFind(false);
+          MarkPeak.render('- [ ] task', 'file:///tmp/', true, 4);
+          const li = root.querySelector('li');
+          const sel = getSelection();
+          sel.collapse(li.lastChild, 1);
+          MarkPeak.format('task');
+          if (root.querySelector('.task-list')) return 'list marker';
+          MarkPeak.undo();
+          if (!root.querySelector('.task-item')) return 'undo';
+          MarkPeak.redo();
+          if (root.querySelector('.task-list')) return 'redo';
+          MarkPeak.render('[link](a.md)', 'file:///tmp/', true, 5);
+          sel.collapse(root.querySelector('a').firstChild, 1);
+          MarkPeak.linkInfo();
+          MarkPeak.applyLink('b.md#section');
+          if (root.querySelector('a').href !== 'file:///tmp/b.md#section') return 'relative';
+          if (!MarkPeak.editSnapshot(5).markdown.includes('(b.md#section)')) return 'link writeback';
+          return 'ok';
+          """#)
+    }
+
+    func testOfflinePreviewAndSourcePreservation() async throws {
+        let web = try await open()
+        try await check(web, #"""
+          const text = '# 标题\n\n$x^2$\n\n```mermaid\ngraph TD\nA-->B\n```';
+          MarkPeak.render(text, '', false, 1);
+          const root = document.getElementById('content');
+          for (let i = 0; i < 150 && !root.querySelector('.code-block svg'); i++)
+            await new Promise(resolve => setTimeout(resolve, 30));
+          if (!root.querySelector('.katex')) return 'math';
+          if (!root.querySelector('.code-block svg')) return 'diagram';
+          MarkPeak.setMode(true);
+          return !root.querySelector('.katex') && root.querySelector('pre') && MarkPeak.editSnapshot(1).markdown === text ? 'ok' : 'source';
+          """#)
+    }
+
     func testReuseCodeCacheShiftedMappingsAndGlobalReferences() async throws {
         let web = try await open()
         try await check(web, #"""
@@ -44,6 +93,7 @@ final class WebRenderingTests: XCTestCase {
           const base = 'file:///tmp/one/';
           const tail = '\n\n- [ ] a\n  1. [x] b\n\n```js\nconst x = 1;\n```\n\n[go][ref]\n\n[ref]: foo.md\n';
           MarkPeak.render('first' + tail, base, false, 1);
+          for (let i = 0; !window.hljs && i < 100; i++) await new Promise(resolve => setTimeout(resolve, 10));
           const list = root.querySelector('ul');
           const code = root.querySelector('pre code');
           const link = root.querySelector('a');

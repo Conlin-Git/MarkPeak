@@ -229,7 +229,8 @@ body {
   }
   * { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
   body { font-size: 11pt; }
-  .markpeak { max-width: none; padding: 0; }
+  .markpeak, .mp-editing .markpeak { max-width: none; padding: 0; }
+  .mp-editing .markpeak .mp-raw { outline: none; }
   .markpeak pre { white-space: pre-wrap; overflow: visible; }
   .markpeak .code-copy, .markpeak .code-lang, .mp-toolbar { display: none !important; }
   .markpeak mark.mp-find { background: none !important; color: inherit !important; box-shadow: none !important; }
@@ -252,3 +253,20 @@ html:has(> body.mp-editing)::-webkit-scrollbar { display: none; }
   }
   #edit-scroll-thumb:hover::before, #edit-scroll-thumb:active::before { opacity: .8; }
 }
+
+@media screen {
+  .with-outline { margin-left: min(28vw, 240px); }
+  .mp-outline {
+    position: fixed; inset: 0 auto 0 0; width: min(28vw, 240px); box-sizing: border-box;
+    padding: 24px 8px; overflow-y: auto; border-right: 1px solid #8884; font: 13px system-ui;
+  }
+  .mp-outline button {
+    width: 100%; text-align: left; cursor: pointer; padding: 7px 5px; border: 0;
+    border-radius: 6px; background: transparent; color: inherit; overflow-wrap: anywhere;
+  }
+  .mp-outline button:hover, .mp-outline button.current { background: #8381ff24; }
+  .mp-lightbox { background: transparent; border: none; padding: 0; cursor: zoom-out; }
+  .mp-lightbox::backdrop { background: #000a; }
+  .mp-lightbox img { max-width: 90vw; max-height: 90vh; }
+}
+@media print { .mp-lightbox, .mp-outline { display: none !important; } }

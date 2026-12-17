@@ -40,6 +40,7 @@
     typographer: false,
     highlight(code, lang) {
       lang = fenceLang(lang);
+      if (lang && lang !== 'mermaid' && !window.hljs) requestHighlight();
       if (lang && window.hljs && hljs.getLanguage(lang)) {
         try {
           const body = highlightedCode(code, lang);
@@ -65,7 +66,8 @@
     }
     // 所见即所得：顶层块记录源码行范围，未改动的块保存时原样写回
     if (!top.length) return;
-    const lineCount = state.src.split('\n').length;
+    let lineCount = 1;
+    for (let pos = -1; (pos = state.src.indexOf('\n', pos + 1)) >= 0;) lineCount++;
     top.forEach((t, i) => {
       t.attrSet('data-line', String(t.map[0]));
       t.attrSet('data-end', String(t.map[1]));
@@ -147,6 +149,9 @@
   // YAML front matter 不渲染，但保留行数，保证行号映射不偏移
   const stripFrontMatter = (src) => src.replace(/^---[ \t]*\r?\n[\s\S]*?\r?\n(?:---|\.\.\.)[ \t]*(?:\r?\n|$)/, (m) => '\n'.repeat((m.match(/\n/g) || []).length));
 
+  function safeDecode(value) {
+    try { return decodeURIComponent(value); } catch { return value; }
+  }
   const isRelative = (u) => u && !/^([a-z][a-z0-9+.-]*:|#|\/\/)/i.test(u);
   let baseHref = '';
   let blocks = [];
@@ -188,6 +193,39 @@
   let editTail = null;
   let taskBoxes = [];
   let renderedBlocks = [];
+  let highlightPending = false;
+  function requestHighlight() {
+    if (window.hljs || highlightPending) return;
+    highlightPending = true;
+    const script = document.createElement('script');
+    script.src = 'highlight.min.js';
+    script.onerror = () => { highlightPending = false; };
+    script.onload = () => {
+      highlightPending = false;
+      const changes = observer?.takeRecords();
+      if (changes?.length) onMutations(changes);
+      for (const pre of $content().querySelectorAll('.code-block pre')) {
+        if (!pre.contains(getSelection()?.anchorNode)) rehighlight(pre);
+      }
+      observer?.takeRecords();
+    };
+    document.head.appendChild(script);
+  }
+
+  function crossesBlock(t) {
+    const stack = [];
+    for (const child of t.type === 'html_block' ? [t] : t.children || []) {
+      if ((child.type !== 'html_inline' && child.type !== 'html_block') || child.meta?.taskCheckbox) continue;
+      const raw = child.content.trim();
+      if (/^<!--(?:(?!-->)[\s\S])*-->$/.test(raw) || /^<(?:br|hr|img)\b[^<>]*>$/i.test(raw)) continue;
+      const pair = /^<(\/?)(kbd|sub|sup|mark|u|del)\s*>$/i.exec(raw);
+      if (!pair) return true;
+      const tag = pair[2].toLowerCase();
+      if (pair[1]) { if (stack.pop() !== tag) return true; }
+      else stack.push(tag);
+    }
+    return !!stack.length;
+  }
 
   // 全文解析负责解析跨段引用和标题重名。比较最终 HTML，确保其他段落的编辑
   // 改变引用或标题 ID 时，相应 DOM 也能更新。
@@ -196,8 +234,7 @@
     const tokens = md.parse(text, env);
     const renderTokens = (group) => md.renderer.render(group, md.options, env);
     // 原始 HTML 可以跨 Markdown 块闭合标签，必须作为一个 HTML 片段解析。
-    const hasRawHTML = tokens.some((t) => t.type === 'html_block' ||
-      t.children?.some((c) => c.type === 'html_inline' && !c.meta?.taskCheckbox));
+    const hasRawHTML = tokens.some(crossesBlock);
     if (hasRawHTML || blank) {
       root.innerHTML = blank ? '<p><br></p>' : renderTokens(tokens);
       resolveURLs(root);
@@ -211,10 +248,23 @@
         while (i < tokens.length && !(tokens[i].level === 0 && tokens[i].nesting === -1)) i++;
         if (i < tokens.length) i++;
       }
+      const token = tokens[start];
+      const body = tokens[start + 1];
+      // Reuse only self-contained blocks. Reference links and heading IDs depend on other blocks.
+      const cacheKey = token.type === 'paragraph_open' && i === start + 3 && body?.type === 'inline'
+        && !body.content.includes('[') ? body.content : token.type === 'fence' ? token.content : null;
+      const old = canReuse && cacheKey !== null && renderedBlocks[chunks.length];
+      const mapping = cacheKey !== null ? JSON.stringify([token.type, token.attrs, token.info, !!window.hljs]) : null;
+      if (old && old.cacheKey === cacheKey && old.mapping === mapping) {
+        chunks.push(old);
+        continue;
+      }
       const html = renderTokens(tokens.slice(start, i));
       const line = tokens[start].map?.[0] ?? 0;
-      const key = html.replace(/ data-(line|end|next)="(\d+)"/g, (_, name, value) => ` data-${name}="${value - line}"`);
-      chunks.push({ html, key, line });
+      const key = token.type === 'fence'
+        ? JSON.stringify(['fence', token.content, token.info, token.attrGet('data-next') - line, token.attrGet('data-end') - line])
+        : html.replace(/ data-(line|end|next)="(\d+)"/g, (_, name, value) => ` data-${name}="${value - line}"`);
+      chunks.push({ html, key, line, cacheKey, mapping });
     }
     const previous = renderedBlocks;
     const reusable = canReuse && previous.length > 0 && previous.length === root.childElementCount;
@@ -253,16 +303,139 @@
           }
         }
       }
-      return { el, line, key };
+      return { ...chunks[i], el };
     });
   }
 
+  const outline = document.createElement('nav');
+  outline.className = 'mp-outline';
+  outline.hidden = true;
+  let sections = [];
+  function updateOutline() {
+    if (outline.hidden) return;
+    sections = Array.from($content().querySelectorAll('h1,h2,h3,h4,h5,h6'));
+    outline.replaceChildren();
+    for (const heading of sections) {
+      const button = document.createElement('button');
+      button.style.paddingLeft = (Number(heading.tagName[1]) * 10) + 'px';
+      button.textContent = heading.textContent;
+      button.onclick = () => heading.scrollIntoView({ behavior: 'smooth' });
+      outline.append(button);
+    }
+    if (!sections.length) outline.textContent = '暂无标题';
+    highlightSection();
+  }
+  function highlightSection() {
+    if (!sections.length || outline.hidden) return;
+    const i = Math.max(0, firstAfter(sections.length, n => sections[n].getBoundingClientRect().top > 42) - 1);
+    const button = outline.children[i];
+    if (!button || button.classList.contains('current')) return;
+    outline.querySelector('.current')?.classList.remove('current');
+    button.classList.add('current');
+    outline.scrollTop = button.offsetTop - outline.clientHeight / 2;
+  }
+  function toggleOutline() {
+    document.body.append(outline);
+    outline.hidden = !outline.hidden;
+    document.body.classList.toggle('with-outline', !outline.hidden);
+    updateOutline();
+  }
+  let syncScroll = false, syncTimer = 0;
+  window.addEventListener('wheel', () => {
+    if (!syncScroll || !editable) return;
+    clearTimeout(syncTimer);
+    syncTimer = setTimeout(() => post({ type: 'scroll', line: anchorLine() }), 90);
+  }, { passive: true });
+  const lightbox = document.createElement('dialog');
+  lightbox.className = 'mp-lightbox';
+  lightbox.onclick = () => lightbox.close();
+  document.addEventListener('click', e => {
+    if (editable || !e.target.matches('img') || e.target.closest('a') || !$content().contains(e.target)) return;
+    document.body.append(lightbox);
+    lightbox.replaceChildren(e.target.cloneNode(false));
+    lightbox.showModal();
+  });
+  function refreshImages() {
+    for (const image of $content().querySelectorAll('img')) {
+      if (!image.src.startsWith('file:')) continue;
+      const url = new URL(image.src);
+      if (!image.hasAttribute('data-mp-src')) image.dataset.mpSrc = image.getAttribute('src');
+      url.searchParams.set('mpRefresh', Date.now());
+      image.src = url.href;
+    }
+  }
+
+  // Preview-only transformations are discarded before the document becomes editable.
+  const scripts = new Map();
+  let previewGeneration = 0;
+  let enhanced = false;
+  function loadScript(name) {
+    if (!scripts.has(name)) scripts.set(name, new Promise((resolve, reject) => {
+      const script = document.createElement('script');
+      script.src = 'math/' + name;
+      script.onload = resolve;
+      script.onerror = reject;
+      document.head.appendChild(script);
+    }));
+    return scripts.get(name);
+  }
+
+  async function enhancePreview() {
+    const generation = ++previewGeneration;
+    const stale = () => generation !== previewGeneration || editable;
+    const root = $content();
+    if (editable) return;
+    const diagrams = Array.from(root.querySelectorAll('.code-block')).filter(el =>
+      el.querySelector('.code-lang')?.textContent === 'mermaid');
+    if (/\$[^$\n]+\$|\$\$[\s\S]+?\$\$/.test(markdown)) {
+      if (!scripts.has('katex.min.js')) {
+        const link = document.createElement('link');
+        link.rel = 'stylesheet';
+        link.href = 'math/katex.min.css';
+        document.head.appendChild(link);
+      }
+      await loadScript('katex.min.js');
+      await loadScript('auto-render.min.js');
+      if (stale()) return;
+      enhanced = true;
+      renderMathInElement(root, {
+        delimiters: [{ left: '$$', right: '$$', display: true }, { left: '$', right: '$', display: false }],
+        throwOnError: false, trust: false, maxSize: 20, maxExpand: 500
+      });
+    }
+    if (diagrams.length) {
+      await loadScript('mermaid.min.js');
+      if (stale()) return;
+      mermaid.initialize({ startOnLoad: false, securityLevel: 'strict', maxTextSize: 50000, suppressErrorRendering: true });
+      for (const [i, element] of diagrams.entries()) {
+        const code = element.querySelector('pre code')?.textContent || '';
+        if (!code || code.length > 50000 || /%%\{|^\s*---/.test(code)) continue;
+        try {
+          const { svg } = await mermaid.render('mpDiagram' + generation + '_' + i, code);
+          if (stale()) return;
+          enhanced = true;
+          const graphic = document.createElement('div');
+          graphic.innerHTML = svg;
+          graphic.querySelectorAll('script, foreignObject script, image, a').forEach(node => node.remove());
+          element.replaceChildren(graphic);
+        } catch { /* Keep source for unsupported or invalid diagrams. */ }
+      }
+    }
+    if (!stale() && enhanced) {
+      find.index = null;
+      if (find.q) runFind(find.q, true, false);
+    }
+  }
+
   function render(src, base, edit, revision) {
-    const canReuse = !editedSinceRender && !observer?.takeRecords().length && baseHref === (base || '');
+    const canReuse = !enhanced && !editedSinceRender && !observer?.takeRecords().length && baseHref === (base || '');
     stopObserving();
     baseHref = base || '';
     markdown = String(src || '');
-    if (renderRevision !== revision) editSequence = 0;
+    if (renderRevision !== revision) {
+      editSequence = 0;
+      undoStack.length = redoStack.length = 0;
+    }
     renderRevision = revision;
     editedSinceRender = false;
     source = null;
@@ -278,7 +451,10 @@
     lastAnchorBlock = 0;
     orderedBlockLines = blocks.every((b, i) => !i || b.line >= blocks[i - 1].line);
     taskBoxes = root.querySelectorAll('.task-item input[type="checkbox"]');
+    enhanced = false;
     applyMode(!!edit);
+    enhancePreview().catch(() => {});
+    updateOutline();
     restoreAnchor();
     if (find.q) runFind(find.q, true, false);
     return findInfo();
@@ -291,11 +467,12 @@
       stopObserving();
     }
     // 实际编辑后重建源码行映射，单纯切换模式则复用已高亮的 DOM。
-    const rebuilt = editedSinceRender;
+    const rebuilt = enhanced || editedSinceRender;
     if (rebuilt) {
       render(markdown, baseHref, edit, renderRevision);
     } else {
       applyMode(edit);
+      enhancePreview().catch(() => {});
     }
     return { rebuilt, ...findInfo() };
   }
@@ -346,7 +523,7 @@
     const a = e.target.closest('a[href^="#"]');
     if (a) {
       e.preventDefault();
-      const id = decodeURIComponent(a.getAttribute('href').slice(1));
+      const id = safeDecode(a.getAttribute('href').slice(1));
       const target = id ? document.getElementById(id) || document.getElementsByName(id)[0] : null;
       if (target) target.scrollIntoView({ behavior: 'smooth', block: 'start' });
       else if (!id) window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -355,9 +532,9 @@
 
   // 所见即所得中按住 ⌘ 时链接可点击打开：标记 mp-meta 让链接显示手型光标
   const setMeta = (on) => { if (document.body.classList.contains('mp-meta') !== on) document.body.classList.toggle('mp-meta', on); };
-  document.addEventListener('keydown', (e) => setMeta(e.metaKey));
-  document.addEventListener('keyup', (e) => setMeta(e.metaKey));
-  document.addEventListener('mousemove', (e) => setMeta(e.metaKey));
+  document.addEventListener('keydown', (e) => editable && setMeta(e.metaKey));
+  document.addEventListener('keyup', (e) => editable && setMeta(e.metaKey));
+  document.addEventListener('mousemove', (e) => editable && setMeta(e.metaKey));
   window.addEventListener('blur', () => setMeta(false));
 
   // ---------- 查找：在渲染结果中高亮全部匹配，当前项另色 ----------
@@ -581,6 +758,7 @@
       const group = groups[groups.length - 1];
       if (group?.block === a.block) group.end++;
       else groups.push({ block: a.block, start: index, end: index + 1 });
+      if (index >= 5000) break;
     }
     if (!hitCount()) return findInfo();
     if (customHighlights) observeSearchGroups(groups);
@@ -841,6 +1019,31 @@
     if (editable && $content().contains(event.target) && !$content().contains(event.relatedTarget)) flushEdits();
   });
 
+  const undoStack = [], redoStack = [];
+  function replay(back) {
+    if (!editable) return;
+    flushEdits();
+    const entry = (back ? undoStack : redoStack).pop();
+    if (!entry) return;
+    (back ? redoStack : undoStack).push(entry);
+    const { offset, removed, inserted } = entry;
+    const length = (back ? inserted : removed).length;
+    const replacement = back ? removed : inserted;
+    const baseLength = markdown.length;
+    const next = markdown.slice(0, offset) + replacement + markdown.slice(offset + length);
+    render(next, baseHref, true, renderRevision);
+    post({ type: 'edited', revision: renderRevision, sequence: ++editSequence, baseLength, offset, length, replacement });
+    const line = next.slice(0, offset + replacement.length).split('\n').length - 1;
+    const block = [...$content().children].reverse().find(el => Number(el.dataset.line) <= line) || $content().firstElementChild;
+    if (block) {
+      const range = document.createRange();
+      range.selectNodeContents(block);
+      range.collapse(false);
+      getSelection().removeAllRanges();
+      getSelection().addRange(range);
+    }
+    reportState();
+  }
   function emit() {
     emitTimer = 0;
     const block = changedStructure ? null : pendingBlock;
@@ -869,6 +1072,12 @@
     if (before === after) return;
     const patch = textChange(before, after);
     patch.offset += offset;
+    updateOutline();
+    undoStack.push({ offset: patch.offset, removed: markdown.slice(patch.offset, patch.offset + patch.length),
+      inserted: patch.replacement });
+    if (undoStack.length > 100) undoStack.shift();
+    redoStack.length = 0;
+    reportState();
     markdown = fullDocument ? after :
       markdown.slice(0, patch.offset) + patch.replacement + markdown.slice(patch.offset + patch.length);
     post({ type: 'edited', revision: renderRevision, sequence: ++editSequence, baseLength, ...patch });
@@ -1469,6 +1678,7 @@
     if (box) {
       box.remove();
       li.classList.remove('task-item');
+      if (!li.parentElement?.querySelector('.task-item')) li.parentElement?.classList.remove('task-list');
       return null;
     }
     const b = document.createElement('input');
@@ -1780,7 +1990,15 @@
 
   // 光标所在位置的格式，供顶部工具栏高亮当前状态
   let lastState = '';
+  let stateFrame = 0;
   function reportState() {
+    if (stateFrame || !editable) return;
+    stateFrame = requestAnimationFrame(() => {
+      stateFrame = 0;
+      sendState();
+    });
+  }
+  function sendState() {
     if (!editable) return;
     const sel = window.getSelection();
     const inside = !!(sel && sel.rangeCount && $content().contains(sel.anchorNode));
@@ -1794,6 +2012,7 @@
       list = task ? 'task' : (li.parentElement && li.parentElement.tagName === 'OL' ? 'ol' : 'ul');
     }
     const state = {
+      canUndo: undoStack.length > 0, canRedo: redoStack.length > 0,
       inside,
       block: pre ? 'pre' : (h ? h.tagName.toLowerCase() : 'p'),
       bold: !!at('b, strong'),
@@ -1845,6 +2064,15 @@
     } else {
       exec('createLink', url);
     }
+    const root = $content();
+    if (isRelative(url)) resolveURLs(root);
+    if (a) {
+      // The observer intentionally ignores href changes.
+      dirty.add(topOf(a) || a);
+      editedSinceRender = true;
+      changedStructure = true;
+      emit();
+    }
   }
 
   function setCodeLang(lang) {
@@ -1876,7 +2104,7 @@
       e.preventDefault();
       const href = a.getAttribute('href');
       if (href.startsWith('#')) {
-        const target = document.getElementById(decodeURIComponent(href.slice(1)));
+        const target = document.getElementById(safeDecode(href.slice(1)));
         if (target) target.scrollIntoView({ behavior: 'smooth', block: 'start' });
       } else {
         post({ type: 'openLink', href: a.href });
@@ -1886,6 +2114,11 @@
 
   document.addEventListener('keydown', (e) => {
     if (!editable || e.isComposing || e.keyCode === 229 || !$content().contains(e.target)) return;
+    if (e.metaKey && e.key.toLowerCase() === 'z' && !e.altKey && !e.ctrlKey) {
+      e.preventDefault();
+      replay(!e.shiftKey);
+      return;
+    }
     const plain = !e.metaKey && !e.ctrlKey && !e.altKey;
     const pre = selClosest('pre');
     if (e.key === 'Enter' && plain) {
@@ -1918,11 +2151,30 @@
     if (e.key === ' ' && plain && !e.shiftKey && !pre && shortcutOnSpace()) e.preventDefault();
   });
 
+  function pasteImage(e, transfer) {
+    const file = Array.from(transfer?.files || []).find(file => /^image\/(png|jpeg|gif|webp|heic|tiff)$/.test(file.type));
+    if (!editable || !e.isTrusted || !file) return false;
+    e.preventDefault();
+    if (file.size > 25 * 1024 * 1024) { post({ type: 'imageTooLarge' }); return true; }
+    const range = e.type === 'drop' && document.caretRangeFromPoint(e.clientX, e.clientY);
+    if (range && $content().contains(range.startContainer)) selectRange(range);
+    rememberImageSelection();
+    const revision = renderRevision;
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (revision === renderRevision) post({ type: 'image', data: reader.result.split(',')[1] });
+    };
+    reader.readAsDataURL(file);
+    return true;
+  }
+  document.addEventListener('dragover', e => { if (editable && e.dataTransfer?.types.includes('Files')) e.preventDefault(); });
+  document.addEventListener('drop', e => { if (!pasteImage(e, e.dataTransfer)) e.preventDefault(); });
   // 粘贴：外部富文本先转成 Markdown 再渲染，只保留 Markdown 能表达的格式；纯文本按 Markdown 解析
   document.addEventListener('paste', (e) => {
     if (!editable || !$content().contains(e.target) || !e.clipboardData) return;
     e.preventDefault();
     const dt = e.clipboardData;
+    if (pasteImage(e, dt)) return;
     const text = dt.getData('text/plain');
     if (selClosest('pre')) {
       exec('insertText', text);
@@ -2114,11 +2366,22 @@
   }
 
   function plainText(root) {
-    root.style.cssText = 'position:fixed;left:-99999px;top:0;width:780px;white-space:normal;';
-    document.body.appendChild(root);
-    const text = root.innerText;
-    root.remove();
-    return text;
+    const out = [];
+    function newline() {
+      if (out.length && !out[out.length - 1].endsWith('\n')) out.push('\n');
+    }
+    function walk(el) {
+      if (el.nodeType === 3) { if (el.data) out.push(el.data); return; }
+      if (SKIP_TAGS.has(el.tagName) || el.hidden) return;
+      if (el.tagName === 'BR') { out.push('\n'); return; }
+      const block = BLOCK_TAGS.has(el.tagName) || el.tagName === 'TR';
+      if (block) newline();
+      for (const node of el.childNodes) walk(node);
+      if (/^(TD|TH)$/.test(el.tagName) && el.nextElementSibling) out.push('\t');
+      if (block) newline();
+    }
+    walk(root);
+    return out.join('').replace(/\n$/, '');
   }
 
   // 视口顶部（留白 28px 处）对应的源码行，可带小数；在文档最顶部时为 -1。与 scrollToLine 互逆
@@ -2194,6 +2457,7 @@
     if (anchorFrame) return;
     anchorFrame = requestAnimationFrame(() => {
       anchorFrame = 0;
+      highlightSection();
       // 宽度刚变化时的滚动来自重新排版，不更新锚点
       if (window.innerWidth === anchorWidth) anchor = anchorLine();
     });
@@ -2203,6 +2467,10 @@
   });
 
   window.MarkPeak = {
+    toggleOutline, refreshImages,
+    jump: id => document.getElementById(id)?.scrollIntoView(),
+    syncScroll: enabled => { syncScroll = enabled; },
+    undo: () => replay(true), redo: () => replay(false),
     render,
     editSnapshot: (revision) => revision === renderRevision ? { markdown, sequence: editSequence } : null,
     finishVisualEdit(revision, sequence) {
@@ -2234,7 +2502,7 @@
     },
     richCopy(selectionOnly) {
       const root = fragment(selectionOnly);
-      const text = plainText(root.cloneNode(true));
+      const text = plainText(root);
       inlineStyles(root);
       return { html: `<div style='${BASE}'>${root.innerHTML}</div>`, text };
     },

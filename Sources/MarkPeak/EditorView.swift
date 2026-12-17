@@ -4,7 +4,9 @@ import SwiftUI
 /// Markdown 源码编辑器：等宽字体、居中正文栏、轻量语法着色，滚动时同步预览。
 struct EditorView: NSViewRepresentable {
     @Binding var text: String
-    @ObservedObject var session: DocumentSession
+    let session: DocumentSession
+    var version: UInt64 = 0
+    var liveVersion: (() -> UInt64)?
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
@@ -53,6 +55,7 @@ struct EditorView: NSViewRepresentable {
 
         let coordinator = context.coordinator
         coordinator.textView = textView
+        coordinator.lastSyncedVersion = version
         coordinator.fontSize = 14 * session.zoom
         textView.string = text
         textView.sourceIndex.rebuild(storage.string as NSString)
@@ -61,12 +64,21 @@ struct EditorView: NSViewRepresentable {
         NotificationCenter.default.addObserver(coordinator, selector: #selector(Coordinator.boundsDidChange),
                                                name: NSView.boundsDidChangeNotification, object: scroll.contentView)
         session.editor = textView
+        textView.session = session
+        textView.registerForDraggedTypes(textView.registeredDraggedTypes + [.fileURL])
+        session.confirmPatch = { [weak coordinator] version in
+            guard let coordinator, coordinator.patched else { return }
+            coordinator.patched = false
+            coordinator.lastSyncedVersion = version
+        }
         session.editorScrollSync = { [weak coordinator] in coordinator?.syncPreview() }
         session.editorScrollToLine = { [weak coordinator] line in coordinator?.scroll(toLine: line) }
         session.applySourcePatch = { [weak coordinator] oldText, range, replacement in
             guard let coordinator, let view = coordinator.textView, coordinator.parent.session.sourceVisible,
-                  !view.hasMarkedText(), (view.string as NSString).isEqual(to: oldText) else { return }
+                  !view.hasMarkedText(), coordinator.lastSyncedVersion == coordinator.parent.session.sourceVersion,
+                  coordinator.parent.liveVersion?() == coordinator.lastSyncedVersion else { return }
             coordinator.replaceExternal(range, with: replacement)
+            coordinator.patched = true
         }
         DispatchQueue.main.async { [weak session] in session?.sourceEditorDidAppear() }
         return scroll
@@ -91,8 +103,9 @@ struct EditorView: NSViewRepresentable {
             needsRestyle = true
         }
         // 外部改动（分栏右侧的可视化编辑、撤销到文件、外部编辑器修改后重新载入）
-        if !(textView.string as NSString).isEqual(to: text) {
+        if coordinator.lastSyncedVersion != version {
             coordinator.applyExternal(text)
+            coordinator.lastSyncedVersion = version
         }
         if needsRestyle { coordinator.restyle() }
     }
@@ -103,6 +116,8 @@ struct EditorView: NSViewRepresentable {
 
     @MainActor
     final class Coordinator: NSObject, NSTextViewDelegate, @preconcurrency NSTextStorageDelegate {
+        var lastSyncedVersion: UInt64 = 0
+        var patched = false
         var parent: EditorView
         weak var textView: MarkPeakTextView?
         var fontSize: CGFloat = 14
@@ -190,6 +205,8 @@ struct EditorView: NSViewRepresentable {
         func textDidChange(_ notification: Notification) {
             guard let textView else { return }
             parent.text = textView.string
+            patched = false
+            lastSyncedVersion = parent.liveVersion?() ?? parent.version
             // 输入法组字过程中不改属性，否则会打断中文输入
             if !textView.hasMarkedText() {
                 applyPendingStyles()
@@ -274,6 +291,59 @@ private final class SourceScroller: NSScroller {
 /// 正文栏最大宽度 760pt，窗口更宽时左右留白居中
 final class MarkPeakTextView: NSTextView {
     let sourceIndex = SourceTextIndex()
+    weak var session: DocumentSession?
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        let board = sender.draggingPasteboard
+        if let session, let urls = board.readObjects(forClasses: [NSURL.self],
+            options: [.urlReadingFileURLsOnly: true, .urlReadingContentsConformToTypes: ["public.image"]]) as? [URL],
+            let url = urls.first, let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+            size <= 25 * 1024 * 1024, let data = try? Data(contentsOf: url, options: .mappedIfSafe) {
+            let offset = characterIndexForInsertion(at: convert(sender.draggingLocation, from: nil))
+            setSelectedRange(NSRange(location: offset, length: 0))
+            session.saveImage(data, toSource: true)
+            return true
+        }
+        return super.performDragOperation(sender)
+    }
+    override func paste(_ sender: Any?) {
+        let board = NSPasteboard.general
+        if let session, let data = board.data(forType: .png) ?? board.data(forType: .tiff),
+           board.string(forType: .string) == nil {
+            session.saveImage(data, toSource: true)
+        } else { super.paste(sender) }
+    }
+    override func insertNewline(_ sender: Any?) {
+        let range = selectedRange()
+        let value = string as NSString
+        let line = value.lineRange(for: range)
+        let before = value.substring(with: NSRange(location: line.location, length: range.location - line.location))
+        guard !hasMarkedText(), range.length == 0,
+              let match = before.firstMatch(of: #/^([ \t]*)([-+*]|>|\d+[.)])[ \t]+(\[[ xX]\][ \t]+)?(.*)$/#) else {
+            super.insertNewline(sender)
+            return
+        }
+        if match.4.isEmpty {
+            insertText("", replacementRange: NSRange(location: line.location, length: range.location - line.location))
+            return
+        }
+        var marker = String(match.2)
+        if let number = Int(marker.dropLast()), number < Int.max { marker = "\(number + 1)" + marker.suffix(1) }
+        insertText("\n" + String(match.1) + marker + (match.3 == nil ? " " : " [ ] "), replacementRange: range)
+    }
+    override func insertTab(_ sender: Any?) { indent(false) }
+    override func insertBacktab(_ sender: Any?) { indent(true) }
+    private func indent(_ remove: Bool) {
+        let text = string as NSString
+        let selection = selectedRange()
+        if !remove && selection.length == 0 { insertText("    ", replacementRange: selection); return }
+        let range = text.lineRange(for: selection)
+        let old = text.substring(with: range)
+        let result = old.replacingOccurrences(of: remove ? #"(?m)^(?:\t| {1,4})"# : #"(?m)^(?=.)"#,
+                                              with: remove ? "" : "    ", options: .regularExpression)
+        guard old != result else { return }
+        insertText(result, replacementRange: range)
+        if selection.length > 0 { setSelectedRange(NSRange(location: range.location, length: (result as NSString).length)) }
+    }
 
     override func setFrameSize(_ newSize: NSSize) {
         let horizontal = max(32, (newSize.width - 760) / 2)
@@ -308,13 +378,17 @@ enum MarkdownHighlighter {
     private static let strikeRx = rx(#"~~(?=\S)(.+?)(?<=\S)~~"#)
     private static let linkRx = rx(#"!?\[[^\]\n]*\]\([^)\n]*\)|<https?://[^>\s]+>"#)
     private static let inlineCodeRx = rx(#"(`+)(?!`)(.+?)(?<!`)\1(?!`)"#)
+    private static var attributes: (CGFloat, [NSAttributedString.Key: Any])?
     static func baseAttributes(fontSize: CGFloat) -> [NSAttributedString.Key: Any] {
+        if let attributes, attributes.0 == fontSize { return attributes.1 }
         let paragraph = NSMutableParagraphStyle()
         paragraph.lineHeightMultiple = 1.32
         paragraph.paragraphSpacing = 2
-        return [.font: NSFont.monospacedSystemFont(ofSize: fontSize, weight: .regular),
+        let value: [NSAttributedString.Key: Any] = [.font: NSFont.monospacedSystemFont(ofSize: fontSize, weight: .regular),
                 .foregroundColor: text,
                 .paragraphStyle: paragraph]
+        attributes = (fontSize, value)
+        return value
     }
 
     static func apply(to storage: NSTextStorage, fontSize: CGFloat, index: SourceTextIndex, range requested: NSRange? = nil) {
@@ -326,6 +400,10 @@ enum MarkdownHighlighter {
         storage.setAttributes(baseAttributes(fontSize: fontSize), range: full)
         guard storage.length <= SourceTextIndex.highlightLimit else { return }
 
+        if index.codeStyles.contains(where: { NSIntersectionRange($0, full) == full }) {
+            storage.addAttribute(.foregroundColor, value: fence, range: full)
+            return
+        }
         let bold = NSFont.monospacedSystemFont(ofSize: fontSize, weight: .bold)
         let semibold = NSFont.monospacedSystemFont(ofSize: fontSize, weight: .semibold)
         let italic = NSFontManager.shared.convert(NSFont.monospacedSystemFont(ofSize: fontSize, weight: .regular), toHaveTrait: .italicFontMask)

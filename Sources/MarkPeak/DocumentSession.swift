@@ -1,4 +1,5 @@
 import AppKit
+import ImageIO
 import SwiftUI
 import UniformTypeIdentifiers
 import WebKit
@@ -35,22 +36,47 @@ final class DocumentSession: NSObject, ObservableObject {
     @Published private(set) var sourcePaneOpen = false
     var sourceVisible: Bool { mode.isEditable && sourcePaneOpen }
 
-    @Published private(set) var toast: String?
+    final class ToastState: ObservableObject { @Published var message: String? }
+    final class ToolbarState: ObservableObject { @Published var value = FormatState() }
+    final class SearchState: ObservableObject {
+        @Published var query = ""
+        @Published var count = 0
+        @Published var index = 0
+        @Published var searching = false
+        @Published var focus = 0
+        @Published var matchCase = false
+        @Published var regex = false
+    }
+    let search = SearchState()
+    let toolbar = ToolbarState()
+    let notice = ToastState()
+    private(set) var toast: String? {
+        get { notice.message }
+        set { notice.message = newValue }
+    }
     @Published private(set) var zoom: CGFloat
 
     // 查找
     @Published private(set) var findVisible = false
-    @Published var findQuery = "" {
-        didSet { if !findQuery.utf8.elementsEqual(oldValue.utf8) { performFind() } }
+    var findQuery: String {
+        get { search.query }
+        set {
+            guard !search.query.utf8.elementsEqual(newValue.utf8) else { return }
+            search.query = newValue
+            performFind()
+        }
     }
-    @Published private(set) var findCount = 0
-    @Published private(set) var findIndex = 0
-    @Published private(set) var findSearching = false
-    @Published private(set) var findFocusRequest = 0
-    static let findDisplayLimit = 5_000
+    private(set) var findCount: Int { get { search.count } set { search.count = newValue } }
+    private(set) var findIndex: Int { get { search.index } set { search.index = newValue } }
+    private(set) var findSearching: Bool { get { search.searching } set { search.searching = newValue } }
+    private(set) var findFocusRequest: Int { get { search.focus } set { search.focus = newValue } }
+    private var pendingFind: DispatchWorkItem?
+    nonisolated static let findDisplayLimit = 5_000
 
     /// 所见即所得：光标所在处的格式，顶部工具栏据此高亮
     struct FormatState: Equatable {
+        var canUndo = false
+        var canRedo = false
         var inside = false
         var block = "p"
         var bold = false
@@ -65,6 +91,8 @@ final class DocumentSession: NSObject, ObservableObject {
         init() {}
 
         init(_ dict: [String: Any]) {
+            canUndo = dict["canUndo"] as? Bool ?? false
+            canRedo = dict["canRedo"] as? Bool ?? false
             inside = dict["inside"] as? Bool ?? false
             block = dict["block"] as? String ?? "p"
             bold = dict["bold"] as? Bool ?? false
@@ -78,7 +106,10 @@ final class DocumentSession: NSObject, ObservableObject {
         }
     }
 
-    @Published private(set) var formatState = FormatState()
+    private(set) var formatState: FormatState {
+        get { toolbar.value }
+        set { if toolbar.value != newValue { toolbar.value = newValue } }
+    }
 
     /// 所见即所得模式下的编辑结果写回文档
     var onEdit: ((String) -> Void)?
@@ -95,8 +126,11 @@ final class DocumentSession: NSObject, ObservableObject {
     }
 
     private var markdown = ""
-    private var lastRendered: MarkdownSource?
-    private var matchesRenderedSource: Bool { MarkdownSource(text: markdown) == lastRendered }
+    private(set) var sourceVersion = MarkdownDocument.nextVersion()
+    private var lastRendered: UInt64?
+    private var matchesRenderedSource: Bool { sourceVersion == lastRendered }
+    var confirmPatch: ((UInt64) -> Void)?
+    var onVersionedEdit: ((String, UInt64) -> Void)?
     private var renderRevision = 0
     private var editSequence = 0
     private var recoveringRevision: Int?
@@ -112,6 +146,48 @@ final class DocumentSession: NSObject, ObservableObject {
     private var editorFindWork: Task<Void, Never>?
     private var editorFindRequest: UInt64 = 0
     private var flagsMonitor: Any?
+    private static let sessions = NSHashTable<DocumentSession>.weakObjects()
+    private static var pendingAnchors: [URL: String] = [:]
+    @Published var reverseScroll = false {
+        didSet { webView.evaluateJavaScript("MarkPeak.syncScroll(\(reverseScroll))") }
+    }
+    private func jumpIfNeeded() {
+        guard let url = fileURL?.resolvingSymlinksInPath().standardizedFileURL, isLoaded,
+              let id = Self.pendingAnchors.removeValue(forKey: url) else { return }
+        webView.callAsyncJavaScript("MarkPeak.jump(id)", arguments: ["id": id], in: nil, in: .page, completionHandler: nil)
+    }
+    func toggleOutline() { webView.evaluateJavaScript("MarkPeak.toggleOutline()") }
+    func refreshImages() { webView.evaluateJavaScript("MarkPeak.refreshImages()") }
+    func statistics() {
+        let text = markdown
+        Task {
+            let count = await Task.detached { text.filter { !$0.isWhitespace }.count }.value
+            flash("\(count) 字 · 预计阅读 \(max(1, (count + 399) / 400)) 分钟")
+        }
+    }
+    func saveImage(_ data: Data, toSource: Bool) {
+        guard mode.isEditable, let dir = fileURL?.deletingLastPathComponent() else {
+            flash("请先保存文稿，再插入剪贴板图片")
+            return
+        }
+        do {
+            guard data.count <= 25 * 1024 * 1024,
+                  let image = CGImageSourceCreateWithData(data as CFData, nil),
+                  let type = CGImageSourceGetType(image) as String?,
+                  let ext = UTType(type)?.preferredFilenameExtension,
+                  ["png","jpg","jpeg","gif","webp","heic","tiff","tif"].contains(ext)
+            else { flash("不支持此图片或文件超过 25 MB"); return }
+            let folder = dir.appendingPathComponent("assets", isDirectory: true)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            guard folder.resolvingSymlinksInPath().deletingLastPathComponent().standardizedFileURL.path ==
+                    dir.resolvingSymlinksInPath().standardizedFileURL.path else { throw CocoaError(.fileWriteNoPermission) }
+            let name = UUID().uuidString + "." + ext
+            try data.write(to: folder.appendingPathComponent(name), options: .withoutOverwriting)
+            let value = SourceFormatter.imageMarkdown(path: "assets/" + name, alt: "图片")
+            if toSource, let editor { SourceFormatter.insertImages(value, in: editor) }
+            else { webView.callAsyncJavaScript("MarkPeak.insertImages(md)", arguments: ["md": value], in: nil, in: .page, completionHandler: nil) }
+        } catch { flash("无法保存图片：" + error.localizedDescription) }
+    }
 
     init(templateURL: URL? = Bundle.main.url(forResource: "index", withExtension: "html", subdirectory: "web")) {
         zoom = CGFloat(UserDefaults.standard.object(forKey: Self.zoomKey) as? Double ?? 1)
@@ -123,6 +199,7 @@ final class DocumentSession: NSObject, ObservableObject {
         webView = WKWebView(frame: .zero, configuration: config)
         self.templateURL = templateURL
         super.init()
+        Self.sessions.add(self)
         proxy.target = self
         webView.navigationDelegate = self
         webView.uiDelegate = self
@@ -134,8 +211,16 @@ final class DocumentSession: NSObject, ObservableObject {
             webView.loadFileURL(templateURL, allowingReadAccessTo: URL(fileURLWithPath: "/"))
         }
         // 所见即所得中 ⌘ 点击打开链接：按下 / 松开 ⌘ 时立即刷新光标（WebKit 只在鼠标移动时更新光标）
-        flagsMonitor = NSEvent.addLocalMonitorForEvents(matching: .flagsChanged) { [weak self] event in
-            self?.refreshCursorForModifiers(event)
+        flagsMonitor = NSEvent.addLocalMonitorForEvents(matching: [.flagsChanged, .keyDown]) { [weak self] event in
+            if event.type == .keyDown {
+                let flags = event.modifierFlags.intersection([.command, .shift, .control, .option])
+                if event.charactersIgnoringModifiers?.lowercased() == "z", flags == .command || flags == [.command, .shift],
+                   let self, mode.isEditable, let window = webView.window, event.window === window,
+                   let responder = window.firstResponder as? NSView, responder === webView || responder.isDescendant(of: webView) {
+                    if flags.contains(.shift) { redoEdit() } else { undoEdit() }
+                    return nil
+                }
+            } else { self?.refreshCursorForModifiers(event) }
             return event
         }
     }
@@ -157,13 +242,16 @@ final class DocumentSession: NSObject, ObservableObject {
 
     // MARK: 渲染
 
-    func attach(fileURL: URL?, markdown: String) {
+    func attach(fileURL: URL?, markdown: String, version: UInt64 = MarkdownDocument.nextVersion()) {
+        sourceVersion = version
         self.markdown = markdown
         self.fileURL = fileURL
         scheduleRender(immediately: true)
     }
 
-    func update(markdown: String) {
+    func update(markdown: String, version: UInt64 = MarkdownDocument.nextVersion()) {
+        guard sourceVersion != version else { return }
+        sourceVersion = version
         self.markdown = markdown
         scheduleRender(immediately: false)
     }
@@ -176,13 +264,15 @@ final class DocumentSession: NSObject, ObservableObject {
         } else {
             let work = DispatchWorkItem { [weak self] in self?.flushRender() }
             renderWork = work
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.12, execute: work)
+            let bytes = markdown.utf8.count
+            let delay = bytes > 204800 ? 0.4 : (bytes > 51200 ? 0.25 : 0.12)
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
         }
     }
 
     private func flushRender() {
         let source = markdown
-        lastRendered = MarkdownSource(text: source)
+        lastRendered = sourceVersion
         renderRevision += 1
         editSequence = 0
         recoveringRevision = nil
@@ -192,6 +282,7 @@ final class DocumentSession: NSObject, ObservableObject {
                                     arguments: ["src": source, "base": base, "editable": mode.isEditable, "revision": revision],
                                     in: nil, in: .page) { [weak self] result in
             guard let self, self.renderRevision == revision else { return }
+            self.jumpIfNeeded()
             if self.focusEditorAfterLoad, case .success = result {
                 self.focusEditorAfterLoad = false
                 if self.mode.isEditable, !self.sourceVisible, !self.findVisible {
@@ -210,7 +301,10 @@ final class DocumentSession: NSObject, ObservableObject {
     private func applyEdit(_ source: String, sequence: Int) {
         editSequence = sequence
         markdown = source
-        lastRendered = MarkdownSource(text: source)
+        sourceVersion = MarkdownDocument.nextVersion()
+        lastRendered = sourceVersion
+        confirmPatch?(sourceVersion)
+        onVersionedEdit?(source, sourceVersion)
         onEdit?(source)
     }
 
@@ -371,6 +465,7 @@ final class DocumentSession: NSObject, ObservableObject {
 
     func hideFind() {
         guard findVisible else { return }
+        pendingFind?.cancel()
         findVisible = false
         clearFindHighlights(inPreview: !sourceVisible, select: true)
         resetFindInfo(searching: false)
@@ -399,7 +494,19 @@ final class DocumentSession: NSObject, ObservableObject {
         }
     }
 
-    private func performFind() {
+    func performFind() {
+        pendingFind?.cancel()
+        guard findVisible else { return }
+        editorFindWork?.cancel()
+        editorFindRequest &+= 1
+        if findQuery.isEmpty { runFind(); return }
+        resetFindInfo(searching: true)
+        let job = DispatchWorkItem { [weak self] in self?.runFind() }
+        pendingFind = job
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1, execute: job)
+    }
+
+    private func runFind() {
         guard findVisible else { return }
         if !sourceVisible {
             guard isLoaded else { return }
@@ -476,6 +583,35 @@ final class DocumentSession: NSObject, ObservableObject {
         paintedEditorMatches.removeAll(keepingCapacity: true)
     }
 
+    private var searchOptions: NSString.CompareOptions {
+        var options: NSString.CompareOptions = search.matchCase ? [] : [.caseInsensitive]
+        if search.regex { options.insert(.regularExpression) }
+        return options
+    }
+
+    func replaceFound(with replacement: String, all: Bool) {
+        guard sourceVisible, let editor, !editor.hasMarkedText(), !findQuery.isEmpty,
+              !findSearching, editorFindRevision == editorRevision,
+              editorMatches.indices.contains(editorMatchIndex) else { return }
+        let range = all ? NSRange(location: 0, length: (editor.string as NSString).length) : editorMatches[editorMatchIndex]
+        guard all else { editor.insertText(replacement, replacementRange: range); return }
+        let request = editorFindRequest
+        let snapshot = editor.string
+        let query = findQuery
+        let options = searchOptions
+        let template = search.regex ? NSRegularExpression.escapedTemplate(for: replacement) : replacement
+        findSearching = true
+        Task {
+            let value = await Task.detached(priority: .userInitiated) {
+                (snapshot as NSString).replacingOccurrences(of: query, with: template, options: options, range: range)
+            }.value
+            guard request == editorFindRequest, editor === self.editor, editorFindRevision == editorRevision,
+                  !editor.hasMarkedText(), sourceVisible, findVisible else { return }
+            findSearching = false
+            editor.insertText(value, replacementRange: range)
+        }
+    }
+
     private func searchEditor(reveal: Bool, debounced: Bool = false) {
         editorFindWork?.cancel()
         editorFindRequest &+= 1
@@ -493,6 +629,12 @@ final class DocumentSession: NSObject, ObservableObject {
         guard !query.isEmpty else { return }
         let revision = editorRevision
         let editorID = ObjectIdentifier(editor)
+        let options = searchOptions
+        if search.regex, (try? NSRegularExpression(pattern: query)) == nil {
+            resetFindInfo(searching: false)
+            flash("正则表达式无效")
+            return
+        }
         // 编辑器和布局只在主线程访问，工作任务持有不可变文本快照。
         editorFindWork = Task.detached(priority: .userInitiated) { [weak self, snapshot = editor.string] in
             if debounced { try? await Task.sleep(for: .milliseconds(150)) }
@@ -501,9 +643,9 @@ final class DocumentSession: NSObject, ObservableObject {
             var matches: [NSRange] = []
             let length = string.length
             var start = 0
-            while start < length, !Task.isCancelled {
+            while start < length, matches.count <= Self.findDisplayLimit, !Task.isCancelled {
                 let range = NSRange(location: start, length: length - start)
-                let found = string.range(of: query, options: [.caseInsensitive], range: range)
+                let found = string.range(of: query, options: options, range: range)
                 if found.location == NSNotFound || found.length == 0 { break }
                 matches.append(found)
                 start = NSMaxRange(found)
@@ -614,18 +756,20 @@ final class DocumentSession: NSObject, ObservableObject {
     /// 左侧源码的光标移动：更新工具栏高亮
     func sourceSelectionDidChange() {
         guard sourceFocused, let editor else { return }
-        let state = SourceFormatter.state(of: editor)
+        var state = SourceFormatter.state(of: editor)
+        state.canUndo = editor.undoManager?.canUndo ?? false
+        state.canRedo = editor.undoManager?.canRedo ?? false
         if state != formatState { formatState = state }
     }
 
-    // 右侧与「编辑 › 撤销 / 重做」走同一个撤销管理器（窗口所属文档的）；左侧源码有自己的撤销管理器
+    // 可视编辑区按 Markdown 补丁撤销，左侧源码使用独立撤销管理器。
     func undoEdit() {
         if sourceFocused, let manager = editor?.undoManager {
             if manager.canUndo { manager.undo() }
             return
         }
         webView.window?.makeFirstResponder(webView)
-        if let manager = webView.undoManager, manager.canUndo { manager.undo() }
+        webView.evaluateJavaScript("MarkPeak.undo()")
     }
 
     func redoEdit() {
@@ -634,7 +778,7 @@ final class DocumentSession: NSObject, ObservableObject {
             return
         }
         webView.window?.makeFirstResponder(webView)
-        if let manager = webView.undoManager, manager.canRedo { manager.redo() }
+        webView.evaluateJavaScript("MarkPeak.redo()")
     }
 
     /// 插入本地图片：已保存的文档写相对路径，未保存的写绝对路径
@@ -679,8 +823,8 @@ final class DocumentSession: NSObject, ObservableObject {
     }
 
     static func relativePath(of url: URL, from dir: URL) -> String {
-        let base = dir.standardizedFileURL.pathComponents
-        let target = url.standardizedFileURL.pathComponents
+        let base = dir.resolvingSymlinksInPath().standardizedFileURL.pathComponents
+        let target = url.resolvingSymlinksInPath().standardizedFileURL.pathComponents
         var common = 0
         while common < base.count, common < target.count, base[common] == target[common] { common += 1 }
         let ups = Array(repeating: "..", count: base.count - common)
@@ -796,7 +940,10 @@ final class DocumentSession: NSObject, ObservableObject {
     }
 
     static func rtf(fromHTML html: String) -> Data? {
-        let wrapped = "<!doctype html><meta charset=\"utf-8\">\(html)"
+        guard html.utf8.count <= 204800 else { return nil }
+        let local = html.replacingOccurrences(of: #"(?is)<(?:img|source|video|audio|iframe|link|object)\b[^>]*>"#,
+                                              with: "", options: .regularExpression)
+        let wrapped = "<!doctype html><meta charset=\"utf-8\">\(local)"
         guard let attributed = try? NSAttributedString(data: Data(wrapped.utf8),
                                                        options: [.documentType: NSAttributedString.DocumentType.html,
                                                                  .characterEncoding: String.Encoding.utf8.rawValue],
@@ -963,6 +1110,13 @@ final class DocumentSession: NSObject, ObservableObject {
     func handleMessage(_ body: Any) {
         guard let dict = body as? [String: Any], let type = dict["type"] as? String else { return }
         switch type {
+        case "scroll":
+            if reverseScroll, sourceVisible, let line = dict["line"] as? Double, line.isFinite, abs(line) < 100_000_000 { editorScrollToLine?(line) }
+        case "imageTooLarge": flash("图片超过 25 MB")
+        case "image":
+            if let raw = dict["data"] as? String, raw.utf8.count <= 35_000_000, let data = Data(base64Encoded: raw) {
+                saveImage(data, toSource: false)
+            }
         case "copyText":
             guard let text = dict["text"] as? String else { return }
             NSPasteboard.general.clearContents()
@@ -1026,10 +1180,19 @@ extension DocumentSession: WKNavigationDelegate, WKUIDelegate {
 
     private func open(_ url: URL) {
         let markdownExtensions: Set<String> = ["md", "markdown", "mdown", "mkd", "mkdn"]
+        if url.isFileURL && !FileManager.default.fileExists(atPath: url.path) {
+            flash("找不到文件：" + url.lastPathComponent)
+            return
+        }
         if url.isFileURL, markdownExtensions.contains(url.pathExtension.lowercased()) {
             var components = URLComponents(url: url, resolvingAgainstBaseURL: false)
             components?.fragment = nil
-            NSDocumentController.shared.openDocument(withContentsOf: components?.url ?? url, display: true) { _, _, _ in }
+            let target = (components?.url ?? url).resolvingSymlinksInPath().standardizedFileURL
+            Self.pendingAnchors[target] = url.fragment?.removingPercentEncoding ?? url.fragment
+            NSDocumentController.shared.openDocument(withContentsOf: target, display: true) { _, _, error in
+                if error != nil { Self.pendingAnchors[target] = nil; return }
+                Self.sessions.allObjects.first { $0.fileURL?.resolvingSymlinksInPath().standardizedFileURL == target }?.jumpIfNeeded()
+            }
         } else {
             NSWorkspace.shared.open(url)
         }

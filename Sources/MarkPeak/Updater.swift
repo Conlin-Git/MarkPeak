@@ -114,6 +114,12 @@ final class Updater {
         let zip = work.appendingPathComponent("MarkPeak.zip")
         try FileManager.default.moveItem(at: file, to: zip)
         try await UpdateSignature.verify(zip, from: url)
+        return try await Task.detached(priority: .userInitiated) { [currentVersion] in
+            try Self.unpack(work: work, zip: zip, expectedVersion: expectedVersion, currentVersion: currentVersion)
+        }.value
+    }
+
+    nonisolated private static func unpack(work: URL, zip: URL, expectedVersion: String, currentVersion: String) throws -> URL {
         let unpacked = work.appendingPathComponent("unpacked", isDirectory: true)
         try run("/usr/bin/ditto", ["-x", "-k", zip.path, unpacked.path])
         guard let app = try FileManager.default.contentsOfDirectory(at: unpacked, includingPropertiesForKeys: nil)
@@ -160,7 +166,7 @@ final class Updater {
         NSApp.terminate(nil)
     }
 
-    private func run(_ tool: String, _ arguments: [String]) throws {
+    nonisolated private static func run(_ tool: String, _ arguments: [String]) throws {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: tool)
         process.arguments = arguments

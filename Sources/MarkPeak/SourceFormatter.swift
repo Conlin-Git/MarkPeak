@@ -186,9 +186,16 @@ enum SourceFormatter {
         }
         // 多行选区逐行加标记会产生不成对的符号，按行分别包裹
         let pieces = selected.components(separatedBy: "\n")
-        let wrapped = pieces.map { $0.trimmingCharacters(in: .whitespaces).isEmpty ? $0 : marker + $0 + marker }.joined(separator: "\n")
+        let wrapped = pieces.map { line -> String in
+            let core = line.trimmingCharacters(in: .whitespaces)
+            guard !core.isEmpty, let range = line.range(of: core, options: .literal) else { return line }
+            return line.replacingCharacters(in: range, with: marker + core + marker)
+        }.joined(separator: "\n")
         if pieces.count == 1 {
-            replace(textView, selection, with: wrapped, select: NSRange(location: selection.location + length, length: selection.length))
+            let core = selected.trimmingCharacters(in: .whitespaces)
+            guard !core.isEmpty else { return }
+            let range = (selected as NSString).range(of: core, options: .literal)
+            replace(textView, selection, with: wrapped, select: NSRange(location: selection.location + range.location + length, length: range.length))
         } else {
             replace(textView, selection, with: wrapped, select: NSRange(location: selection.location, length: (wrapped as NSString).length))
         }
@@ -326,7 +333,7 @@ enum SourceFormatter {
             blockStart = line.location
         } else {
             range = NSRange(location: contentEnd, length: 0)
-            insertion = "\n\n" + block + (newline ? "\n" : "\n")
+            insertion = "\n\n" + block + "\n"
             blockStart = contentEnd + 2
         }
         let target = select.map { NSRange(location: blockStart + $0.location, length: $0.length) }

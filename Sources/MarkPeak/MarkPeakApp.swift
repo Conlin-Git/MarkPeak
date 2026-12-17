@@ -26,9 +26,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         LaunchAtLogin.shared.detectLaunchSource()
     }
 
+    func applicationShouldOpenUntitledFile(_ sender: NSApplication) -> Bool { false }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
-            Self.closePristineUntitledDocuments()
+        let initial = NSDocumentController.shared.documents.first { $0.fileURL == nil && !$0.isDocumentEdited }
+        DispatchQueue.main.async {
+            if let initial, initial.fileURL == nil, !initial.isDocumentEdited {
+                initial.close()
+            }
             // 双击文件启动时只显示该文件；直接启动应用时弹出打开面板；开机自启动时静默
             DockPolicy.start()
             if NSDocumentController.shared.documents.isEmpty, !LaunchAtLogin.shared.launchedAtLogin {
@@ -37,14 +42,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             DefaultHandler.promptIfNeeded()
             Updater.shared.checkOnLaunchIfNeeded()
-        }
-    }
-
-    /// DocumentGroup 启动时总会新建一个空白「未命名」文档，这里把未编辑过的关掉
-    private static func closePristineUntitledDocuments() {
-        for document in NSDocumentController.shared.documents where document.fileURL == nil && !document.isDocumentEdited {
-            document.windowControllers.forEach { $0.window?.close() }
-            document.close()
         }
     }
 
@@ -72,6 +69,7 @@ struct MarkPeakCommands: Commands {
         }
 
         CommandGroup(after: .saveItem) {
+            Button("刷新本地图片") { session?.refreshImages() }.keyboardShortcut("r").disabled(session == nil)
             Divider()
             Button("导出 PDF…") { session?.exportPDF() }
                 .keyboardShortcut("e", modifiers: [.command, .shift])

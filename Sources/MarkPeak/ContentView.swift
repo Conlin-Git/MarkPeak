@@ -21,7 +21,7 @@ struct ContentView: View {
     var body: some View {
         VStack(spacing: 0) {
             if session.mode.isEditable {
-                FormatBar(session: session)
+                FormatBar(session: session, toolbar: session.toolbar)
                 Divider()
             }
             editorArea
@@ -29,14 +29,14 @@ struct ContentView: View {
         .background(Color(nsColor: .markpeakPaper))
         .overlay(alignment: .topTrailing) {
             if session.findVisible {
-                FindBar(session: session)
+                FindBar(session: session, search: session.search)
                     .padding(.top, session.mode.isEditable ? 52 : 10)
                     .padding(.trailing, 18)
                     .transition(.move(edge: .top).combined(with: .opacity))
             }
         }
         .animation(.easeOut(duration: 0.15), value: session.findVisible)
-        .overlay(alignment: .bottom) { toastView }
+        .overlay(alignment: .bottom) { ToastView(notice: session.notice) }
         .toolbar { toolbarContent }
         .focusedSceneObject(session)
         .onAppear {
@@ -44,10 +44,10 @@ struct ContentView: View {
             didAppear = true
             if document.text.isEmpty { session.mode = .edit }
             let binding = $document
-            session.onEdit = { binding.wrappedValue.text = $0 }
-            session.attach(fileURL: fileURL, markdown: document.text)
+            session.onVersionedEdit = { binding.wrappedValue.applyVisualEdit($0, version: $1) }
+            session.attach(fileURL: fileURL, markdown: document.text, version: document.sourceVersion)
         }
-        .onChange(of: MarkdownSource(text: document.text)) { _, source in session.update(markdown: source.text) }
+        .onChange(of: document.sourceVersion) { _, version in session.update(markdown: document.text, version: version) }
         .onChange(of: fileURL) { _, newValue in session.fileURL = newValue }
     }
 
@@ -58,7 +58,7 @@ struct ContentView: View {
             let visibleWidth = session.sourceVisible ? paneWidth : 0
             HStack(spacing: 0) {
                 if session.sourceVisible || sourceCreated {
-                    EditorView(text: $document.text, session: session)
+                    EditorView(text: $document.text, session: session, version: document.sourceVersion, liveVersion: { [binding = $document] in binding.wrappedValue.sourceVersion })
                         // 隐藏时保留文本容器的实际宽度，避免 TextKit 以零宽度重新折行。
                         .frame(width: paneWidth)
                         .frame(width: visibleWidth, alignment: .leading)
@@ -92,6 +92,8 @@ struct ContentView: View {
             .help("只读预览 ⌘1 · 编辑文档 ⌘2")
         }
         ToolbarItemGroup(placement: .primaryAction) {
+            Button(action: session.toggleOutline) { Label("文档大纲", systemImage: "list.bullet.indent") }
+                .keyboardShortcut("o", modifiers: [.command, .shift]).help("切换文档大纲 ⇧⌘O")
             Button {
                 AppearanceMode.set(colorScheme == .dark ? .light : .dark)
             } label: {
@@ -109,6 +111,9 @@ struct ContentView: View {
             .help("复制为富文本（⇧⌘C）：有选中内容时只复制选中部分")
 
             Menu {
+                Button("字数与阅读时间") { session.statistics() }
+                if session.sourceVisible { Toggle("预览滚动同步到源码", isOn: $session.reverseScroll) }
+                Divider()
                 Button("导出 PDF…") { session.exportPDF() }
                 Button("导出 HTML…") { session.exportHTML() }
                 Divider()
@@ -122,9 +127,12 @@ struct ContentView: View {
         }
     }
 
-    @ViewBuilder
-    private var toastView: some View {
-        if let toast = session.toast {
+}
+
+private struct ToastView: View {
+    @ObservedObject var notice: DocumentSession.ToastState
+    var body: some View {
+        if let toast = notice.message {
             Text(toast)
                 .font(.system(size: 12.5, weight: .medium))
                 .padding(.horizontal, 16)
@@ -181,7 +189,7 @@ private struct SplitDivider: View {
 }
 
 struct PreviewView: NSViewRepresentable {
-    @ObservedObject var session: DocumentSession
+    let session: DocumentSession
 
     func makeNSView(context: Context) -> NSView {
         let container = NSView()
@@ -201,6 +209,8 @@ struct PreviewView: NSViewRepresentable {
 /// 查找条：⌘F 打开，↩ / ⌘G 下一个，⇧↩ / ⇧⌘G 上一个，Esc 关闭
 private struct FindBar: View {
     @ObservedObject var session: DocumentSession
+    @ObservedObject var search: DocumentSession.SearchState
+    @State private var replacement = ""
 
     var body: some View {
         HStack(spacing: 4) {
@@ -219,6 +229,17 @@ private struct FindBar: View {
                 .help("查找下一个匹配（⌘G）")
                 .pointingHandCursor()
                 .disabled(session.findCount == 0)
+            if session.sourceVisible {
+                Menu {
+                    Toggle("区分大小写", isOn: $search.matchCase)
+                    Toggle("正则表达式", isOn: $search.regex)
+                } label: { Image(systemName: "textformat") }.fixedSize()
+                  .onChange(of: search.matchCase) { session.performFind() }
+                  .onChange(of: search.regex) { session.performFind() }
+                TextField("替换为", text: $replacement).frame(width: 110)
+                Button("替换") { session.replaceFound(with: replacement, all: false) }.disabled(search.count == 0)
+                Button("全部替换") { session.replaceFound(with: replacement, all: true) }.disabled(search.count == 0)
+            }
             Button(action: session.hideFind) { Image(systemName: "xmark") }
                 .help("关闭查找（Esc）")
                 .pointingHandCursor()
@@ -314,6 +335,7 @@ private struct FindField: NSViewRepresentable {
 /// 编辑模式顶部的格式工具栏：不懂 Markdown 语法也能像富文本编辑器一样设置格式
 private struct FormatBar: View {
     @ObservedObject var session: DocumentSession
+    @ObservedObject var toolbar: DocumentSession.ToolbarState
 
     var body: some View {
         let state = session.formatState
@@ -324,8 +346,8 @@ private struct FormatBar: View {
                     session.toggleSourcePane()
                 }
                 separator
-                tool("arrow.uturn.backward", "撤销上一步（⌘Z）") { session.undoEdit() }
-                tool("arrow.uturn.forward", "重做上一步（⇧⌘Z）") { session.redoEdit() }
+                tool("arrow.uturn.backward", "撤销上一步（⌘Z）", disabled: !state.canUndo) { session.undoEdit() }
+                tool("arrow.uturn.forward", "重做上一步（⇧⌘Z）", disabled: !state.canRedo) { session.redoEdit() }
                 separator
 
                 Menu {
