@@ -1,14 +1,14 @@
 import AppKit
 
-/// 通过 GitHub Releases 检查更新（参考 Twig）：启动时每天自动检查一次，菜单可手动检查。
+/// 通过 GitHub Releases 检查更新（参考 Twig）：启动和常驻期间每天自动检查一次，菜单可手动检查。
 /// 安装时下载 MarkPeak-<版本>.zip，校验包标识、版本与签名后，在应用退出后原位替换并重新打开，本机始终只保留一份。
 @MainActor
 final class Updater {
     static let shared = Updater()
 
-    private let lastCheckKey = "MarkPeakLastUpdateCheck"
-    private let skippedKey = "MarkPeakSkippedVersion"
+    let schedule = UpdateSchedule(prefix: "MarkPeak")
     private var checking = false
+    private var installing = false
 
     var repository: String {
         Bundle.main.object(forInfoDictionaryKey: "MarkPeakUpdateRepository") as? String ?? "Conlin-Git/MarkPeak"
@@ -19,18 +19,33 @@ final class Updater {
     }
 
     func checkOnLaunchIfNeeded() {
-        let last = UserDefaults.standard.object(forKey: lastCheckKey) as? Date ?? .distantPast
-        guard Date().timeIntervalSince(last) > 24 * 3600 else { return }
-        Task { await check(userInitiated: false) }
+        schedule.start { [weak self] in
+            Task { await self?.check(userInitiated: false) }
+        }
     }
 
     func check(userInitiated: Bool) async {
-        guard !checking else { return }
+        guard !UpdateSchedule.hosted, !checking else { return }
+        guard !installing else {
+            if !userInitiated { schedule.reschedule(minimum: 60) }
+            return
+        }
+        if !userInitiated, NSApp.modalWindow != nil {
+            schedule.reschedule(minimum: 60)
+            return
+        }
         checking = true
         defer { checking = false }
         do {
             let release = try await fetchLatest()
-            UserDefaults.standard.set(Date(), forKey: lastCheckKey)
+            guard !release.draft, !release.prerelease, release.version != nil, release.archive != nil else {
+                throw UpdateError("正式版缺少有效的安装包或签名。")
+            }
+            if !userInitiated, NSApp.modalWindow != nil {
+                schedule.reschedule(minimum: 60)
+                return
+            }
+            schedule.complete(success: true)
             guard release.isNewer(than: currentVersion) else {
                 if userInitiated {
                     alert("已是最新版本", "MarkPeak \(currentVersion) 是目前的最新版本。")
@@ -38,9 +53,10 @@ final class Updater {
                 return
             }
             let version = release.version?.description ?? release.tagName
-            if !userInitiated, UserDefaults.standard.string(forKey: skippedKey) == version { return }
+            guard schedule.shouldPrompt(version, manual: userInitiated) else { return }
             offer(release, version: version)
         } catch {
+            schedule.complete(success: false)
             if userInitiated { alert("无法检查更新", error.localizedDescription) }
         }
     }
@@ -49,7 +65,7 @@ final class Updater {
         guard let url = URL(string: "https://api.github.com/repos/\(repository)/releases/latest") else {
             throw UpdateError("更新仓库配置无效：\(repository)")
         }
-        var request = URLRequest(url: url, timeoutInterval: 20)
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
         request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
         request.setValue("MarkPeak/\(currentVersion)", forHTTPHeaderField: "User-Agent")
         let (data, response) = try await URLSession.shared.data(for: request)
@@ -66,18 +82,22 @@ final class Updater {
         if notes.count > 1200 { notes = String(notes.prefix(1200)) + "…" }
         alert.informativeText = "当前版本 \(currentVersion)。" + (notes.isEmpty ? "" : "\n\n" + notes)
         alert.addButton(withTitle: release.archive == nil ? "查看发布页" : "安装并重新打开")
-        alert.addButton(withTitle: "以后再说")
+        alert.addButton(withTitle: "稍后提醒")
         alert.addButton(withTitle: "跳过此版本")
         NSApp.activate()
         switch alert.runModal() {
         case .alertFirstButtonReturn:
             if let archive = release.archive {
-                Task { await install(archive.browserDownloadUrl, version: version, page: release.htmlUrl) }
+                installing = true
+                Task {
+                    defer { installing = false }
+                    await install(archive.browserDownloadUrl, version: version, page: release.htmlUrl)
+                }
             } else {
                 NSWorkspace.shared.open(release.htmlUrl)
             }
         case .alertThirdButtonReturn:
-            UserDefaults.standard.set(version, forKey: skippedKey)
+            schedule.skip(version)
         default:
             break
         }
@@ -125,7 +145,7 @@ final class Updater {
         guard let app = try FileManager.default.contentsOfDirectory(at: unpacked, includingPropertiesForKeys: nil)
             .first(where: { $0.pathExtension == "app" }),
               let bundle = Bundle(url: app) else { throw UpdateError("下载的安装包里没有 MarkPeak.app。") }
-        guard bundle.bundleIdentifier == Bundle.main.bundleIdentifier else { throw UpdateError("下载的应用不是 MarkPeak。") }
+        guard bundle.object(forInfoDictionaryKey: "OtohaHostProtocol") == nil, bundle.bundleIdentifier == Bundle.main.bundleIdentifier else { throw UpdateError("下载的应用不是 MarkPeak。") }
         let downloaded = bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0"
         guard downloaded == expectedVersion else { throw UpdateError("安装包版本与发布版本不一致。") }
         guard let new = AppVersion(downloaded), let old = AppVersion(currentVersion), new > old else {
@@ -147,7 +167,12 @@ final class Updater {
         let backup = target.path + ".old"
         let lsregister = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
         let script = """
-        while kill -0 \(ProcessInfo.processInfo.processIdentifier) 2>/dev/null; do sleep 0.2; done
+        attempts=0
+        while kill -0 \(ProcessInfo.processInfo.processIdentifier) 2>/dev/null; do
+            attempts=$((attempts+1))
+            if [ "$attempts" -ge 300 ]; then exit 1; fi
+            sleep 0.2
+        done
         rm -rf \(quote(backup))
         if mv \(quote(target.path)) \(quote(backup)) && mv \(quote(newApp.path)) \(quote(target.path)); then
             rm -rf \(quote(backup))
@@ -238,9 +263,16 @@ struct ReleaseInfo: Decodable {
 
     var version: AppVersion? { AppVersion(tagName) }
 
-    /// 安装包：名为 MarkPeak*.zip 的资源。
+    // 托管 ZIP 和独立 ZIP 可能出现在同一条 Release 中。
     var archive: Asset? {
-        assets.first { $0.name.hasPrefix("MarkPeak") && $0.name.hasSuffix(".zip") }
+        guard let version, version.components.count == 3, tagName == "v\(version)" else { return nil }
+        let name = "MarkPeak-\(version).zip"
+        let base = "https://github.com/Conlin-Git/MarkPeak/releases/download/\(tagName)/"
+        func asset(_ file: String) -> Asset? {
+            assets.first { $0.name == file && $0.browserDownloadUrl.absoluteString == base + file }
+        }
+        guard asset(name + ".sig") != nil else { return nil }
+        return asset(name)
     }
 
     static func decode(_ data: Data) throws -> ReleaseInfo {

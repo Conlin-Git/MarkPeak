@@ -66,12 +66,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 }
 
 struct MarkPeakCommands: Commands {
+    @AppStorage("ConlinAutomaticUpdateChecks") private var automaticUpdates = true
     @FocusedObject private var session: DocumentSession?
     @AppStorage(AppearanceMode.storageKey) private var appearance = AppearanceMode.system.rawValue
     @ObservedObject private var launchAtLogin = LaunchAtLogin.shared
 
     var body: some Commands {
         CommandGroup(after: .appInfo) {
+            if !UpdateSchedule.hosted {
+                Toggle("每天自动检查更新", isOn: Binding(get: { automaticUpdates }, set: { enabled in
+                    automaticUpdates = enabled
+                    Updater.shared.schedule.reschedule()
+                }))
+            }
             Button("检查更新…") { Task { await Updater.shared.check(userInitiated: true) } }
             Button("设为 Markdown 默认打开方式") { DefaultHandler.makeDefault(showResult: true) }
             Toggle("开机自启动", isOn: Binding(
