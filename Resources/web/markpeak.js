@@ -194,6 +194,10 @@
   let taskBoxes = [];
   let renderedBlocks = [];
   let highlightPending = false;
+  let pendingHighlight = null;
+  function sameBlock(a, b) {
+    return a.key === b.key && a.highlightReady === b.highlightReady;
+  }
   function requestHighlight() {
     if (window.hljs || highlightPending) return;
     highlightPending = true;
@@ -202,12 +206,17 @@
     script.onerror = () => { highlightPending = false; };
     script.onload = () => {
       highlightPending = false;
-      const changes = observer?.takeRecords();
-      if (changes?.length) onMutations(changes);
-      for (const pre of $content().querySelectorAll('.code-block pre')) {
-        if (!pre.contains(getSelection()?.anchorNode)) rehighlight(pre);
-      }
-      observer?.takeRecords();
+      quiet(() => {
+        const anchor = getSelection()?.anchorNode;
+        for (const pre of $content().querySelectorAll('.code-block pre')) {
+          if (editable && pre.contains(anchor)) pendingHighlight = pre;
+          else rehighlight(pre);
+        }
+        // 已原地高亮的块继续复用，光标所在块在离开或下次渲染时补齐。
+        for (const block of renderedBlocks) {
+          if (block.highlightReady === false && !block.el.contains(pendingHighlight)) block.highlightReady = true;
+        }
+      });
     };
     document.head.appendChild(script);
   }
@@ -254,7 +263,7 @@
       const cacheKey = token.type === 'paragraph_open' && i === start + 3 && body?.type === 'inline'
         && !body.content.includes('[') ? body.content : token.type === 'fence' ? token.content : null;
       const old = canReuse && cacheKey !== null && renderedBlocks[chunks.length];
-      const mapping = cacheKey !== null ? JSON.stringify([token.type, token.attrs, token.info, !!window.hljs]) : null;
+      const mapping = cacheKey !== null ? JSON.stringify([token.type, token.attrs, token.info, token.type === 'fence' && !!window.hljs]) : null;
       if (old && old.cacheKey === cacheKey && old.mapping === mapping) {
         chunks.push(old);
         continue;
@@ -264,7 +273,8 @@
       const key = token.type === 'fence'
         ? JSON.stringify(['fence', token.content, token.info, token.attrGet('data-next') - line, token.attrGet('data-end') - line])
         : html.replace(/ data-(line|end|next)="(\d+)"/g, (_, name, value) => ` data-${name}="${value - line}"`);
-      chunks.push({ html, key, line, cacheKey, mapping });
+      const highlightReady = token.type === 'fence' ? !!window.hljs : null;
+      chunks.push({ html, key, line, cacheKey, mapping, highlightReady });
     }
     const previous = renderedBlocks;
     const reusable = canReuse && previous.length > 0 && previous.length === root.childElementCount;
@@ -272,8 +282,8 @@
     let suffix = 0;
     if (reusable) {
       const limit = Math.min(chunks.length, previous.length);
-      while (prefix < limit && chunks[prefix].key === previous[prefix].key) prefix++;
-      while (suffix < limit - prefix && chunks[chunks.length - 1 - suffix].key === previous[previous.length - 1 - suffix].key) suffix++;
+      while (prefix < limit && sameBlock(chunks[prefix], previous[prefix])) prefix++;
+      while (suffix < limit - prefix && sameBlock(chunks[chunks.length - 1 - suffix], previous[previous.length - 1 - suffix])) suffix++;
     }
     if (!reusable || prefix + suffix < Math.max(chunks.length, previous.length)) {
       const replacement = document.createElement('template');
@@ -374,7 +384,11 @@
       const script = document.createElement('script');
       script.src = 'math/' + name;
       script.onload = resolve;
-      script.onerror = reject;
+      script.onerror = error => {
+        scripts.delete(name);
+        script.remove();
+        reject(error);
+      };
       document.head.appendChild(script);
     }));
     return scripts.get(name);
@@ -387,21 +401,41 @@
     if (editable) return;
     const diagrams = Array.from(root.querySelectorAll('.code-block')).filter(el =>
       el.querySelector('.code-lang')?.textContent === 'mermaid');
-    if (/\$[^$\n]+\$|\$\$[\s\S]+?\$\$/.test(markdown)) {
-      if (!scripts.has('katex.min.js')) {
+    // 单美元符号内侧不允许空白，结束符不能紧跟数字（如 $10 到 $20）。
+    const math = /(?<![\\$])(?:\$\$([\s\S]+?)\$\$|\$(?![\s$])([^$\n]*?[^\s$])\$(?![\d$]))/g;
+    if (markdown.search(math) !== -1) {
+      if (!document.querySelector('link[href="math/katex.min.css"]')) {
         const link = document.createElement('link');
         link.rel = 'stylesheet';
         link.href = 'math/katex.min.css';
         document.head.appendChild(link);
       }
       await loadScript('katex.min.js');
-      await loadScript('auto-render.min.js');
       if (stale()) return;
-      enhanced = true;
-      renderMathInElement(root, {
-        delimiters: [{ left: '$$', right: '$$', display: true }, { left: '$', right: '$', display: false }],
-        throwOnError: false, trust: false, maxSize: 20, maxExpand: 500
-      });
+      const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+      const nodes = [];
+      while (walker.nextNode()) {
+        const node = walker.currentNode;
+        if (node.data.includes('$') && !node.parentElement.closest('pre,code,script,style,textarea,option,noscript,.katex'))
+          nodes.push(node);
+      }
+      for (const node of nodes) {
+        const fragment = document.createDocumentFragment();
+        let start = 0;
+        for (const match of node.data.matchAll(math)) {
+          const span = document.createElement('span');
+          katex.render(match[1] ?? match[2], span, {
+            displayMode: match[1] !== undefined, throwOnError: false, trust: false, maxSize: 20, maxExpand: 500
+          });
+          fragment.append(node.data.slice(start, match.index), span);
+          start = match.index + match[0].length;
+        }
+        if (start) {
+          enhanced = true;
+          fragment.append(node.data.slice(start));
+          node.replaceWith(fragment);
+        }
+      }
     }
     if (diagrams.length) {
       await loadScript('mermaid.min.js');
@@ -906,6 +940,8 @@
     clearTimeout(emitTimer);
     emitTimer = 0;
     activePre = null;
+    pendingHighlight = null;
+    if (composing) post({ type: 'composition', active: false });
     composing = false;
     imageRange = null;
     hideToolbar();
@@ -970,11 +1006,13 @@
   document.addEventListener('compositionstart', (event) => {
     if (!editable || !$content().contains(event.target)) return;
     composing = true;
+    post({ type: 'composition', active: true });
     $hint().hidden = true;
   });
   document.addEventListener('compositionend', () => {
     if (!composing) return;
     composing = false;
+    post({ type: 'composition', active: false });
     if (editable) updateEditingHint();
   });
 
@@ -1021,7 +1059,7 @@
 
   const undoStack = [], redoStack = [];
   function replay(back) {
-    if (!editable) return;
+    if (!editable || composing) return;
     flushEdits();
     const entry = (back ? undoStack : redoStack).pop();
     if (!entry) return;
@@ -2113,7 +2151,7 @@
   }
 
   document.addEventListener('keydown', (e) => {
-    if (!editable || e.isComposing || e.keyCode === 229 || !$content().contains(e.target)) return;
+    if (!editable || composing || e.isComposing || e.keyCode === 229 || !$content().contains(e.target)) return;
     if (e.metaKey && e.key.toLowerCase() === 'z' && !e.altKey && !e.ctrlKey) {
       e.preventDefault();
       replay(!e.shiftKey);
@@ -2168,7 +2206,7 @@
     return true;
   }
   document.addEventListener('dragover', e => { if (editable && e.dataTransfer?.types.includes('Files')) e.preventDefault(); });
-  document.addEventListener('drop', e => { if (!pasteImage(e, e.dataTransfer)) e.preventDefault(); });
+  document.addEventListener('drop', e => pasteImage(e, e.dataTransfer));
   // 粘贴：外部富文本先转成 Markdown 再渲染，只保留 Markdown 能表达的格式；纯文本按 Markdown 解析
   document.addEventListener('paste', (e) => {
     if (!editable || !$content().contains(e.target) || !e.clipboardData) return;
@@ -2260,7 +2298,12 @@
   document.addEventListener('selectionchange', () => {
     if (!editable) return;
     const pre = selClosest('pre');
-    if (activePre && activePre !== pre && activePre.isConnected && dirty.has(topOf(activePre))) rehighlight(activePre);
+    if (pendingHighlight && pendingHighlight !== pre) {
+      if (pendingHighlight.isConnected) quiet(() => rehighlight(pendingHighlight));
+      pendingHighlight = null;
+    } else if (activePre && activePre !== pre && activePre.isConnected && dirty.has(topOf(activePre))) {
+      quiet(() => rehighlight(activePre));
+    }
     activePre = pre;
     reportState();
     requestAnimationFrame(updateToolbar);
@@ -2373,6 +2416,11 @@
     function walk(el) {
       if (el.nodeType === 3) { if (el.data) out.push(el.data); return; }
       if (SKIP_TAGS.has(el.tagName) || el.hidden) return;
+      if (el.classList?.contains('katex')) {
+        out.push(el.querySelector('annotation[encoding="application/x-tex"]')?.textContent ??
+          el.querySelector('.katex-html')?.textContent ?? '');
+        return;
+      }
       if (el.tagName === 'BR') { out.push('\n'); return; }
       const block = BLOCK_TAGS.has(el.tagName) || el.tagName === 'TR';
       if (block) newline();

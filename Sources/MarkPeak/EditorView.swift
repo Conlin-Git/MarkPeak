@@ -322,7 +322,9 @@ final class MarkPeakTextView: NSTextView {
             super.insertNewline(sender)
             return
         }
-        if match.4.isEmpty {
+        var contentsEnd = 0
+        value.getLineStart(nil, end: nil, contentsEnd: &contentsEnd, for: range)
+        if match.4.isEmpty && range.location == contentsEnd {
             insertText("", replacementRange: NSRange(location: line.location, length: range.location - line.location))
             return
         }

@@ -176,6 +176,41 @@ final class NativeEditorTests: XCTestCase {
         XCTAssertEqual(session.findIndex, 0)
     }
 
+    @MainActor func testNewlineBeforeListContentAndEmptyItem() {
+        _ = NSApplication.shared
+        let view = MarkPeakTextView(frame: NSRect(x: 0, y: 0, width: 300, height: 200))
+        for (text, expected) in [("- hello", "- \n- hello"), ("- \nnext", "\nnext")] {
+            view.string = text
+            view.setSelectedRange(NSRange(location: 2, length: 0))
+            view.insertNewline(nil)
+            XCTAssertEqual(view.string, expected)
+        }
+    }
+
+    @MainActor func testAbortedReplacementReleasesOnlyItsOwnSearch() async throws {
+        _ = NSApplication.shared
+        let session = DocumentSession(templateURL: nil)
+        let view = MarkPeakTextView(frame: NSRect(x: 0, y: 0, width: 300, height: 200))
+        view.string = "hit next"
+        view.sourceIndex.rebuild(view.string as NSString)
+        session.editor = view
+        session.mode = .edit
+        if !session.sourceVisible { session.toggleSourcePane() }
+        session.showFind()
+        session.findQuery = "hit"
+        try await waitForSearch(in: session)
+        session.replaceFound(with: "invalid", all: true)
+        XCTAssertTrue(session.findSearching)
+        session.editor = nil
+        try await waitForSearch(in: session)
+        session.editor = view
+        session.replaceFound(with: "invalid", all: true)
+        session.findQuery = "next"
+        try await waitForSearch(in: session)
+        XCTAssertEqual(view.string, "hit next")
+        XCTAssertEqual(view.selectedRange().location, 4)
+    }
+
     @MainActor private func waitForSearch(in session: DocumentSession) async throws {
         for _ in 0..<200 where session.findSearching {
             try await Task.sleep(for: .milliseconds(10))

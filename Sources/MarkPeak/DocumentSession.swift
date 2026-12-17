@@ -146,6 +146,7 @@ final class DocumentSession: NSObject, ObservableObject {
     private var editorFindWork: Task<Void, Never>?
     private var editorFindRequest: UInt64 = 0
     private var flagsMonitor: Any?
+    private var webComposing = false
     private static let sessions = NSHashTable<DocumentSession>.weakObjects()
     private static var pendingAnchors: [URL: String] = [:]
     @Published var reverseScroll = false {
@@ -215,7 +216,8 @@ final class DocumentSession: NSObject, ObservableObject {
             if event.type == .keyDown {
                 let flags = event.modifierFlags.intersection([.command, .shift, .control, .option])
                 if event.charactersIgnoringModifiers?.lowercased() == "z", flags == .command || flags == [.command, .shift],
-                   let self, mode.isEditable, let window = webView.window, event.window === window,
+                   let self, mode.isEditable, !webComposing, let window = webView.window, event.window === window,
+                   (window.firstResponder as? NSTextInputClient)?.hasMarkedText() != true,
                    let responder = window.firstResponder as? NSView, responder === webView || responder.isDescendant(of: webView) {
                     if flags.contains(.shift) { redoEdit() } else { undoEdit() }
                     return nil
@@ -605,9 +607,11 @@ final class DocumentSession: NSObject, ObservableObject {
             let value = await Task.detached(priority: .userInitiated) {
                 (snapshot as NSString).replacingOccurrences(of: query, with: template, options: options, range: range)
             }.value
-            guard request == editorFindRequest, editor === self.editor, editorFindRevision == editorRevision,
-                  !editor.hasMarkedText(), sourceVisible, findVisible else { return }
+            // 只有当前请求可以结束搜索，过期结果不能清除下一次查询的状态。
+            guard request == editorFindRequest else { return }
             findSearching = false
+            guard editor === self.editor, editorFindRevision == editorRevision, query == findQuery,
+                  options == searchOptions, !editor.hasMarkedText(), sourceVisible, findVisible else { return }
             editor.insertText(value, replacementRange: range)
         }
     }
@@ -657,12 +661,13 @@ final class DocumentSession: NSObject, ObservableObject {
 
     private func applyEditorFind(_ matches: [NSRange], request: UInt64, editorID: ObjectIdentifier,
                                  revision: UInt64?, reveal: Bool) {
-        guard request == editorFindRequest, findVisible, sourceVisible, editorRevision == revision,
+        guard request == editorFindRequest else { return }
+        findSearching = false
+        guard findVisible, sourceVisible, editorRevision == revision,
               let editor, ObjectIdentifier(editor) == editorID else { return }
         editorFindRevision = revision
         editorMatches = matches
         findCount = matches.count
-        findSearching = false
         guard !matches.isEmpty else {
             editorMatchIndex = -1
             return
@@ -1112,6 +1117,7 @@ final class DocumentSession: NSObject, ObservableObject {
         switch type {
         case "scroll":
             if reverseScroll, sourceVisible, let line = dict["line"] as? Double, line.isFinite, abs(line) < 100_000_000 { editorScrollToLine?(line) }
+        case "composition": webComposing = dict["active"] as? Bool == true
         case "imageTooLarge": flash("图片超过 25 MB")
         case "image":
             if let raw = dict["data"] as? String, raw.utf8.count <= 35_000_000, let data = Data(base64Encoded: raw) {

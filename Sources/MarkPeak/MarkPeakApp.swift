@@ -21,7 +21,11 @@ struct MarkPeakApp: App {
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
+    private var openingDocument = false
+    private var didReopen = false
+
     func applicationWillFinishLaunching(_ notification: Notification) {
+        openingDocument = NSAppleEventManager.shared().currentAppleEvent?.eventID == kAEOpenDocuments
         AppearanceMode.current.apply()
         LaunchAtLogin.shared.detectLaunchSource()
     }
@@ -29,6 +33,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldOpenUntitledFile(_ sender: NSApplication) -> Bool { false }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        openingDocument = openingDocument || NSAppleEventManager.shared().currentAppleEvent?.eventID == kAEOpenDocuments
         let initial = NSDocumentController.shared.documents.first { $0.fileURL == nil && !$0.isDocumentEdited }
         DispatchQueue.main.async {
             if let initial, initial.fileURL == nil, !initial.isDocumentEdited {
@@ -36,9 +41,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             // 双击文件启动时只显示该文件；直接启动应用时弹出打开面板；开机自启动时静默
             DockPolicy.start()
-            if NSDocumentController.shared.documents.isEmpty, !LaunchAtLogin.shared.launchedAtLogin {
-                NSApp.activate()
-                NSDocumentController.shared.openDocument(nil)
+            // Finder 的打开文稿事件可能晚于首帧，仅延后兜底面板。
+            if !self.openingDocument, !LaunchAtLogin.shared.launchedAtLogin, NSDocumentController.shared.documents.isEmpty {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
+                    guard !self.didReopen, NSDocumentController.shared.documents.isEmpty,
+                          !NSApp.windows.contains(where: { $0 is NSOpenPanel && $0.isVisible }) else { return }
+                    NSApp.activate()
+                    NSDocumentController.shared.openDocument(nil)
+                }
             }
             DefaultHandler.promptIfNeeded()
             Updater.shared.checkOnLaunchIfNeeded()
@@ -46,6 +56,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        didReopen = true
         if !flag {
             NSApp.activate()
             NSDocumentController.shared.openDocument(nil)

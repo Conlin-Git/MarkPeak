@@ -71,6 +71,59 @@ final class WebRenderingTests: XCTestCase {
           """#)
     }
 
+    func testTextDropCompositionAndMathRetry() async throws {
+        let web = try await open()
+        try await check(web, #"""
+          const root = document.getElementById('content');
+          for (const editable of [false, true]) {
+            MarkPeak.render('hello', '', editable, editable ? 2 : 1);
+            const drop = new Event('drop', { bubbles: true, cancelable: true });
+            if (!root.dispatchEvent(drop)) return 'text drop swallowed';
+          }
+          root.dispatchEvent(new CompositionEvent('compositionstart', {bubbles:true}));
+          const undo = new KeyboardEvent('keydown', {key:'z', metaKey:true, bubbles:true, cancelable:true});
+          if (!root.dispatchEvent(undo)) return 'IME undo swallowed';
+          root.dispatchEvent(new CompositionEvent('compositionend', {bubbles:true}));
+          MarkPeak.render('$10 到 $20', '', false, 3);
+          if (document.querySelector('script[src*="katex"]')) return 'loaded for prices';
+          const append = document.head.appendChild;
+          document.head.appendChild = function(node) {
+            if (node.src?.endsWith('katex.min.js')) {
+              queueMicrotask(() => node.onerror(new Event('error')));
+              return node;
+            }
+            return append.call(this, node);
+          };
+          MarkPeak.render('$x$', '', false, 4);
+          await new Promise(resolve => setTimeout(resolve, 10));
+          document.head.appendChild = append;
+          MarkPeak.render('$10 到 $20 和 $x^2$', '', false, 5);
+          for (let i = 0; i < 100 && !root.querySelector('.katex'); i++)
+            await new Promise(resolve => setTimeout(resolve, 20));
+          if (root.querySelectorAll('.katex').length !== 1) return 'math retry or price';
+          const copied = MarkPeak.richCopy(false).text;
+          return copied.trim() === '$10 到 $20 和 x^2' ? 'ok' : copied;
+          """#)
+    }
+
+    func testLazyHighlightWaitsForCaretAndPreservesSource() async throws {
+        let web = try await open()
+        try await check(web, #"""
+          const root = document.getElementById('content');
+          const text = '```js\nconst a = 1;\n```\n\nend';
+          MarkPeak.render(text, '', true, 1);
+          const code = root.querySelector('pre code');
+          getSelection().collapse(code.firstChild, 1);
+          for (let i = 0; !window.hljs && i < 100; i++) await new Promise(resolve => setTimeout(resolve, 10));
+          if (code.querySelector('span')) return 'caret disturbed';
+          getSelection().collapse(root.querySelector('p').firstChild, 0);
+          for (let i = 0; !code.querySelector('span') && i < 100; i++)
+            await new Promise(resolve => setTimeout(resolve, 10));
+          if (!code.querySelector('span')) return 'missing highlight';
+          return MarkPeak.editSnapshot(1).markdown === text ? 'ok' : 'changed source';
+          """#)
+    }
+
     func testOfflinePreviewAndSourcePreservation() async throws {
         let web = try await open()
         try await check(web, #"""
