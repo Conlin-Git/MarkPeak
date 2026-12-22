@@ -80,8 +80,9 @@ final class SourceTextIndex {
         let nearbyStart = max(0, editedRange.location - 1)
         let nearbyEnd = min(text.length, NSMaxRange(editedRange) + 1)
         let nearby = NSRange(location: nearbyStart, length: nearbyEnd - nearbyStart)
+        // 已有特殊换行的文稿，只有改动换行时才重做全文，普通输入只处理所在的一段
         if text.length <= Self.highlightLimit,
-           wholeLineHighlight || oldLength > Self.highlightLimit || Self.hasAlternateBreak(in: text, range: nearby) {
+           oldLength > Self.highlightLimit || (wholeLineHighlight ? Self.hasLineBreak(in: text, range: editedRange) : Self.hasAlternateBreak(in: text, range: nearby)) {
             rebuild(text)
             return NSRange(location: 0, length: text.length)
         }
@@ -103,6 +104,10 @@ final class SourceTextIndex {
         let touchedBoundary = oldMarkers.contains { oldTouched.contains($0.line) }
         let changedMarkers = !oldMarkers.elementsEqual(newMarkers)
         let lineDelta = newStarts.count - (after - first)
+        if lineDelta != 0, wholeLineHighlight, text.length <= Self.highlightLimit {
+            rebuild(text)
+            return NSRange(location: 0, length: text.length)
+        }
         starts.replaceSubrange(first..<after, with: newStarts)
         if delta != 0 {
             for i in first + newStarts.count..<starts.count { starts[i] += delta }
@@ -144,6 +149,14 @@ final class SourceTextIndex {
             if frontStyle != oldFront {
                 for range in [oldFront, frontStyle].compactMap({ $0 }) { dirty = NSUnionRange(dirty, range) }
             }
+        }
+        // 行内格式最多跨到下一个 LF，两端都扩到 LF 就和重做全文的结果一致
+        if wholeLineHighlight {
+            let before = text.range(of: "\n", options: [.literal, .backwards], range: NSRange(location: 0, length: dirty.location))
+            let start = before.location == NSNotFound ? 0 : NSMaxRange(before)
+            let end = NSMaxRange(dirty)
+            let after = text.range(of: "\n", options: .literal, range: NSRange(location: max(start, end - 1), length: length - max(start, end - 1)))
+            dirty = NSRange(location: start, length: (after.location == NSNotFound ? length : NSMaxRange(after)) - start)
         }
         return NSIntersectionRange(dirty, full)
     }
@@ -203,6 +216,10 @@ final class SourceTextIndex {
             } else if marker.canOpen { open = marker }
         }
         if let open { fences.append((open.line, nil)) }
+    }
+
+    private static func hasLineBreak(in text: NSString, range: NSRange) -> Bool {
+        text.rangeOfCharacter(from: .newlines, range: range).location != NSNotFound
     }
 
     private static func hasAlternateBreak(in text: NSString, range: NSRange) -> Bool {

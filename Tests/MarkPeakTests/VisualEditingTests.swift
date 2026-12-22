@@ -52,6 +52,29 @@ final class VisualEditingTests: WebScriptTestCase {
           """#)
     }
 
+    func testCommandKeyWritesPendingInputAtOnce() async throws {
+        try await check(#"""
+          const press = (key) => root.dispatchEvent(new KeyboardEvent('keydown', { key, metaKey: true, bubbles: true, cancelable: true }));
+          const saved = () => MarkPeak.editSnapshot(revision).markdown;
+          MarkPeak.render('甲\n', '', true, ++revision);
+          caret('甲');
+          type('乙');
+          expect('80 毫秒内还没写回', saved(), '甲\n');
+          if (!press('Meta')) throw new Error('不应拦截 ⌘');
+          expect('按下 ⌘ 立即写回', saved(), '甲乙\n');
+          press('Meta');
+          expect('没有新输入时不变', JSON.stringify(MarkPeak.editSnapshot(revision)), JSON.stringify({ markdown: '甲乙\n', sequence: 1 }));
+          MarkPeak.undo();
+          expect('撤销', saved(), '甲\n');
+          // 组字中的拼音不写进文稿
+          caret('甲');
+          root.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
+          type('yi');
+          press('Meta');
+          expect('组字中不写回', saved(), '甲\n');
+          """#)
+    }
+
     func testMenuUndoSharesTheEditorHistory() async throws {
         _ = NSApplication.shared
         let session = DocumentSession(templateURL: Self.template)
@@ -129,6 +152,59 @@ final class VisualEditingTests: WebScriptTestCase {
           """#)
     }
 
+    func testAdjacentAndNestedMarksAreJoined() async throws {
+        try await check(#"""
+          const cut = (from, a, to, b) => () => { getSelection().setBaseAndExtent(textNode(from), a, textNode(to), b); document.execCommand('delete'); };
+          const paste = (html) => {
+            const data = new DataTransfer();
+            data.setData('text/html', html);
+            root.dispatchEvent(new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: data }));
+          };
+          const joins = (name, source, change, wanted) => {
+            expect(name, edit(source, change), wanted);
+            const page = root.textContent.trim();
+            MarkPeak.render(wanted, '', true, ++revision);
+            expect(name + '：重新打开后一致', root.textContent.trim(), page);
+          };
+          joins('行内代码', '用 `npm` 或 `yarn` 安装\n', cut('npm', 3, 'yarn', 0), '用 `npmyarn` 安装\n');
+          joins('粗体', '前 **甲一** 中 **乙二** 后\n', cut('甲一', 2, '乙二', 0), '前 **甲一乙二** 后\n');
+          joins('斜体与删除线', '*甲* 中 *乙*，~~丙~~ 中 ~~丁~~\n', () => { cut('甲', 1, '乙', 0)(); cut('丙', 1, '丁', 0)(); }, '*甲乙*，~~丙丁~~\n');
+          joins('粗体里的行内代码', '**甲 `a`** 中 **`b` 乙**\n', cut('a', 1, 'b', 0), '**甲 `ab` 乙**\n');
+          joins('代码后半段再设为代码', '返回 `a.url` 是空值\n', () => { getSelection().setBaseAndExtent(textNode('是空值'), 0, textNode('是空值'), 2); MarkPeak.format('code'); }, '返回 `a.url 是`空值\n');
+          joins('粗体里粘贴粗体', '它**不会**停\n', () => { caret('不会', 1); paste('<b>粗</b>字'); }, '它**不粗**字**会**停\n');
+          keeps('嵌套强调', '**甲 __乙__ 丙** *丁 _戊_* <b>己 **庚**</b> 辛\n', '甲');
+          keeps('粗体与斜体相邻', '**甲***乙* ***丙*** `a`<!-- x -->`b`\n', '乙');
+          """#)
+    }
+
+    func testHeadingAndQuoteLeaveCodeAndTablesWhole() async throws {
+        try await check(#"""
+          const solid = '```js title="a"\n甲\n乙\n```\n\n| a   | b |\n|:----|---|\n| 1   | 2 |';
+          const source = '前文\n\n' + solid + '\n\n    缩进\n\n后文\n';
+          const across = (from, to, command, text = source) => edit(text, () => {
+            getSelection().setBaseAndExtent(textNode(from), 0, textNode(to), 2);
+            MarkPeak.format(command);
+          });
+          expect('标题', across('前文', '后文', 'h2'), source.replace('前文', '## 前文').replace('后文', '## 后文'));
+          expect('选区保留', getSelection().toString().replace(/\s+/g, ''), '前文甲乙ab12缩进后文');
+          MarkPeak.format('h2');
+          expect('再按一次恢复正文', written(), source);
+          MarkPeak.undo();
+          expect('撤销', written(), source.replace('前文', '## 前文').replace('后文', '## 后文'));
+          MarkPeak.undo();
+          expect('撤销到原文', written(), source);
+          expect('标题改正文', across('前文', '甲', 'p', source.replace('前文', '# 前文')), source);
+          expect('引用', across('前文', '后文', 'quote'), source.trimEnd().split('\n').map((line) => (line ? '> ' + line : '>')).join('\n')
+            .replace('| a   | b |', '| a | b |').replace('|:----|---|', '| :--- | --- |').replace('| 1   | 2 |', '| 1 | 2 |').replace('>     缩进', '> ```\n> 缩进\n> ```') + '\n');
+          expect('光标在表格旁', edit(source, () => { caret('2'); getSelection().modify('move', 'forward', 'character'); MarkPeak.format('h1'); }), source);
+          // 没有跨到代码块和表格时照旧
+          const plain = '甲甲\n\n乙乙\n\n| 丙 |\n| --- |\n| 丁 |\n';
+          expect('一段标题', across('乙乙', '乙乙', 'h3', plain), plain.replace('乙乙', '### 乙乙'));
+          expect('一段引用', across('乙乙', '乙乙', 'quote', plain), plain.replace('乙乙', '> 乙乙'));
+          expect('单元格内', edit(plain, () => { caret('丁'); MarkPeak.format('h2'); }), plain);
+          """#)
+    }
+
     func testLeadingRuleIsNotMistakenForFrontMatter() async throws {
         try await check(#"""
           const shown = (source) => { MarkPeak.render(source, '', false, ++revision); root.querySelector('.mp-front')?.remove(); return root.innerText.replace(/\s+/g, ' ').trim(); };
@@ -173,6 +249,68 @@ final class VisualEditingTests: WebScriptTestCase {
           const convert = (source, change) => edit(source, () => { change(); MarkPeak.format('codeblock'); });
           expect('手动换行', convert('甲\n', () => { caret('甲'); document.execCommand('insertLineBreak'); type('乙'); }), '```\n甲\n乙\n```\n');
           expect('已有硬换行', convert('甲  \n乙\n', () => caret('乙')), '```\n甲\n乙\n```\n');
+          """#)
+    }
+
+    func testPastingLinesIntoCodeBlockKeepsEveryLine() async throws {
+        try await check(#"""
+          const paste = (text) => {
+            const data = new DataTransfer();
+            data.setData('text/plain', text);
+            root.dispatchEvent(new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: data }));
+          };
+          const source = '前\n\n```js title="a"\nlet a = 1;\nlet b = 2;\nlet c = 3;\n```\n\n后\n';
+          const text = edit(source, () => { caret('let a = 1;'); paste('// 一\r\n\t<b>&amp;\n// 三'); });
+          expect('中间粘贴', text, source.replace('1;', '1;// 一\n\t<b>&amp;\n// 三'));
+          type('尾');
+          expect('光标在粘贴内容之后', written(), text.replace('// 三', '// 三尾'));
+          MarkPeak.undo();
+          MarkPeak.undo();
+          expect('一步撤销粘贴', written(), source);
+          MarkPeak.redo();
+          expect('重做', written(), text);
+          expect('替换选中的几行', edit(source, () => {
+            const n = textNode('let a');
+            getSelection().setBaseAndExtent(n, 4, n, n.data.indexOf('b = 2'));
+            paste('x\ny ');
+          }), source.replace('a = 1;\nlet ', 'x\ny '));
+          expect('单行', edit(source, () => { caret('let b'); paste('2'); }), source.replace('let b', 'let b2'));
+          // 收尾的围栏不能被替换掉，否则后文会并进代码块
+          const inEmpty = (name, empty, wanted) => expect(name, edit(empty, () => { getSelection().collapse(root.querySelector('pre code'), 0); paste('一\n二'); }), wanted);
+          inEmpty('空代码块', '前\n\n```js\n```\n\n后\n', '前\n\n```js\n一\n二\n```\n\n后\n');
+          inEmpty('只有空行的代码块', '```\n\n```\n后\n', '```\n一\n二\n```\n后\n');
+          expect('空代码块里输入', edit('```\n```\n\n后\n', () => { getSelection().collapse(root.querySelector('pre code'), 0); type('一'); }), '```\n一\n```\n\n后\n');
+          // 拖入多行文字时 WebKit 会把代码块拆成几个 <pre>
+          expect('拆开的代码块', edit(source, () => { caret('let a = 1;'); type('一\n二\n三'); }), source.replace('1;', '1;一\n二\n三'));
+          expect('拆开后转为正文', edit('```\na\nb\n```\n', () => { caret('a'); type('一\n二'); caret('二'); MarkPeak.format('codeblock'); }), 'a一\n\n二\n\nb\n');
+          const lines = Array.from({ length: 4000 }, (_, i) => 'let v' + i + ' = ' + i + ';').join('\n');
+          expect('几千行', edit(source, () => { caret('let a = 1;'); paste('\n' + lines); }), source.replace('1;', () => '1;\n' + lines));
+          expect('仍是一个代码块', String(root.querySelectorAll('pre').length), '1');
+          expect('替换整块内容', edit(source, () => {
+            const n = textNode('let a');
+            getSelection().setBaseAndExtent(n, 0, n, n.data.length - 1);
+            paste('  一\n\n二');
+          }), source.replace(/let a[^]*c = 3;/, '  一\n\n二'));
+          expect('光标在收尾换行之后', edit(source, () => {
+            const n = textNode('c = 3');
+            getSelection().collapse(n, n.data.length);
+            paste('\n一\n二');
+          }), source.replace('c = 3;', 'c = 3;\n一\n二'));
+          // 很长的文字会被 HTML 解析拆成几段，开头和拆分处的空白都不能丢
+          for (const lead of ['  ', '\t', '\n\n  ']) for (const at of [65535, 65536, 65537, 131072]) {
+            const long = lead + 'a'.repeat(at - lead.length) + ' \t\n\n  b <c>\n\t末行';
+            for (const [text, needle] of [[source, 'let a = 1;'], ['```js\nx\n```\n', 'x']]) {
+              const wanted = text.replace(needle, () => needle + long);
+              expect('长文字 ' + JSON.stringify(lead) + at, String(edit(text, () => { caret(needle); paste(long); }) === wanted), 'true');
+              MarkPeak.undo();
+              expect('长文字一步撤销', String(written() === text), 'true');
+            }
+          }
+          edit(source, () => { caret('let a = 1;'); paste('\n' + lines); });
+          const caretBox = getSelection().getRangeAt(0).cloneRange();
+          caretBox.setStart(caretBox.startContainer, caretBox.startOffset - 1);
+          const { top, bottom } = caretBox.getBoundingClientRect();
+          expect('粘贴后能看到光标', String(top >= 0 && bottom <= innerHeight), 'true');
           """#)
     }
 

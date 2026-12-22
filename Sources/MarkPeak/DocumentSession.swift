@@ -173,6 +173,7 @@ final class DocumentSession: NSObject, ObservableObject {
     private var watcher: FileWatcher?
     /// 最近一次确认的磁盘内容，和它不同就是有未保存的修改
     private var diskText = ""
+    private var diskFormat: MarkdownDocument.Format?
     private var activation: NSObjectProtocol?
     private var positionRestored = false
     private var countWork: Task<Void, Never>?
@@ -268,6 +269,7 @@ final class DocumentSession: NSObject, ObservableObject {
         if let flagsMonitor { NSEvent.removeMonitor(flagsMonitor) }
         if let activation { NotificationCenter.default.removeObserver(activation) }
         countWork?.cancel()
+        editorFindWork?.cancel()
     }
 
     private func refreshCursorForModifiers(_ event: NSEvent) {
@@ -353,9 +355,17 @@ final class DocumentSession: NSObject, ObservableObject {
         sourceVersion = MarkdownDocument.nextVersion()
         lastRendered = sourceVersion
         confirmPatch?(sourceVersion)
+        limitUndoSnapshots()
         onVersionedEdit?(source, sourceVersion)
         onEdit?(source)
         scheduleCount()
+    }
+
+    /// SwiftUI 每次改动都在窗口的撤销记录里留一份全文，默认没有上限，只在右侧书写时内存会一直涨。
+    /// 只丢弃最早的几份：“已修改”和自动保存照常，右侧和源码的撤销各有自己的记录
+    private func limitUndoSnapshots() {
+        guard let manager = webView.undoManager, manager.levelsOfUndo == 0 else { return }
+        manager.levelsOfUndo = 20
     }
 
     private func receiveEdit(_ message: [String: Any]) {
@@ -671,7 +681,8 @@ final class DocumentSession: NSObject, ObservableObject {
             var flags: NSRegularExpression.Options = [.anchorsMatchLines]
             if options.contains(.caseInsensitive) { flags.insert(.caseInsensitive) }
             guard let regex = try? NSRegularExpression(pattern: query, options: flags) else { return [] }
-            regex.enumerateMatches(in: text, range: NSRange(location: 0, length: string.length)) { match, _, stop in
+            // 单次匹配可能很久没有结果，运行中也要能响应取消
+            regex.enumerateMatches(in: text, options: .reportProgress, range: NSRange(location: 0, length: string.length)) { match, _, stop in
                 if let range = match?.range, range.length > 0 { found.append(range) }
                 if found.count >= limit || Task.isCancelled { stop.pointee = true }
             }
@@ -1176,11 +1187,23 @@ final class DocumentSession: NSObject, ObservableObject {
         try await page.word(title: exportBaseName, resume: resume).write(to: url, options: .atomic)
     }
 
+    /// 保存面板只确认过「名称.png」。已有「名称-1.png」等文件时改用「名称 2」，不覆盖它们
+    static func unusedName(_ base: URL, count: Int) -> URL {
+        let taken = { (name: URL) in (1...count).contains { FileManager.default.fileExists(atPath: "\(name.path)-\($0).png") } }
+        var name = base, serial = 2
+        while taken(name) {
+            name = base.deletingLastPathComponent().appendingPathComponent("\(base.lastPathComponent) \(serial)")
+            serial += 1
+        }
+        return name
+    }
+
     /// 太长时分成「名称-1.png」「名称-2.png」…
     func writeImages(to url: URL, options: ImageOptions = ImageOptions()) async throws {
+        var base = url.deletingPathExtension()
         let write: (CGImage, Int, Int) async throws -> Void = { [weak self] image, index, count in
             if count > 1 { self?.flash("正在导出长图 \(index + 1) / \(count)…", keep: true) }
-            let base = url.deletingPathExtension()
+            if count > 1, index == 0 { base = Self.unusedName(base, count: count) }
             let target = count == 1 ? url : base.deletingLastPathComponent().appendingPathComponent("\(base.lastPathComponent)-\(index + 1).png")
             try await Task.detached(priority: .userInitiated) { try ExportPage.png(image).write(to: target, options: .atomic) }.value
         }
@@ -1403,7 +1426,7 @@ final class DocumentSession: NSObject, ObservableObject {
 
     private func watchFile() {
         hasConflict = false
-        diskText = Self.read(fileURL)
+        confirmDisk(Self.read(fileURL))
         watcher = fileURL.map { FileWatcher($0) { [weak self] in self?.diskDidChange() } }
         guard activation == nil else { return }
         activation = NotificationCenter.default.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
@@ -1414,11 +1437,14 @@ final class DocumentSession: NSObject, ObservableObject {
     /// 没有未保存的修改时直接换成磁盘上的内容，并保持阅读位置；否则交给用户选择
     private func diskDidChange(flushed: Bool = false) {
         guard let fileURL, let data = try? Data(contentsOf: fileURL), let disk = try? MarkdownDocument(data: data) else { return }
-        if OwnWrites.contains(data) || disk.text.utf8.elementsEqual(markdown.utf8) {
-            diskText = disk.text
+        let own = OwnWrites.contains(data), sameText = disk.text.utf8.elementsEqual(markdown.utf8)
+        // 只改了编码或换行符：文字相同也要重新载入，否则下次保存会改回去
+        let converted = sameText && !own && diskFormat != nil && diskFormat != disk.format
+        if own || sameText, !converted {
+            confirmDisk(disk)
             hasConflict = false
             // 内容相同但时间变了：同步修改时间，避免保存时误报
-            if disk.text.utf8.elementsEqual(markdown.utf8), let date = Self.modificationDate(of: fileURL) { nsDocument?.fileModificationDate = date }
+            if sameText, let date = Self.modificationDate(of: fileURL) { nsDocument?.fileModificationDate = date }
             return
         }
         if mode.isEditable, isLoaded, !flushed {
@@ -1433,8 +1459,8 @@ final class DocumentSession: NSObject, ObservableObject {
             return
         }
         // 直接比较内容。NSDocument 的已修改标记要等下一个事件才更新，会漏掉刚输入的文字
-        guard diskText.utf8.elementsEqual(markdown.utf8) || OwnWrites.contains(text: markdown), editor?.hasMarkedText() != true, !webComposing else {
-            hasConflict = true
+        guard converted || diskText.utf8.elementsEqual(markdown.utf8) || OwnWrites.contains(text: markdown), editor?.hasMarkedText() != true, !webComposing else {
+            hasConflict = !converted
             return
         }
         loadFromDisk()
@@ -1444,15 +1470,20 @@ final class DocumentSession: NSObject, ObservableObject {
         (try? FileManager.default.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date
     }
 
-    private static func read(_ url: URL?) -> String {
-        url.flatMap { try? MarkdownDocument(data: Data(contentsOf: $0)).text } ?? ""
+    private static func read(_ url: URL?) -> MarkdownDocument? {
+        url.flatMap { try? MarkdownDocument(data: Data(contentsOf: $0)) }
+    }
+
+    private func confirmDisk(_ document: MarkdownDocument?) {
+        diskText = document?.text ?? ""
+        diskFormat = document?.format
     }
 
     func loadFromDisk() {
         guard let fileURL, let document = nsDocument, let type = document.fileType else { return }
         do {
             try document.revert(toContentsOf: fileURL, ofType: type)
-            diskText = Self.read(fileURL)
+            confirmDisk(Self.read(fileURL))
             hasConflict = false
         } catch { presentError(error) }
     }
@@ -1461,7 +1492,7 @@ final class DocumentSession: NSObject, ObservableObject {
     func keepMine() {
         guard let fileURL, let document = nsDocument else { return }
         if let date = Self.modificationDate(of: fileURL) { document.fileModificationDate = date }
-        diskText = Self.read(fileURL)
+        confirmDisk(Self.read(fileURL))
         hasConflict = false
         document.updateChangeCount(.changeDone)
         document.autosave(withImplicitCancellability: false) { _ in }
@@ -1602,7 +1633,7 @@ final class DocumentSession: NSObject, ObservableObject {
     static func open(_ url: URL, line: Int? = nil, beside window: NSWindow?) {
         let target = url.resolvingSymlinksInPath().standardizedFileURL
         if let line { pendingLines[target] = line }
-        NSDocumentController.shared.openDocument(withContentsOf: url, display: true) { document, already, error in
+        NSDocumentController.shared.openDocument(withContentsOf: openable(url), display: true) { document, already, error in
             if let error {
                 pendingLines[target] = nil
                 if let window { NSAlert(error: error).beginSheetModal(for: window) } else { NSAlert(error: error).runModal() }
@@ -1615,6 +1646,12 @@ final class DocumentSession: NSObject, ObservableObject {
             opened.makeKeyAndOrderFront(nil)
             sessions.allObjects.first { $0.fileURL?.resolvingSymlinksInPath().standardizedFileURL == target }?.jumpIfNeeded()
         }
+    }
+
+    /// 系统不能直接打开符号链接（如 CLAUDE.md 指向 AGENTS.md），换成它指向的文件
+    static func openable(_ url: URL) -> URL {
+        guard (try? url.resourceValues(forKeys: [.isSymbolicLinkKey]))?.isSymbolicLink == true else { return url }
+        return url.resolvingSymlinksInPath().standardizedFileURL
     }
 
     private static func escapeHTML(_ s: String) -> String {

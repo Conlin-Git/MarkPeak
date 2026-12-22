@@ -28,9 +28,9 @@ struct MarkdownDocument: FileDocument {
         text = value
         sourceVersion = version
     }
-    private var format = Format(encoding: .utf8)
+    private(set) var format = Format(encoding: .utf8)
 
-    private struct Format {
+    struct Format: Equatable {
         let encoding: String.Encoding
         var bom = Data()
         /// 全文统一使用 CRLF 的文件：编辑时用 LF，保存时还原。混用换行符的文件保持原样

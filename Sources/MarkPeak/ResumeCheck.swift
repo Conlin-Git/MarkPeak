@@ -126,13 +126,17 @@ enum ResumeCheck {
             let hidden = masked(line)
             let chinese = line.range(of: #"\p{Han}"#, options: .regularExpression) != nil
             for name in names where chinese || !ordinary.contains(name) {
-                let pattern = #"(?<![A-Za-z0-9.+#/_-])"# + NSRegularExpression.escapedPattern(for: name) + #"(?![A-Za-z0-9+#/_-]|\.[A-Za-z])"#
-                guard let found = hidden.range(of: pattern, options: [.regularExpression, .caseInsensitive]) else { continue }
+                guard let found = hidden.range(of: pattern(for: name), options: [.regularExpression, .caseInsensitive]) else { continue }
                 let written = String(hidden[found])
                 if written != name { issues.append(ResumeIssue(level: .problem, line: index, message: "写法不规范：\(written) → \(name)", fix: .init(from: written, to: name))) }
             }
         }
         return issues
+    }
+
+    /// 前后都不是同一个词的一部分，如 rapid、swiftui、html5 里的不算
+    private static func pattern(for name: String) -> String {
+        #"(?<![A-Za-z0-9.+#/_-])"# + NSRegularExpression.escapedPattern(for: name) + #"(?![A-Za-z0-9+#/_-]|\.[A-Za-z])"#
     }
 
     /// 网址、邮箱、行内代码和链接地址里的写法不能改：换成等长的空格，位置不变
@@ -152,7 +156,9 @@ enum ResumeCheck {
         var lines = source.components(separatedBy: "\n")
         for issue in issues {
             guard let fix = issue.fix, let index = issue.line, lines.indices.contains(index) else { continue }
-            let range = (masked(lines[index]) as NSString).range(of: fix.from)
+            // 按检查时同样的边界找，不能改到别的词里面
+            let pattern = names.contains(fix.to) ? pattern(for: fix.from) : #"(?<!\d)"# + NSRegularExpression.escapedPattern(for: fix.from) + #"(?!\d)"#
+            let range = (masked(lines[index]) as NSString).range(of: pattern, options: .regularExpression)
             if range.location != NSNotFound { lines[index] = (lines[index] as NSString).replacingCharacters(in: range, with: fix.to) }
         }
         return lines.joined(separator: "\n")

@@ -79,6 +79,57 @@ final class NativeEditorTests: XCTestCase {
         XCTAssertLessThan(replace(NSRange(location: 1, length: 1), with: "y").length, 25)
     }
 
+    /// 有特殊换行的文稿里，普通输入只重新着色所在的一段，结果仍与整篇着色一致
+    @MainActor func testTypingWithSpecialLineBreaksStaysLocal() {
+        let paragraph = "## 标题 `代码`\n\n正文 **粗体** [链接](x) _斜_ ~~删~~\n- [ ] 任务\n\n"
+        for separator in ["\r", "\u{2028}", "\u{2029}", "\u{0085}", "\u{000B}", "\u{000C}"] {
+            let initial = "---\ntitle: a\n---\n\n第一\(separator)行 [跨\(separator)行](x) *跨\(separator)行*\n\n```\n码\(separator)码\n```\n\n" + String(repeating: paragraph, count: 40)
+            let storage = NSTextStorage(string: initial)
+            let index = SourceTextIndex()
+            index.rebuild(initial as NSString)
+            MarkdownHighlighter.apply(to: storage, fontSize: 14, index: index)
+            var seed: UInt64 = 77
+            func pick(_ limit: Int) -> Int {
+                seed = seed &* 6364136223846793005 &+ 1
+                return Int(seed >> 32) % limit
+            }
+            let insertions = ["", "a", "字", "*", "[", "](x)", "`", "~", "🙂", " ", "# ", "\n", separator, "```", "\r"]
+            for step in 0..<220 {
+                let old = storage.string as NSString
+                // 多数改动落在有特殊换行的开头几段
+                var from = pick(step % 3 == 0 ? old.length + 1 : min(old.length, 90))
+                var to = min(old.length, from + pick(4))
+                if from < old.length, CFStringIsSurrogateLowCharacter(old.character(at: from)) { from -= 1 }
+                if to < old.length, CFStringIsSurrogateLowCharacter(old.character(at: to)) { to += 1 }
+                let inserted = insertions[pick(insertions.count)]
+                let after = NSRange(location: from, length: inserted.utf16.count)
+                storage.replaceCharacters(in: NSRange(location: from, length: to - from), with: inserted)
+                let text = storage.string as NSString
+                let dirty = index.update(text, editedRange: after, delta: after.length - (to - from))
+                MarkdownHighlighter.apply(to: storage, fontSize: 14, index: index, range: dirty)
+                let reference = SourceTextIndex()
+                reference.rebuild(text)
+                XCTAssertEqual(index.starts, reference.starts)
+                XCTAssertEqual(index.codeStyles, reference.codeStyles)
+                XCTAssertEqual(index.frontStyle, reference.frontStyle)
+                let whole = NSTextStorage(string: text as String)
+                MarkdownHighlighter.apply(to: whole, fontSize: 14, index: reference)
+                if !storage.isEqual(to: whole) {
+                    XCTFail("第 \(step) 步着色不同：\(separator.debugDescription) 插入 \(inserted.debugDescription) 于 \(from)，范围 \(dirty)，文字 \((text as String).prefix(160).debugDescription)")
+                    return
+                }
+            }
+            // 紧挨着特殊换行输入，范围只到所在的一段
+            let text = NSMutableString(string: initial)
+            let local = SourceTextIndex()
+            local.rebuild(text)
+            for position in [text.range(of: separator).location, text.length - 5] {
+                text.insert("字", at: position)
+                XCTAssertLessThan(local.update(text, editedRange: NSRange(location: position, length: 1), delta: 1).length, 60, separator.debugDescription)
+            }
+        }
+    }
+
     func testFenceBoundariesAndLargerCloser() {
         let text = "plain\r\n  ~~~~swift\r\ncode\r\n~~~\r\n~~~~~ \r\nafter\r\n```\nopen" as NSString
         let index = SourceTextIndex()

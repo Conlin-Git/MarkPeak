@@ -60,6 +60,20 @@ final class ResumeLayoutTests: WebScriptTestCase {
           """#, arguments: ["source": Self.resume])
     }
 
+    func testQuotedSettingsKeepHashSigns() async throws {
+        try await check(#"""
+          const photo = (line) => {
+            MarkPeak.render('---\nresume: classic\n' + line + '\n---\n\n# 甲\n', 'file:///tmp/doc/', false, ++revision);
+            return decodeURIComponent(root.querySelector('.mp-photo')?.src ?? '无').replace('file:///tmp/doc/', '');
+          };
+          expect('带 #', photo('photo: "证件照 #2.jpg"'), '证件照 #2.jpg');
+          expect('带 # 和注释', photo("photo: '证件照 #2.jpg'   # 说明"), '证件照 #2.jpg');
+          expect('没有引号', photo('photo: a.jpg # 说明'), 'a.jpg');
+          expect('普通引号', photo('photo: "a b.jpg"'), 'a b.jpg');
+          expect('颜色', (photo('color: "#1E6B4F" # 墨绿'), root.style.getPropertyValue('--cv-accent')), '#1E6B4F');
+          """#)
+    }
+
     func testOnePageFitsOrReportsOverflow() async throws {
         try await check(#"""
           const item = (i) => `\n### 项目 ${i} · 负责人 | 2021.0${i % 9 + 1} - 2021.12\n\n- 第一条说明，写一点内容\n- 第二条说明，再写一点内容\n`;
@@ -102,6 +116,45 @@ final class ResumeLayoutTests: WebScriptTestCase {
           expect('编辑时显示换页线', String(document.querySelectorAll('#cv-layer .mp-page-line').length >= 1), 'true');
           expect('编辑内容里没有占位', String(!!root.querySelector('.mp-gap, .mp-photo')), 'false');
           expect('源码不变', MarkPeak.editSnapshot(revision).markdown, text);
+          """#, arguments: ["source": Self.resume])
+    }
+
+    func testBlocksTallerThanAPageContinueOnTheNext() async throws {
+        try await check(#"""
+          const lines = (n, make) => Array.from({ length: n }, (_, i) => make(i)).join('\n');
+          const paragraph = '很长的一段话，'.repeat(380);
+          for (const [name, body] of [
+            ['表格', '| 名 | 值 |\n| --- | --- |\n' + lines(60, (i) => `| 名${i} | ${i} |`)],
+            ['代码', '```js\n' + lines(90, (i) => (i % 9 ? `const v${i} = ${i};` : '')) + '\n```'],
+            ['引用', '> | a |\n> | --- |\n' + lines(50, (i) => `> | ${i} |`) + '\n>\n> ' + paragraph],
+            ['列表项', '- 短\n- ' + paragraph + '\n  - 子项'], ['段落', paragraph],
+          ]) {
+            const text = source + '\n### 清单 | 2021.01\n\n' + body + '\n\n末尾一段\n';
+            MarkPeak.render(text, '', false, ++revision);
+            const shown = root.textContent;
+            MarkPeak.sheets();
+            const info = MarkPeak.sheets(); // 重复排版结果不变
+            const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+            const range = document.createRange();
+            for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+              if (!n.data.trim() || n.parentElement.closest('.code-lang, .code-copy')) continue;
+              range.selectNodeContents(n);
+              for (const box of range.getClientRects()) {
+                const page = Math.floor((box.top + scrollY) / info.step);
+                const bottom = box.bottom + scrollY - page * info.step;
+                if (box.height && (page >= info.count || bottom > 1123 - 40)) throw new Error(name + ' 有内容不在任何一页里：' + n.data.slice(0, 20));
+              }
+            }
+            expect(name + '：文字不变', root.textContent, shown);
+            const breaks = document.querySelectorAll('#cv-layer .mp-sheet').length - 1;
+            MarkPeak.setMode(true);
+            expect(name + '：编辑时换页线一致', String(document.querySelectorAll('#cv-layer .mp-page-line').length), String(breaks));
+            expect(name + '：源码不变', MarkPeak.editSnapshot(revision).markdown, text);
+          }
+          MarkPeak.render(source + '\n| 名 | 值 |\n| --- | --- |\n' + lines(60, (i) => `| 名${i} | ${i} |`), '', false, ++revision);
+          MarkPeak.sheets();
+          expect('Word 里没有占位的行', String(MarkPeak.wordModel().find((b) => b.kind === 'table').rows.length), '61');
+          expect('HTML 里没有占位', String(/mp-gap/.test((await MarkPeak.exportPage()).body)), 'false');
           """#, arguments: ["source": Self.resume])
     }
 
@@ -173,6 +226,18 @@ final class ResumeExportTests: XCTestCase {
         let bitmap = try XCTUnwrap(page.tiffRepresentation.flatMap(NSBitmapImageRep.init))
         let color = try XCTUnwrap(bitmap.colorAt(x: bitmap.pixelsWide * 505 / 595, y: bitmap.pixelsHigh * 80 / 842)?.usingColorSpace(.sRGB))
         XCTAssertGreaterThan(color.blueComponent, color.redComponent + 0.2)
+    }
+
+    func testLongTableAndCodeAreCompleteInPDF() async throws {
+        let rows = (0..<70).map { "| row\($0)end | \($0) |" }.joined(separator: "\n")
+        let code = (0..<90).map { "line\($0)end" }.joined(separator: "\n")
+        let session = try await session(ResumeLayoutTests.resume + "\n| a | b |\n| --- | --- |\n\(rows)\n\n```\n\(code)\n```\n")
+        let data = try await session.resumePDF()
+        let pdf = try XCTUnwrap(PDFDocument(data: data))
+        XCTAssertEqual(pdf.pageCount, session.resume?.pages)
+        let content = try XCTUnwrap(pdf.string)
+        XCTAssertEqual((0..<70).filter { !content.contains("row\($0)end") }, [])
+        XCTAssertEqual((0..<90).filter { !content.contains("line\($0)end") }, [])
     }
 
     func testOrdinaryPDFTextIsRepairedToo() async throws {
@@ -260,6 +325,14 @@ final class ResumeToolsTests: XCTestCase {
         XCTAssertEqual(FrontMatter.value("color", in: "---\ncolor: \"#1F4E8C\"   # 主题色\nbase: 简历.md  # 主简历\n---\n"), "#1F4E8C")
         XCTAssertEqual(FrontMatter.value("base", in: "---\ncolor: \"#1F4E8C\"   # 主题色\nbase: 简历.md  # 主简历\n---\n"), "简历.md")
         XCTAssertNil(FrontMatter.value("color", in: "正文"))
+        // 引号里的 # 是内容
+        let quoted = FrontMatter.setting([("photo", "证件照 #2.jpg"), ("job", "前端 # 二组")], in: "# 甲\n")
+        XCTAssertEqual(quoted, "---\nphoto: \"证件照 #2.jpg\"\njob: \"前端 # 二组\"\n---\n\n# 甲\n")
+        XCTAssertEqual(FrontMatter.value("photo", in: quoted), "证件照 #2.jpg")
+        XCTAssertEqual(FrontMatter.value("job", in: quoted.replacingOccurrences(of: "二组\"", with: "二组\"  # 说明")), "前端 # 二组")
+        for (line, wanted) in [("job: 甲 # 乙", "甲"), ("job: # 只有注释", ""), ("job: 'it's' # x", "it's"), ("job: \"没有收尾 # x", "\"没有收尾"), ("job: \"\"", ""), ("job: C# 工程师", "C# 工程师")] {
+            XCTAssertEqual(FrontMatter.value("job", in: "---\n\(line)\n---\n"), wanted, line)
+        }
     }
 
     private func messages(_ source: String, today: String = "2026-12-22") -> [String] {
@@ -321,6 +394,21 @@ final class ResumeToolsTests: XCTestCase {
         XCTAssertEqual(fixed, good.replacingOccurrences(of: "用 TypeScript 和", with: "用 GitHub、TypeScript 和"))
         XCTAssertTrue(fixed.contains("(https://github.com/lin)"))
         XCTAssertTrue(ResumeCheck.run(fixed).allSatisfy { $0.fix == nil })
+    }
+
+    func testFixesDoNotTouchOtherWords() {
+        for (line, wanted) in [("熟悉 rapid api 开发", "熟悉 rapid API 开发"), ("熟悉 swiftui、swift", "熟悉 swiftui、Swift"), ("熟悉 xhtml、html", "熟悉 xhtml、HTML"),
+                               ("了解 vuex 和 vue", "了解 vuex 和 Vue"), ("用过 mysql、sql", "用过 MySQL、SQL"), ("用 javascript-api 和 api", "用 javascript-api 和 API")] {
+            let source = "# 甲\n\n## 技能\n\n- \(line)\n"
+            let issues = ResumeCheck.run(source).filter { $0.fix != nil }
+            XCTAssertEqual(ResumeCheck.applying(issues, to: source), source.replacingOccurrences(of: line, with: wanted))
+            // 逐条修正的结果和一起修正相同
+            XCTAssertEqual(issues.reduce(source) { ResumeCheck.applying([$1], to: $0) }, source.replacingOccurrences(of: line, with: wanted))
+            XCTAssertEqual(issues.reversed().reduce(source) { ResumeCheck.applying([$1], to: $0) }, source.replacingOccurrences(of: line, with: wanted))
+        }
+        let dates = "### 甲 | 2021.10 - 2021.1\n\n### 乙 | 2020.01-2020.03\n\n### 丙 | 2019.01-2019.03\n"
+        let fix = ResumeIssue.Fix(from: "2021.1", to: "2021.01")
+        XCTAssertEqual(ResumeCheck.applying([ResumeIssue(level: .problem, line: 0, message: "", fix: fix)], to: dates), dates.replacingOccurrences(of: "2021.1\n", with: "2021.01\n"))
     }
 
     func testVersionsAreCreatedListedAndCompared() throws {

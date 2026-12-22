@@ -73,6 +73,70 @@ final class ReadingToolsTests: XCTestCase {
         XCTAssertFalse(FolderScanner.scan(root, home: root).files.contains { $0.path.hasPrefix("Documents") })
     }
 
+    func testFolderListIsDeliveredWhileChangesKeepComing() async throws {
+        final class Log: @unchecked Sendable {
+            let lock = NSLock()
+            var active = 0, peak = 0, started = 0, cancelled = 0
+        }
+        let log = Log()
+        let root = try folder(["a.md": ""])
+        // 每次扫描 150 毫秒，结果里的文件名是第几次开始的扫描
+        let scanner: @Sendable (URL) async -> FolderScanner.Result = { root in
+            let number = log.lock.withLock { log.active += 1; log.started += 1; log.peak = max(log.peak, log.active); return log.started }
+            try? await Task.sleep(for: .milliseconds(150))
+            log.lock.withLock { log.active -= 1; if Task.isCancelled { log.cancelled += 1 } }
+            return FolderScanner.Result(nodes: [], files: [FolderFile(url: root, path: "\(number)")])
+        }
+        var store: FolderStore? = FolderStore(root: root, scanner: scanner)
+        for _ in 0..<30 {
+            store?.refresh()
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        XCTAssertEqual(store?.loaded, true, "变动不断时也要送出结果")
+        XCTAssertEqual(log.lock.withLock { log.peak }, 1, "同一时刻最多一次扫描")
+        XCTAssertLessThan(log.lock.withLock { log.started }, 6, "扫描之间应当有间隔")
+        // 停下来以后，最后一次变动也会反映出来
+        func waitForScan(after count: Int) async throws {
+            for _ in 0..<400 where log.lock.withLock({ log.started }) <= count || store?.content.files.first?.path != "\(log.lock.withLock { log.started })" {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            XCTAssertGreaterThan(Int(store?.content.files.first?.path ?? "") ?? 0, count)
+        }
+        try await waitForScan(after: log.lock.withLock { log.started } - 1)
+        let settled = log.lock.withLock { log.started }
+        store?.refresh()
+        try await waitForScan(after: settled)
+        // 没有窗口使用时停止扫描
+        store?.refresh()
+        for _ in 0..<100 where log.lock.withLock({ log.active }) == 0 { try await Task.sleep(for: .milliseconds(10)) }
+        store = nil
+        for _ in 0..<100 where log.lock.withLock({ log.active }) > 0 { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(log.lock.withLock { log.cancelled }, 1)
+    }
+
+    func testCancelledScanStopsEarly() async throws {
+        let root = try folder(Dictionary(uniqueKeysWithValues: (0..<300).map { ("d\($0)/a.md", "") }))
+        let full = await FolderScanner.scanInBackground(root)
+        XCTAssertEqual(full.files.count, 300)
+        let work = Task { await FolderScanner.scanInBackground(root) }
+        work.cancel()
+        let partial = await work.value
+        XCTAssertLessThan(partial.files.count, 300)
+    }
+
+    func testSymbolicLinksOpenTheirTarget() throws {
+        let root = try folder(["AGENTS.md": "一", "sub/b.md": "二"]).resolvingSymlinksInPath()
+        try FileManager.default.createSymbolicLink(atPath: root.appendingPathComponent("CLAUDE.md").path, withDestinationPath: "AGENTS.md")
+        try FileManager.default.createSymbolicLink(atPath: root.appendingPathComponent("二次.md").path, withDestinationPath: "CLAUDE.md")
+        let files = FolderScanner.scan(root).files
+        XCTAssertEqual(Set(files.map(\.path)), ["AGENTS.md", "CLAUDE.md", "二次.md", "sub/b.md"])
+        for file in files where file.name != "b.md" { XCTAssertEqual(DocumentSession.openable(file.url).lastPathComponent, "AGENTS.md") }
+        // 普通文件的地址原样交给系统
+        for file in files where !["CLAUDE.md", "二次.md"].contains(file.name) { XCTAssertEqual(DocumentSession.openable(file.url), file.url) }
+        let missing = root.appendingPathComponent("没有.md")
+        XCTAssertEqual(DocumentSession.openable(missing), missing)
+    }
+
     func testFuzzyMatchPrefersFileNames() {
         let files = ["docs/readme/other.md", "README.md", "src/render-map.md", "笔记/阅读记录.md"].map { FolderFile(url: URL(fileURLWithPath: "/r/" + $0), path: $0) }
         XCTAssertEqual(FuzzyMatch.best("readme", in: files).first?.path, "README.md")
@@ -108,6 +172,56 @@ final class ReadingToolsTests: XCTestCase {
             try await Task.sleep(for: .milliseconds(200))
         }
         withExtendedLifetime(watcher) {}
+    }
+
+    /// 只换了编码或换行符的外部改动也要重新载入，否则下次保存会改回去
+    func testExternalEncodingChangesAreAdopted() async throws {
+        final class Stub: NSDocument {
+            var reverted: (() -> Void)?
+            override func revert(toContentsOf url: URL, ofType typeName: String) throws { reverted?() }
+        }
+        _ = NSApplication.shared
+        let text = "第一行 \(UUID().uuidString)\n第二行\n"
+        let gb = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue)))
+        let original = try XCTUnwrap(text.replacingOccurrences(of: "\n", with: "\r\n").data(using: gb))
+        let root = try folder(["a.md": ""]).resolvingSymlinksInPath()
+        let file = root.appendingPathComponent("a.md")
+        try original.write(to: file)
+        var document = try MarkdownDocument(data: original)
+        let session = DocumentSession(templateURL: nil)
+        session.attach(fileURL: file, markdown: document.text)
+        let stub = Stub()
+        stub.fileURL = file
+        stub.fileType = "net.daringfireball.markdown"
+        var count = 0
+        stub.reverted = {
+            count += 1
+            document = try! MarkdownDocument(data: Data(contentsOf: file))
+            session.update(markdown: document.text)
+        }
+        NSDocumentController.shared.addDocument(stub)
+        defer { NSDocumentController.shared.removeDocument(stub) }
+        func write(_ data: Data, reloads: Int, _ label: String, line: UInt = #line) async throws {
+            let before = count
+            try data.write(to: file, options: .atomic)
+            try await Task.sleep(for: .milliseconds(600))
+            XCTAssertEqual(count - before, reloads, label, line: line)
+            XCTAssertFalse(session.hasConflict, label, line: line)
+        }
+        try await write(original, reloads: 0, "内容没变")
+        try await write(XCTUnwrap(text.data(using: gb)), reloads: 1, "换行符改成 LF")
+        try await write(Data(text.utf8), reloads: 1, "编码改成 UTF-8")
+        XCTAssertEqual(try document.encoded(), Data(text.utf8))
+        try await write(Data(text.utf8), reloads: 0, "再写一次同样的内容")
+        // 自己保存的不算，即使内容变成纯英文后编码看起来不同
+        OwnWrites.note(original)
+        try await write(original, reloads: 0, "自己写出的内容")
+        // 有没保存的修改时照旧由用户决定
+        session.update(markdown: text + "没保存的修改\n")
+        try Data(text.replacingOccurrences(of: "\n", with: "\r\n").utf8).write(to: file)
+        try await Task.sleep(for: .milliseconds(600))
+        XCTAssertEqual(count, 2)
+        XCTAssertTrue(session.hasConflict)
     }
 
     func testOwnWritesAreRecognised() throws {

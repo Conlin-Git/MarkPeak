@@ -36,6 +36,32 @@ final class SourceFidelityTests: WebScriptTestCase {
         }
     }
 
+    func testLoneCarriageReturnsKeepTheirPlace() async throws {
+        try await check(#"""
+          keeps('段落中间', '第一段\n\n第二段\r续行\n\n第三段\n\n第四段\n', '第三段');
+          keeps('代码里', '```\na\rb\rc\n```\n\n第二段\n\n第三段\n\n- 列表一\n- 列表二\n', '第三段');
+          keeps('CR CR LF', '# 标题\r\r\n\r\r\n第一段\r\r\n\r\r\n第二段\r\r\n', '第二段');
+          keeps('全部是 CR', '# 标题\r\r第一段\r\r- 甲\r- 乙\r\r末段\r', '乙');
+          keeps('改的就是这一行', '甲\r*乙*\r丙\n\n丁\n', '乙');
+          expect('文首信息里的 CR', edit('---\ntitle: a\rb: c\n---\n第一段\n\n第二段\n\n第三段\n', touch('第二段')), '---\ntitle: a\rb: c\n---\n第一段\n\n第二段改\n\n第三段\n');
+          // 新插入的空行不能和前面的 CR 连成一个 CRLF
+          const source = '甲\r\r乙\r\r丙\r';
+          expect('拆分段落', edit(source, () => { caret('乙'); document.execCommand('insertParagraph'); type('新'); }).replace(/\r/g, '\n'), '甲\n\n乙\n\n新\n\n丙\n');
+          expect('删除段落', edit(source, () => root.children[1].remove()), '甲\r\r丙\r');
+          MarkPeak.undo();
+          expect('撤销', written(), source);
+          edit(source, touch('乙'));
+          MarkPeak.undo();
+          expect('撤销后光标', getSelection().anchorNode.data + getSelection().anchorOffset, '乙1');
+          expect('勾选任务', edit('甲\r\r- [ ] 乙\r- [x] 丙\r', () => root.querySelectorAll('input')[0].click()), '甲\r\r- [x] 乙\r- [x] 丙\r');
+          // 同一处连续输入
+          edit(source, () => { caret('乙'); type('改'); });
+          for (const text of ['一', '二']) { type(text); written(); }
+          expect('连续写回', written(), source.replace('乙', '乙改一二'));
+          expect('CRLF 混用', edit('甲 _斜_ 乙  丙\r\n丁\n戊\r\n', touch('丙')), '甲 _斜_ 乙  丙改\r\n丁\n戊\r\n');
+          """#)
+    }
+
     func testReferenceDefinitionsSurviveEditsAndDeletions() async throws {
         try await check(#"""
           keeps('文末定义', '正文 [a]\n\n末段\n\n[a]: https://x.com\n', '末段');
@@ -124,6 +150,88 @@ final class SourceFidelityTests: WebScriptTestCase {
           expect('全部写 1.', edit('1. 一\n1. 二\n', enter('一')), '1. 一\n1. 新\n1. 二\n');
           expect('递增编号', edit('1. 一\n2. 二\n', enter('一')), '1. 一\n2. 新\n3. 二\n');
           expect('紧挨的标题改正文', edit('# 标题\n正文\n', () => { caret('标题'); MarkPeak.format('p'); }), '标题\n\n正文\n');
+          """#)
+    }
+
+    func testTypingBesideTableIsWrittenBack() async throws {
+        try await check(#"""
+          const table = '| 名称   | 值 |\n|:-------|---:|\n| 甲     | 乙 |';
+          const source = '前\n\n' + table + '\n\n后\n';
+          const move = (needle, offset, direction) => { caret(needle, offset); getSelection().modify('move', direction, 'character'); };
+          const enter = () => document.execCommand('insertParagraph');
+          const paste = (text) => {
+            const data = new DataTransfer();
+            data.setData('text/plain', text);
+            root.dispatchEvent(new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: data }));
+          };
+          const besideTable = () => {
+            const { right, top } = root.querySelector('table').getBoundingClientRect();
+            const range = document.caretRangeFromPoint(right + 60, top + 10);
+            getSelection().collapse(range.startContainer, range.startOffset);
+            if (range.startContainer.className !== 'table-wrap') throw new Error('光标没有停在表格旁');
+          };
+          const shown = () => root.innerText.replace(/\s+/g, '');
+          const reopens = (name, change, wanted, text = source) => {
+            expect(name, edit(text, change), wanted);
+            const page = shown();
+            MarkPeak.render(wanted, '', true, ++revision);
+            expect(name + '：重新打开后一致', shown(), page);
+          };
+          reopens('点表格右侧，连写三段', () => { besideTable(); type('一'); enter(); type('二'); enter(); type('三'); }, source.replace('后', '一\n\n二\n\n三\n\n后'));
+          reopens('末格按右方向键', () => { move('乙', 1, 'forward'); type('新'); }, source.replace('后', '新\n\n后'));
+          reopens('首格按左方向键', () => { move('名称', 0, 'backward'); type('新'); }, source.replace('前', '前\n\n新'));
+          reopens('粘贴两段', () => { besideTable(); paste('一\n\n二'); }, source.replace('后', '一\n\n二\n\n后'));
+          reopens('列表里的表格', () => { move('2', 1, 'forward'); type('新'); }, '- 一\n\n  | a |\n  | --- |\n  | 2 |\n\n  新\n\n- 三\n', '- 一\n\n  | a |\n  | --- |\n  | 2 |\n- 三\n');
+          reopens('引用里的表格', () => { move('2', 1, 'forward'); type('新'); }, '> | a |\n> | --- |\n> | 2 |\n>\n> 新\n', '> | a |\n> | --- |\n> | 2 |\n');
+          // 分几次写回，再逐步撤销和重做
+          edit(source, () => { besideTable(); type('一'); });
+          enter();
+          type('二');
+          const full = written();
+          expect('分次写回', full, source.replace('后', '一\n\n二\n\n后'));
+          for (let i = 0; i < 3; i++) MarkPeak.undo();
+          expect('撤销', written(), source);
+          for (let i = 0; i < 3; i++) MarkPeak.redo();
+          expect('重做', written(), full);
+          expect('随后改单元格', edit(source, () => { besideTable(); type('新'); written(); touch('甲')(); }), source.replace('甲    ', '甲改    ').replace('后', '新\n\n后'));
+          """#)
+    }
+
+    func testIndentingNeverDropsListItems() async throws {
+        try await check(#"""
+          const tab = (shiftKey = false) => {
+            if (root.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', shiftKey, bubbles: true, cancelable: true }))) throw new Error('应接管 Tab');
+          };
+          const at = (needle, ...then) => () => { caret(needle); then.forEach((step) => step()); };
+          const select = (from, to) => getSelection().setBaseAndExtent(textNode(from), 0, textNode(to), 1);
+          // 第一项没有上一项可以挂靠
+          for (const [name, source, needle] of [['第一项', '前\n\n* 甲\n* 乙\n\n后\n', '甲'], ['唯一一项', '- 甲\n', '甲'], ['有序', '1. 甲\n1. 乙\n', '甲'],
+            ['任务', '- [ ] 甲\n- [x] 乙\n', '甲'], ['子列表第一项', '- 甲\n  - 乙\n  - 丙\n', '乙'], ['带子列表', '- 甲\n  - 乙\n- 丙\n', '甲']])
+            expect(name, edit(source, at(needle, tab, () => type('新'))), source.replace(needle, needle + '新'));
+          expect('选中含第一项', edit('- 甲\n- 乙\n- 丙\n', () => { select('甲', '乙'); tab(); }), '- 甲\n- 乙\n- 丙\n');
+          expect('其余项照常缩进', edit('- 甲\n- 乙\n- 丙\n- 丁\n', () => { select('乙', '丙'); tab(); }), '- 甲\n  - 乙\n  - 丙\n- 丁\n');
+          expect('再取消缩进', edit('- 甲\n- 乙\n- 丙\n', at('乙', tab, written, () => tab(true))), '- 甲\n- 乙\n- 丙\n');
+          // 上一项离开列表后，缩进过的内容仍要留下
+          const nested = '- 甲\n- 乙\n- 丙\n';
+          const leave = (change) => edit(nested, () => { caret('乙'); tab(); written(); caret('甲'); change(); });
+          expect('上一项变正文', leave(() => MarkPeak.format('ul')), '甲\n\n- 乙\n- 丙\n');
+          expect('上一项变引用', leave(() => MarkPeak.format('quote')), '> - 甲\n\n- 乙\n- 丙\n');
+          expect('删掉上一项', leave(() => { select('甲', '甲'); document.execCommand('delete'); document.execCommand('delete'); }), '- 乙\n- 丙\n');
+          const saved = written();
+          for (let i = 0; i < 4; i++) MarkPeak.undo();
+          expect('撤销', written(), nested);
+          for (let i = 0; i < 4; i++) MarkPeak.redo();
+          expect('重做', written(), saved);
+          expect('直接放在列表里的内容', edit('- 甲\n- 乙\n', () => {
+            const code = Object.assign(document.createElement('code'), { textContent: 'a' });
+            root.querySelector('ul').prepend(code, ' 说明');
+          }), '- `a` 说明\n- 甲\n- 乙\n');
+          expect('粘贴只有子列表开头的列表', edit('x\n', () => {
+            caret('x');
+            const data = new DataTransfer();
+            data.setData('text/html', '<ul><ul><li>子</li></ul><li>二</li></ul>');
+            root.dispatchEvent(new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: data }));
+          }), 'x\n\n- 子\n- 二\n');
           """#)
     }
 

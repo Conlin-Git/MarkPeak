@@ -55,6 +55,22 @@ final class ImageEmbedderTests: XCTestCase {
         }
     }
 
+    func testApostrophesInPathsAreEmbedded() throws {
+        try inDirectory { directory in
+            let folder = directory.appendingPathComponent("Conlin's 笔记", isDirectory: true)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+            let image = folder.appendingPathComponent("it's.png")
+            try Data([0x66]).write(to: image)
+            XCTAssertTrue(image.absoluteString.contains("'"))
+            let missing = folder.appendingPathComponent("没有.png").absoluteString
+            let body = "<p title='a'><img src=\"\(image.absoluteString)\" alt=\"it's\"> <img alt='x' src='\(image.absoluteString.replacingOccurrences(of: "'", with: "%27"))'> <img src=\"\(missing)\"></p>"
+            let encoded = "data:image/png;base64,Zg=="
+            let page = directory.appendingPathComponent("export.html")
+            try ImageEmbedder.writePage(header: "", body: body, footer: "", originals: [image.absoluteString: "it's.png", missing: "没有.png"], to: page)
+            XCTAssertEqual(try String(contentsOf: page, encoding: .utf8), "<p title='a'><img src=\"\(encoded)\" alt=\"it's\"> <img alt='x' src='\(encoded)'> <img src=\"没有.png\"></p>")
+        }
+    }
+
     func testOnlyImagesAreEmbedded() throws {
         try inDirectory { directory in
             let png = try XCTUnwrap(Data(base64Encoded:

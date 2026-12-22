@@ -213,6 +213,52 @@ final class WebRenderingTests: XCTestCase {
               """#)
         }
     }
+    func testBaseTagCannotRedirectScripts() async throws {
+        let web = try await open()
+        try await check(web, #"""
+          const root = document.getElementById('content');
+          const text = '<base href="file:///tmp/evil/">\n\n公式 $x^2$ ![图](img/a.png)\n\n```js\nconst a = 1;\n```\n\n```mermaid\ngraph TD\nA-->B\n```\n';
+          MarkPeak.render(text, 'file:///tmp/doc/', false, 1);
+          if (!root.querySelector('base')) return '测试文稿里应有 base 标签';
+          if (!document.baseURI.endsWith('/web/index.html')) return '基准地址被改成 ' + document.baseURI;
+          for (let i = 0; i < 200 && !(root.querySelector('.katex') && root.querySelector('.mp-diagram svg') && root.querySelector('.hljs span')); i++)
+            await new Promise(resolve => setTimeout(resolve, 30));
+          if (!root.querySelector('.katex')) return '公式';
+          if (!root.querySelector('.mp-diagram svg')) return '图表';
+          if (!root.querySelector('.hljs span')) return '高亮';
+          const scripts = Array.from(document.scripts, (s) => s.src).filter((src) => src.includes('evil'));
+          if (scripts.length) return '从别处加载了脚本 ' + scripts;
+          return root.querySelector('img').src === 'file:///tmp/doc/img/a.png' ? 'ok' : root.querySelector('img').src;
+          """#)
+    }
+
+    func testInsertingManyBlocksDoesNotTrackThePosition() async throws {
+        let web = try await open()
+        try await check(web, #"""
+          const root = document.getElementById('content');
+          const lines = (from, to) => Array.from({ length: to - from }, (_, i) => '第 ' + (from + i) + ' 段').join('\n\n') + '\n\n';
+          const ranges = [];
+          const create = Document.prototype.createRange;
+          Document.prototype.createRange = function () { const range = create.call(this); ranges.push(range); return range; };
+          const insert = Node.prototype.insertBefore;
+          let slow = 0;
+          // 有 Range 停在插入点时，WebKit 每插一个节点都要从头数一遍位置
+          Node.prototype.insertBefore = function (node, before) {
+            if (this === root && node.childNodes.length > 1 && ranges.some((r) => r.startContainer === root || r.endContainer === root)) slow++;
+            return insert.call(this, node, before);
+          };
+          for (const [name, next] of [['追加', lines(0, 60)], ['中间插入', lines(0, 10) + lines(100, 140) + lines(10, 60)], ['中间删除', lines(0, 10) + lines(30, 60)]]) {
+            MarkPeak.render(lines(0, 30), '', false, 1);
+            MarkPeak.render(next, '', false, 2);
+            const shown = root.innerHTML;
+            root.replaceChildren();
+            MarkPeak.render(next, '', false, 3);
+            if (shown !== root.innerHTML) return name + '：和整篇渲染不一致';
+          }
+          return slow ? '插入时仍有 Range 停在正文里 ' + slow : 'ok';
+          """#)
+    }
+
     func testLongDocumentScrollAndVisibleHighlights() async throws {
         let web = try await open()
         try await check(web, #"""

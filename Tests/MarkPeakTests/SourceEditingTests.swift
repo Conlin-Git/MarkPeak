@@ -1,4 +1,5 @@
 import AppKit
+import os
 import XCTest
 @testable import MarkPeak
 
@@ -68,6 +69,20 @@ final class SourceEditingTests: XCTestCase {
         session.replaceFound(with: "$1\\n", all: true)
         try await settle(session)
         XCTAssertEqual(view.string, "$1\\n $1\\n")
+    }
+
+    func testRunawayRegularExpressionStopsWhenCancelled() async throws {
+        let text = "开头\n" + String(repeating: "a", count: 40) + "b\n结尾"
+        let finished = OSAllocatedUnfairLock(initialState: false)
+        let search = Task.detached {
+            _ = DocumentSession.matches(of: "(a+)+$", in: text, options: [.regularExpression])
+            finished.withLock { $0 = true }
+        }
+        try await Task.sleep(for: .milliseconds(300))
+        XCTAssertFalse(finished.withLock { $0 }, "这条正则应当长时间没有结果")
+        search.cancel()
+        for _ in 0..<100 where !finished.withLock({ $0 }) { try await Task.sleep(for: .milliseconds(30)) }
+        XCTAssertTrue(finished.withLock { $0 }, "取消后仍在运行")
     }
 
     func testFormattingWithWindowsLineBreaks() {

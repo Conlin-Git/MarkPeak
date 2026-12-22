@@ -61,6 +61,36 @@ final class EditBridgeTests: XCTestCase {
         XCTAssertEqual(snap?["sequence"] as? Int, 6)
     }
 
+    /// DocumentGroup 每次改动都在窗口的撤销记录里留一份全文，只在右侧书写时也不能无限增加
+    func testVisualEditsKeepFewUndoSnapshots() async throws {
+        final class Snapshot {}
+        struct Reference { weak var value: Snapshot? }
+        let session = try await open("第一段\n")
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 600, height: 400), styleMask: [.titled], backing: .buffered, defer: true)
+        window.contentView = session.webView
+        let manager = try XCTUnwrap(session.webView.undoManager)
+        manager.groupsByEvent = false
+        var snapshots: [Reference] = []
+        session.onVersionedEdit = { _, _ in
+            let snapshot = Snapshot()
+            snapshots.append(Reference(value: snapshot))
+            manager.beginUndoGrouping()
+            manager.registerUndo(withTarget: window) { _ in _ = snapshot }
+            manager.endUndoGrouping()
+        }
+        for i in 1...45 {
+            let text = try await edit("document.querySelector('#content p').textContent = '第 \(i) 次'; 1", in: session)
+            XCTAssertEqual(text, "第 \(i) 次\n")
+        }
+        XCTAssertEqual(snapshots.count, 45)
+        XCTAssertEqual(snapshots.filter { $0.value != nil }.count, 20)
+        XCTAssertNotNil(snapshots.last?.value)
+        // 右侧的撤销用页面自己的记录，仍能回到最初
+        for _ in 1...45 { _ = try await session.webView.evaluateJavaScript("MarkPeak.undo(); 1") }
+        let source = try await session.webView.evaluateJavaScript("MarkPeak.editSnapshot(1).markdown") as? String
+        XCTAssertEqual(source, "第一段\n")
+    }
+
     func testLateDeliveryAndModeSwitch() async throws {
         let session = try await open("第一行\n")
         XCTAssertFalse(session.sourceVisible)

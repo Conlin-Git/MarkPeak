@@ -110,6 +110,25 @@ final class ExportFormatsTests: WebScriptTestCase {
         }
     }
 
+    func testSplitImagesNeverOverwriteExistingFiles() async throws {
+        let session = try await session(ResumeLayoutTests.resume + "\n" + (1...30).map { "\n### 项目 \($0)\n\n- 一\n- 二\n- 三\n" }.joined())
+        let url = directory.appendingPathComponent("图.v1.png")
+        func names() throws -> [String] { try FileManager.default.contentsOfDirectory(atPath: directory.path).sorted() }
+        try await session.writeImages(to: url)
+        let first = try names()
+        XCTAssertGreaterThan(first.count, 1)
+        XCTAssertEqual(first, (1...first.count).map { "图.v1-\($0).png" })
+        // 只剩最后一张也算已有文件
+        let kept = directory.appendingPathComponent("图.v1-\(first.count).png")
+        for name in first.dropLast() { try FileManager.default.removeItem(at: directory.appendingPathComponent(name)) }
+        try Data("原来的内容".utf8).write(to: kept)
+        try await session.writeImages(to: url)
+        XCTAssertEqual(try Data(contentsOf: kept), Data("原来的内容".utf8))
+        XCTAssertEqual(try names(), (["图.v1-\(first.count).png"] + (1...first.count).map { "图.v1 2-\($0).png" }).sorted())
+        try await session.writeImages(to: url)
+        XCTAssertEqual(try names().filter { $0.hasPrefix("图.v1 3-") }.count, first.count)
+    }
+
     func testWordDocumentIsWellFormed() async throws {
         try picture("图.png")
         let session = try await session("""

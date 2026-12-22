@@ -81,9 +81,10 @@ enum FrontMatter {
 
     static func value(_ key: String, in text: String) -> String? {
         guard let line = block(in: text)?.lines.first(where: { $0.lowercased().hasPrefix(key + ":") }) else { return nil }
-        var value = line.dropFirst(key.count + 1).replacingOccurrences(of: #"\s+#.*$"#, with: "", options: .regularExpression).trimmingCharacters(in: .whitespaces)
-        if value.count >= 2, let quote = value.first, quote == "\"" || quote == "'", value.last == quote { value = String(value.dropFirst().dropLast()) }
-        return value
+        let value = line.dropFirst(key.count + 1)
+        // 引号里的 # 是内容，不是注释
+        if let quoted = value.trimmingCharacters(in: .whitespaces).wholeMatch(of: #/(["'])(.*?)\1(?:\s+\#.*)?/#) { return String(quoted.2) }
+        return value.replacingOccurrences(of: #"\s+#.*$"#, with: "", options: .regularExpression).trimmingCharacters(in: .whitespaces)
     }
 
     static func body(of text: String) -> String {

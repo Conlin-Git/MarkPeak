@@ -66,6 +66,12 @@ enum FolderScanner {
         return Result(nodes: nodes, files: flatten(nodes, prefix: ""), truncated: truncated)
     }
 
+    /// 在后台扫描，调用方被取消时一并停下
+    static func scanInBackground(_ root: URL) async -> Result {
+        let work = Task.detached(priority: .userInitiated) { scan(root) }
+        return await withTaskCancellationHandler { await work.value } onCancel: { work.cancel() }
+    }
+
     private static func tree(_ entries: [(url: URL, parts: [String])], at folder: URL, level: Int) -> [FolderNode] {
         var folders: [String: [(url: URL, parts: [String])]] = [:]
         var result: [FolderNode] = []
@@ -109,22 +115,44 @@ final class FolderStore: ObservableObject {
     @Published private(set) var loaded = false
     @Published private(set) var expanded: Set<String> = []
 
+    private let scanner: @Sendable (URL) async -> FolderScanner.Result
     private var scan: Task<Void, Never>?
+    /// 上一次扫描开始后又有变动
+    private var changed = false
     private var watcher: FolderWatcher?
 
-    private init(root: URL) {
+    init(root: URL, scanner: @escaping @Sendable (URL) async -> FolderScanner.Result = { await FolderScanner.scanInBackground($0) }) {
         self.root = root
+        self.scanner = scanner
         refresh()
         watcher = FolderWatcher(root) { [weak self] in self?.refresh() }
     }
 
+    deinit { scan?.cancel() }
+
+    /// 同一时刻最多扫描一次。扫描期间的变动先记下，送出这次的结果后再扫，变动再频繁也能看到列表
     func refresh() {
-        scan?.cancel()
-        scan = Task { [root, weak self] in
-            let result = await Task.detached(priority: .userInitiated) { FolderScanner.scan(root) }.value
+        guard scan == nil else { changed = true; return }
+        changed = false
+        scan = Task { [root, scanner, weak self] in
+            let start = ContinuousClock.now
+            let result = await scanner(root)
+            guard !Task.isCancelled else { return }
+            self?.finish(result, took: ContinuousClock.now - start)
+        }
+    }
+
+    private func finish(_ result: FolderScanner.Result, took: Duration) {
+        if content != result { content = result }
+        loaded = true
+        scan = nil
+        guard changed else { return }
+        // 扫得越久歇得越久，大文件夹一直有变动时不会占满处理器
+        scan = Task { [weak self] in
+            try? await Task.sleep(for: min(took * 4, .seconds(10)))
             guard !Task.isCancelled, let self else { return }
-            if self.content != result { self.content = result }
-            self.loaded = true
+            self.scan = nil
+            self.refresh()
         }
     }
 

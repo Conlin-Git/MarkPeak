@@ -5,7 +5,7 @@ import UniformTypeIdentifiers
 /// 复制和导出共用同一套 URL 替换规则。文件导出直接写入各段，不在内存组装含所有图片的 HTML。
 enum ImageEmbedder {
     private static let pattern = try! NSRegularExpression(
-        pattern: #"(<img\b[^>]*?\bsrc\s*=\s*)(["'])(file://[^"']+)\2"#, options: [.caseInsensitive])
+        pattern: #"(<img\b[^>]*?\bsrc\s*=\s*)(["'])(file://(?:(?!\2)[\s\S])+)\2"#, options: [.caseInsensitive])
     private static let maxBytes = 20 * 1024 * 1024
     // 除最后一块外，原始字节数是 3 的倍数，分块 Base64 串可直接拼接。
     private static let chunkSize = 48 * 1024

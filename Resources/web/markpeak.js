@@ -405,7 +405,7 @@
   // 开头的 --- 也可能是分割线：第一行不是「键: 值」就按正文显示
   const isYAML = (text) => /^["'\p{L}\p{N}_][^:]*:(?:\s|$)/u.test(text.split(/\r?\n/).find((line) => !line.startsWith('#')) || '');
   const stripFrontMatter = (src) => src.replace(/^---[ \t]*\r?\n([\s\S]*?\r?\n)(?:---|\.\.\.)[ \t]*(?:\r?\n|$)/,
-    (m, text) => (isYAML(text) ? '\n'.repeat((m.match(/\n/g) || []).length) : m));
+    (m, text) => (isYAML(text) ? '\n'.repeat((m.match(/\r\n?|\n/g) || []).length) : m));
 
   // 简单的「键: 值」和列表排成表格，嵌套等复杂写法返回 null，按原文显示
   function frontMatter(src) {
@@ -597,6 +597,7 @@
         if (first) cut.setStartBefore(first); else cut.setStart(root, root.childNodes.length);
         if (after) cut.setEndBefore(after); else cut.setEnd(root, root.childNodes.length);
         cut.deleteContents();
+        cut.selectNodeContents(document.head); // 停在插入点会让每个新节点都重算一次位置，段落多时很慢
         root.insertBefore(replacement.content, after);
       } else {
         root.replaceChildren(replacement.content);
@@ -707,7 +708,12 @@
   function readResume(src) {
     const text = /^---[ \t]*\r?\n([\s\S]*?)\r?\n(?:---|\.\.\.)[ \t]*(?:\r?\n|$)/.exec(src)?.[1];
     if (!text) return null;
-    const get = (key) => (new RegExp(`^${key}:[ \\t]*(.*)$`, 'mi').exec(text)?.[1] || '').replace(/\s+#.*$/, '').trim().replace(/^(["'])(.*)\1$/, '$2');
+    const get = (key) => {
+      const value = (new RegExp(`^${key}:[ \\t]*(.*)$`, 'mi').exec(text)?.[1] || '').trim();
+      // 引号里的 # 是内容，不是注释
+      const quoted = /^(["'])(.*?)\1(?:\s+#.*)?$/.exec(value);
+      return quoted ? quoted[2] : value.replace(/\s+#.*$/, '').trim();
+    };
     const style = get('resume').toLowerCase();
     if (!style || /^(false|no|off)$/.test(style)) return null;
     const color = get('color');
@@ -756,6 +762,30 @@
     layoutTimer = setTimeout(layoutResume, 160);
   }
 
+  // 块里第一处满足条件的位置：表格取整行，其余取文字所在的一行。子列表另外处理，不算在内。
+  // 落在第一行（或表头下的第一行）时返回 null，应当从整块前面换页
+  function firstBelow(el, below) {
+    const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT, { acceptNode: (n) => {
+      const at = n.parentElement;
+      return !n.data.trim() || at.closest('.code-lang, .code-copy') || (el.tagName === 'LI' && at.closest('li') !== el) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT;
+    } });
+    const range = document.createRange();
+    const measure = (node, from, to) => { range.setStart(node, from); range.setEnd(node, to); return range.getBoundingClientRect(); };
+    let first = null;
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+      first ??= node;
+      const row = node.parentElement.closest('tr');
+      if (row && el.contains(row)) {
+        const { top } = row.getBoundingClientRect();
+        if (below(row.getBoundingClientRect())) return el.contains(first.parentElement.closest('tr')) && row.rowIndex <= (row.closest('table').tHead?.rows.length ?? 0) ? null : { el: row, top };
+      } else if (below(measure(node, 0, node.data.length))) {
+        const offset = firstAfter(node.data.length - 1, (k) => below(measure(node, 0, k + 1)));
+        return node === first && !offset ? null : { node, offset, top: measure(node, offset, offset + 1).top || measure(node, 0, offset + 1).bottom };
+      }
+    }
+    return null;
+  }
+
   // 依次确定疏密、分页和缩放。屏幕上的每张纸就是 PDF 里的一页
   function layoutResume() {
     clearTimeout(layoutTimer);
@@ -764,7 +794,11 @@
     const scroll = window.scrollY;
     const [top, , bottom] = CV_MARGINS[resume.style];
     const limit = SHEET.height - top - bottom;
-    root.querySelectorAll('.mp-gap').forEach((el) => el.remove());
+    for (const el of root.querySelectorAll('.mp-gap')) {
+      const parent = el.parentNode;
+      el.remove();
+      if (el.tagName === 'SPAN') { parent.normalize(); find.index = null; } // 接回被拆开的文字
+    }
     root.querySelectorAll('[data-mp-break]').forEach((el) => el.removeAttribute('data-mp-break'));
     const section = root.querySelector(':scope > h2');
     for (const el of root.children) el.toggleAttribute('data-mp-head', !!section && !el.classList.contains('mp-photo') && !!(el.compareDocumentPosition(section) & Node.DOCUMENT_POSITION_FOLLOWING));
@@ -814,15 +848,30 @@
     // 不拆开列表项，标题不留在页尾
     const breaks = [];
     if (used > limit) {
-      const atoms = Array.from(root.querySelectorAll('h1, h2, h3, h4, h5, h6, p, li, pre, table, hr, blockquote'))
-        .filter((el) => !el.parentElement.closest('li p, blockquote, table, pre') && !(el.tagName === 'P' && el.closest('li, blockquote')) && el !== editTail);
       const end = (el) => (el.tagName === 'LI' && el.querySelector('ul, ol') ? topOf(el.querySelector('ul, ol')) : bottomOf(el));
+      const tall = (el) => end(el) - topOf(el) > limit;
+      const inner = (box, holder) => holder && holder !== box && box.contains(holder);
+      const collect = (box) => Array.from(box.querySelectorAll('h1, h2, h3, h4, h5, h6, p, li, pre, table, hr, blockquote'))
+        .filter((el) => !inner(box, el.parentElement.closest('li p, blockquote, table, pre')) && !(el.tagName === 'P' && inner(box, el.closest('li, blockquote'))) && el !== editTail)
+        .flatMap((el) => (el.tagName === 'BLOCKQUOTE' && tall(el) ? collect(el) : el));
+      const atoms = collect(root);
       let start = top;
       for (let i = 0; i < atoms.length; i++) {
-        if (end(atoms[i]) - start <= limit || topOf(atoms[i]) <= start + 1) continue;
+        if (end(atoms[i]) - start <= limit) continue;
+        // 一整块就比一页高时只能从中间换页，否则超出的部分不在任何一页里
+        const cut = tall(atoms[i]) ? firstBelow(atoms[i], (box) => (box.bottom - origin()) / scale > start + limit) : null;
+        const y = cut && (cut.top - origin()) / scale;
+        if (cut && y > start + 1) {
+          breaks.push({ ...cut, y });
+          start = y;
+          i--;
+          continue;
+        }
+        if (topOf(atoms[i]) <= start + 1) continue;
         while (i > 0 && /^H[1-6]$/.test(atoms[i - 1].tagName) && topOf(atoms[i - 1]) > start + 1) i--;
-        breaks.push(atoms[i]);
+        breaks.push({ el: atoms[i], y: topOf(atoms[i]) });
         start = topOf(atoms[i]);
+        if (tall(atoms[i])) i--;
       }
     }
     sheetCount = breaks.length + 1;
@@ -845,8 +894,8 @@
       // 可编辑内容里不能插入空隙：一张长纸，在换页处画线
       const height = Math.max(SHEET.height, (last ? bottomOf(last) : 0) + bottom);
       root.style.minHeight = `${height}px`;
-      const lines = breaks.map((el, i) => {
-        const line = box('mp-page-line', topOf(el) - 5);
+      const lines = breaks.map(({ y }, i) => {
+        const line = box('mp-page-line', y - 5);
         line.dataset.page = `第 ${i + 2} 页`;
         return line;
       });
@@ -858,12 +907,21 @@
         resolveURLs(layer);
       }
     } else {
-      breaks.forEach((el, i) => {
-        el.setAttribute('data-mp-break', '');
-        const gap = make('div', 'mp-gap');
-        gap.style.height = '1px';
-        el.before(gap);
-        gap.style.height = `${1 + (i + 1) * (SHEET.height + SHEET.gap) + top - topOf(el)}px`;
+      // 同一段文字里从后往前拆，前面的位置才不会变
+      const gaps = breaks.map(({ el, node, offset }) => {
+        const gap = el?.tagName === 'TR' ? make('tr', 'mp-gap', make('td')) : make(node ? 'span' : 'div', 'mp-gap');
+        if (el?.tagName === 'TR') { gap.firstChild.colSpan = 100; gap.firstChild.style.cssText = 'padding: 0; border: 0;'; }
+        if (node) gap.style.display = 'block';
+        return { gap, el, node, offset };
+      });
+      for (const { gap, el, node, offset } of gaps.toReversed()) {
+        if (node) { (offset ? node.splitText(offset) : node).before(gap); find.index = null; } else el.before(gap);
+      }
+      gaps.forEach(({ gap, el }, i) => {
+        const box = el?.tagName === 'TR' ? gap.firstChild : gap;
+        if (el && box === gap) el.setAttribute('data-mp-break', '');
+        box.style.height = '1px';
+        box.style.height = `${1 + (i + 1) * (SHEET.height + SHEET.gap) + top - (el ? topOf(el) : bottomOf(gap))}px`;
       });
       root.style.minHeight = `${sheetCount * (SHEET.height + SHEET.gap) - SHEET.gap}px`;
       layer.replaceChildren(...Array.from({ length: sheetCount }, (_, i) => box('mp-sheet', i * (SHEET.height + SHEET.gap), SHEET.height)));
@@ -1633,13 +1691,13 @@
     exec('defaultParagraphSeparator', 'p');
     exec('styleWithCSS', false);
     if (!source) {
-      const lines = markdown.split('\n');
+      const lines = sourceLines(markdown);
       // 列表的行范围可能含尾部空行，空行归入两块之间
       const blocks = renderedBlocks.map(({ el, html, range: [start, end, next] }) =>
         ({ el, html, start, end: start + trimBlank(lines.slice(start, end)).length, next }));
       // 引用链接定义不产生任何节点，行号落在相邻两块之间
       const gaps = blocks.filter((b) => lines.slice(b.end, b.next).some((l) => l.trim()));
-      source = { lines, blocks, gaps, byEl: new Map(blocks.map((b) => [b.el, b])),
+      source = { lines, blocks, gaps, byEl: new Map(blocks.map((b) => [b.el, b])), loneCR: lines.some((l) => l.endsWith(LONE_CR)),
         trailingNewline: !markdown || markdown.endsWith('\n') };
       dirty = new WeakSet();
       removed = new WeakSet();
@@ -1732,6 +1790,11 @@
     if (editable && $content().contains(event.target) && !$content().contains(event.relatedTarget)) flushEdits();
   });
 
+  // 按下 ⌘ 就写回刚输入的文字，紧接着的 ⌘S、⌘W、⌘Q 不会漏掉它们
+  document.addEventListener('keydown', (event) => {
+    if (event.key === 'Meta' && editable && !composing) flushEdits();
+  });
+
   const undoStack = [], redoStack = [];
   function replay(back) {
     if (!editable || composing) return;
@@ -1781,11 +1844,12 @@
 
   // 把光标放到源码位置对应的文字处：在这一块的源码里插入记号，重新解析后看它落在哪个字符前
   function caretAtSource(offset) {
-    const line = markdown.slice(0, offset).split('\n').length - 1;
+    const head = markdown.slice(0, offset);
+    const line = sourceLines(markdown[offset] === '\n' ? head.replace(/\r$/, '') : head).length - 1; // 不从 CRLF 中间断开
     const block = source.blocks.findLast((b) => b.start <= line) || source.blocks[0];
     if (!block) return caretAt($content().firstElementChild || $content(), true);
-    const before = source.lines.slice(0, block.start).reduce((n, text) => n + text.length + 1, 0);
-    const text = source.lines.slice(block.start, block.end).join('\n');
+    const before = source.lines.slice(0, block.start).reduce((n, text) => n + restoreCR(`${text}\n`).length, 0);
+    const text = restoreCR(source.lines.slice(block.start, block.end).join('\n'));
     const at = Math.max(0, Math.min(offset - before, text.length));
     const box = document.createElement('template');
     plainCode = true;
@@ -1825,11 +1889,12 @@
     const fullDocument = after === undefined;
     if (fullDocument) {
       lastEditedBlock = null;
-      after = serializeDoc(block);
+      after = serializeDoc(source.loneCR ? null : block); // 有单独 CR 时每次都整篇拼接
       if (!keepsUntouched(after)) {
         rejectEdit();
         return;
       }
+      after = restoreCR(after);
     }
     if (before === after) return;
     const patch = textChange(before, after);
@@ -1886,6 +1951,12 @@
     return lines.slice(0, end);
   };
 
+  // markdown-it 把单独的 CR 也当作换行，分行时要和它一致。这样的行末加一个记号，拼回去时还原，其他换行不受影响
+  const LONE_CR = '\r\v';
+  const sourceLines = (text) => (text.includes('\r') ? text.replace(/\r(?!\n)/g, `${LONE_CR}\n`) : text).split('\n');
+  // CR 后面新出现的空行也用 CR，否则两者会连成一个 CRLF
+  const restoreCR = (text) => (source.loneCR ? text.replace(/\r\v\n?(\n*)/g, (_, blank) => '\r'.repeat(1 + blank.length)) : text);
+
   function serializeDoc(track) {
     const { lines, blocks, gaps } = source;
     const first = blocks.length ? blocks[0].start : lines.length;
@@ -1939,13 +2010,15 @@
   // 改过的原始块：只把改动搬到原来的源码上，其余写法（列表符号、缩进、表格空格、转义）保持不变
   function blockSource(el) {
     const block = source.byEl.get(el);
-    const now = blockMd(el);
-    if (!block) return now;
+    if (!block) return blockMd(el);
+    // 表格两侧输入的内容另成段落，表格本身照旧只搬改动
+    const table = el.classList.contains('table-wrap') ? el.querySelector(':scope > table') : null;
+    const now = table ? tableMd(table) : blockMd(el);
     let draft = drafts.get(el);
     if (!draft) draft = { text: trimBlank(source.lines.slice(block.start, block.end)).join('\n'), plain: plainMd(block.html, el) };
     const text = draft.plain === now ? draft.text : transplant(draft.text, draft.plain, now, el);
     drafts.set(el, { text, plain: now });
-    return text;
+    return table ? blockUnits(el).map((u) => (u.el === table ? text : unitMd(u))).filter((part) => part.trim()).join('\n\n') : text;
   }
 
   // 一段 HTML（恰好一个块）的规范写法。列表换用哪种标记取决于它在文档中的邻居
@@ -1964,7 +2037,7 @@
     plainCode = true;
     try {
       const env = { editable: true, edit: true, references: { ...references } };
-      return plainMd(md.render(text, env), place);
+      return plainMd(md.render(restoreCR(text), env), place);
     } finally {
       plainCode = false;
     }
@@ -1986,8 +2059,11 @@
     const a = locate(change.offset);
     const b = locate(change.offset + change.length);
     let target;
+    // 空代码块只有首尾两行围栏，收尾的那行不能被替换掉，否则后文会并进代码块
+    const closing = S.length > 1 && place?.classList.contains('code-block') && /^\s*(?:`{3,}|~{3,})\s*$/.test(S[S.length - 1]) ? `\n${S[S.length - 1]}` : '';
     // 重新解析后内容必须与编辑结果一致，搬动位置不对的方案都会被排除
     const same = (value) => {
+      if (!value.endsWith(closing)) return false;
       const plain = normalized(value, place);
       if (plain === null) return false;
       if (plain === to) return true;
@@ -1995,13 +2071,15 @@
       return plain === target;
     };
     const rowStart = (row) => S.slice(0, row).reduce((n, line) => n + line.length + 1, 0);
+    const lineEnd = (line) => /(?:\r\v?)?$/.exec(line)[0]; // 分行后留在行末的 CR
     const map = ({ row, col }, shift, fromEnd) => {
       const f = F[row];
       const line = S[row + shift];
       if (line === undefined) return -1;
       const tail = f.length - col;
+      const width = line.length - lineEnd(line).length;
       const head = f.slice(0, col) === line.slice(0, col) ? rowStart(row + shift) + col : -1;
-      const end = tail <= line.length && f.slice(col) === line.slice(line.length - tail) ? rowStart(row + shift) + line.length - tail : -1;
+      const end = tail <= width && f.slice(col) === line.slice(width - tail, width) ? rowStart(row + shift) + width - tail : -1;
       return fromEnd ? (end >= 0 ? end : head) : (head >= 0 ? head : end);
     };
     // 行数不同（松散列表、缩进代码等）时，按去掉行首标记后的文字找对应行
@@ -2038,7 +2116,7 @@
       const shape = (mark) => (sameNumber ? mark.replace(/\d+/, '1') : mark);
       const rows = T.slice(a.row, T.length - (F.length - 1 - b.row)).map((line, i) => {
         const row = Math.min(a.row + i, b.row);
-        return shape(lead(line)) === shape(lead(F[row])) ? lead(S[row + shift]) + line.slice(lead(line).length) : line;
+        return (shape(lead(line)) === shape(lead(F[row])) ? lead(S[row + shift]) + line.slice(lead(line).length) : line) + lineEnd(S[row + shift]);
       });
       return [...S.slice(0, a.row + shift), ...rows, ...S.slice(b.row + shift + 1)].join('\n');
     };
@@ -2108,12 +2186,10 @@
           const lang = label ? label.textContent.trim() : '';
           // 改语言只替换信息串的第一个词
           const info = lang && el.dataset.mpInfo ? el.dataset.mpInfo.replace(/^\S+/, (word) => (word.toLowerCase() === lang ? word : lang)) : lang;
-          return pre ? codeMd(pre, info) : '';
+          return pre ? codeMd(pre, info, codeBlockText(el)) : '';
         }
-        if (el.classList.contains('table-wrap')) {
-          const table = el.querySelector('table');
-          return table ? tableMd(table) : '';
-        }
+        // 光标可以停在表格两侧，在那里输入的文字和表格在同一层；回车分出来的一层里没有表格
+        if (el.classList.contains('table-wrap')) return blocksMd(el);
         if (el.classList.contains('mp-raw')) return (el.dataset.raw || '').replace(/\n+$/, '');
       // falls through
       default:
@@ -2140,9 +2216,31 @@
     return out;
   }
 
+  // 用 Markdown 标记表示的行内格式。保留原写法的 HTML 标签不算
+  const INLINE_MARKS = { STRONG: '**', B: '**', EM: '*', I: '*', DEL: '~~', S: '~~', STRIKE: '~~', CODE: '`' };
+  const markOf = (n) => (n.nodeType === 1 && !n.hasAttribute('data-mp-tag') && (!ctx.paste || n.tagName === 'CODE') ? INLINE_MARKS[n.tagName] : undefined);
+  // 已经在同一种格式里：粗体里粘贴的粗体不再加一层标记
+  function marked(n, mark) {
+    for (let p = n.parentElement; p && !BLOCK_TAGS.has(p.tagName); p = p.parentElement) if (markOf(p) === mark) return true;
+    return false;
+  }
+
   function inlineMd(el) { return inlines(el.childNodes); }
   function inlines(nodes) {
-    const text = Array.from(nodes).map(inl).join('');
+    const list = Array.from(nodes).filter((n) => n.nodeType !== 3 || n.data);
+    let text = '';
+    for (let i = 0, end; i < list.length; i = end) {
+      // 紧挨着的同类格式合成一段，`甲``乙` 和 **甲****乙** 重新解析后会露出标记
+      const mark = markOf(list[i]);
+      for (end = i + 1; mark && end < list.length && markOf(list[end]) === mark;) end++;
+      const run = list.slice(i, end);
+      if (run.length === 1) text += inl(run[0]);
+      else if (mark === '`') text += codeSpan(run.map((n) => n.textContent).join(''));
+      else {
+        const inner = inlines(run.flatMap((n) => Array.from(n.childNodes)));
+        text += marked(run[0], mark) ? inner : wrapMd(run[0], mark, inner, run[run.length - 1]);
+      }
+    }
     // 粘贴来的相邻同类片段合并，**重****点** 无法识别
     return ctx.paste ? text.replace(/(?<![\\*])\*{4}(?!\*)|(?<![\\~])~{4}(?!~)/g, '') : text;
   }
@@ -2171,9 +2269,10 @@
         // Markdown 的硬换行渲染为 <br> 加一个换行，不能再补一个。紧跟网址时改用两个空格，反斜杠会被当成网址的一部分
         return (n.previousSibling?.nodeName === 'A' ? literal('  ') : '\\')
           + (n.nextSibling?.textContent.startsWith('\n') ? '' : '\n');
-      case 'STRONG': case 'B': return wrapMd(n, '**');
-      case 'EM': case 'I': return wrapMd(n, '*');
-      case 'DEL': case 'S': case 'STRIKE': return wrapMd(n, '~~');
+      case 'STRONG': case 'B': case 'EM': case 'I': case 'DEL': case 'S': case 'STRIKE': {
+        const mark = INLINE_MARKS[n.tagName];
+        return marked(n, mark) ? inlineMd(n) : wrapMd(n, mark);
+      }
       case 'CODE': return codeSpan(n.textContent);
       case 'A': return linkMd(n);
       case 'IMG': return imageMd(n);
@@ -2245,13 +2344,13 @@
   // 可以移到标记外面的标点，不含 Markdown 自身会用到的符号
   const EDGE_START = /^(?:(?![\\*_~()<>&#;|![\]`])[\p{P}\s])+/u;
   const EDGE_END = /(?:(?![\\*_~()<>&#;|![\]`])[\p{P}\s])+$/u;
-  function wrapMd(el, mark, inner = inlineMd(el)) {
+  function wrapMd(el, mark, inner = inlineMd(el), last = el) {
     if (!inner.trim()) return inner;
     let [, before, core, after] = /^((?:\\\n|\s)*)([\s\S]*?)((?:\\\n|\s)*)$/.exec(inner);
     // 标点收尾又紧跟文字时，标准 CommonMark 不认这对标记：把标点移到外面，其他工具也能正常显示
     const isWord = (char) => char && !/[\s\p{P}\p{S}]/u.test(char);
     const lead = !before && isWord(outerChar(el, false)) ? EDGE_START.exec(core)?.[0] || '' : '';
-    const tail = !after && isWord(outerChar(el, true)) ? EDGE_END.exec(core)?.[0] || '' : '';
+    const tail = !after && isWord(outerChar(last, true)) ? EDGE_END.exec(core)?.[0] || '' : '';
     if (lead.length + tail.length < core.length) {
       core = core.slice(lead.length, core.length - tail.length);
       before += lead;
@@ -2370,18 +2469,37 @@
     return s.replace(/ /g, ' ');
   }
 
-  function codeMd(pre, lang) {
+  // WebKit 可能把代码块拆成几个 <pre>（如拖入多行文字），每个接着上一个的下一行
+  const codeBlockText = (box) => Array.from(box.querySelectorAll('pre'), (pre) => codeText(pre).replace(/\n$/, '')).join('\n');
+
+  function codeMd(pre, lang, text = codeText(pre).replace(/\n$/, '')) {
     if (!lang) {
       const code = pre.querySelector('code');
       const m = code && /language-([\w+#.-]+)/.exec(code.className);
       if (m) lang = m[1];
     }
-    const text = codeText(pre).replace(/\n$/, '');
     // 反引号围栏的信息串里不能有反引号
     const mark = lang?.includes('`') ? '~' : '`';
     const longest = Math.max(2, ...(text.match(mark === '~' ? /^[ \t]*~{3,}/gm : /^[ \t]*`{3,}/gm) || []).map((r) => r.trim().length));
     const fence = mark.repeat(longest + 1);
     return `${fence}${lang || ''}\n${text}\n${fence}`;
+  }
+
+  // 列表的各项，以及要挂到上一项下面的子列表
+  function listEntries(list, entries = []) {
+    let stray = null;
+    for (const child of list.childNodes) {
+      if (/^(LI|UL|OL)$/.test(child.nodeName)) {
+        stray = null;
+        // 开头的子列表没有上一项可以挂靠，与这一层并列
+        if (child.nodeName === 'LI' || entries.length) entries.push(child); else listEntries(child, entries);
+      } else if (child.nodeType === 1 || (child.nodeType === 3 && child.data.trim())) {
+        // WebKit 偶尔把内容直接放在列表里，当作单独一项
+        if (!stray) entries.push(stray = document.createElement('li'));
+        stray.append(child.cloneNode(true));
+      }
+    }
+    return entries.filter((el) => el.parentNode || blocksMd(el).trim());
   }
 
   function listMd(list) {
@@ -2391,12 +2509,13 @@
     let alt = false;
     const place = ctx.place && list.parentNode?.nodeType === 11 ? ctx.place : list;
     for (let p = place.previousElementSibling; p && p.tagName === list.tagName; p = p.previousElementSibling) alt = !alt;
-    const loose = Array.from(list.children).some((li) => li.tagName === 'LI' && li.querySelector(':scope > p:not(.mp-math-block)'));
+    const entries = listEntries(list);
+    const loose = entries.some((li) => li.tagName === 'LI' && li.querySelector(':scope > p:not(.mp-math-block)'));
     const items = [];
-    for (const child of list.children) {
+    for (const child of entries) {
       if (child.tagName === 'LI') {
         items.push(liMd(child, ordered ? `${n++}${alt ? ')' : '.'} ` : (alt ? '* ' : '- '), loose));
-      } else if ((child.tagName === 'UL' || child.tagName === 'OL') && items.length) {
+      } else {
         // 缩进命令产生的 ul > ul，挂到上一项下面
         const last = items[items.length - 1];
         const pad = ' '.repeat(last.indent);
@@ -2624,6 +2743,32 @@
     return true;
   }
 
+  // 在代码块里插入多行文字。insertText 遇到换行会拆开代码块，insertHTML 超过 65536 个字符会丢掉开头的空白，所以直接放入文本节点
+  function insertLines(text) {
+    const sel = window.getSelection();
+    // 选区全在代码块里时自己删，execCommand 删光内容会连代码块一起去掉
+    if (selClosest('pre').contains(sel.getRangeAt(0).commonAncestorContainer)) sel.getRangeAt(0).deleteContents();
+    else exec('delete');
+    const pre = selClosest('pre');
+    if (!pre) { exec('insertText', text); return; }
+    const node = document.createTextNode(text);
+    const range = sel.getRangeAt(0);
+    // 光标在收尾的换行之后时写在它前面，和平常输入一样
+    let end = pre;
+    while (end.lastChild) end = end.lastChild;
+    if (end.nodeType === 3 && end.data.endsWith('\n') && range.comparePoint(end, end.data.length) <= 0) {
+      range.setStart(end, end.data.length - 1);
+      range.collapse(true);
+    }
+    range.insertNode(node);
+    sel.collapse(node, text.length);
+    // 直接改 DOM 不会自动滚动到光标
+    range.setStart(node, text.length - 1);
+    range.setEnd(node, text.length);
+    const { top, bottom } = range.getBoundingClientRect();
+    if (top < 0 || bottom > window.innerHeight - 24) window.scrollBy(0, bottom - window.innerHeight / 2);
+  }
+
   function makeCodeBlock(text, lang) {
     const wrap = document.createElement('div');
     wrap.className = 'code-block';
@@ -2718,6 +2863,8 @@
         const tail = document.createElement(tag);
         if (list.className) tail.className = list.className;
         tail.append(...rest);
+        // 紧跟着的子列表失去了上一项，与其余各项并列
+        while (/^[UO]L$/.test(tail.firstElementChild?.tagName)) tail.firstElementChild.replaceWith(...tail.firstElementChild.childNodes);
         blocks[blocks.length - 1].after(tail);
       }
       li.remove();
@@ -2786,10 +2933,41 @@
     return b;
   }
 
+  // WebKit 会把选区里的代码块和表格拆进标题或引用。选区跨到它们时改成：标题和正文只套用到段落，引用则整块放进去。
+  // 不需要特殊处理时返回 false
+  function formatAroundSolid(tag) {
+    const sel = window.getSelection();
+    const root = $content();
+    const range = sel.getRangeAt(0);
+    const cell = selClosest('td, th');
+    if (cell?.contains(range.commonAncestorContainer)) return false;
+    const solid = Array.from(root.querySelectorAll('pre, table')).some((el) => range.intersectsNode(el.closest('.table-wrap') || el));
+    if (!solid) return false;
+    const { anchorNode, anchorOffset, focusNode, focusOffset } = sel;
+    const moved = new Map();
+    if (tag === 'blockquote') {
+      const blocks = Array.from(root.childNodes).filter((n) => n !== editTail && range.intersectsNode(n));
+      const quote = document.createElement(tag);
+      blocks[0].before(quote);
+      quote.append(...blocks);
+    } else {
+      const blocks = Array.from(root.querySelectorAll('p, h1, h2, h3, h4, h5, h6'))
+        .filter((el) => range.intersectsNode(el) && !el.closest('li, td, th, .mp-raw') && (el.textContent.trim() || el.querySelector('img')));
+      for (const el of blocks) {
+        const next = document.createElement(tag);
+        next.append(...el.childNodes);
+        el.replaceWith(next);
+        moved.set(el, next);
+      }
+    }
+    sel.setBaseAndExtent(moved.get(anchorNode) ?? anchorNode, anchorOffset, moved.get(focusNode) ?? focusNode, focusOffset);
+    return true;
+  }
+
   function toggleQuote() {
     const q = selClosest('blockquote');
     if (!q) {
-      exec('formatBlock', 'blockquote');
+      if (!formatAroundSolid('blockquote')) exec('formatBlock', 'blockquote');
       return;
     }
     let first;
@@ -2825,7 +3003,7 @@
     const pre = selClosest('pre');
     if (pre) {
       const wrap = pre.closest('.code-block') || pre;
-      const ps = codeText(pre).replace(/\n$/, '').split('\n').map((l) => {
+      const ps = (wrap === pre ? codeText(pre).replace(/\n$/, '') : codeBlockText(wrap)).split('\n').map((l) => {
         const p = document.createElement('p');
         if (l) p.textContent = l; else p.appendChild(document.createElement('br'));
         return p;
@@ -2926,7 +3104,8 @@
       case 'p': case 'h1': case 'h2': case 'h3': case 'h4': case 'h5': case 'h6': {
         if (inPre) break;
         const h = selClosest('h1, h2, h3, h4, h5, h6');
-        exec('formatBlock', cmd !== 'p' && h && h.tagName.toLowerCase() === cmd ? 'p' : cmd);
+        const tag = cmd !== 'p' && h && h.tagName.toLowerCase() === cmd ? 'p' : cmd;
+        if (!formatAroundSolid(tag)) exec('formatBlock', tag);
         break;
       }
       case 'quote': if (!inPre) toggleQuote(); break;
@@ -3224,6 +3403,12 @@
     }
   }
 
+  // 列表的第一项没有上一项可以挂靠，不能再缩进
+  function canIndent() {
+    const { startContainer: node } = window.getSelection().getRangeAt(0);
+    return !!(node.nodeType === 1 ? node : node.parentElement).closest('li')?.previousElementSibling;
+  }
+
   document.addEventListener('keydown', (e) => {
     if (!editable || composing || e.isComposing || e.keyCode === 229 || !$content().contains(e.target)) return;
     if (e.metaKey && e.key.toLowerCase() === 'z' && !e.altKey && !e.ctrlKey) {
@@ -3258,7 +3443,7 @@
         moveCell(cell, e.shiftKey ? -1 : 1);
       } else if (selClosest('li')) {
         e.preventDefault();
-        exec(e.shiftKey ? 'outdent' : 'indent');
+        if (e.shiftKey || canIndent()) exec(e.shiftKey ? 'outdent' : 'indent');
       }
       return;
     }
@@ -3291,7 +3476,8 @@
     if (pasteImage(e, dt)) return;
     const text = dt.getData('text/plain');
     if (selClosest('pre')) {
-      exec('insertText', text);
+      if (/[\r\n]/.test(text)) insertLines(text.replace(/\r\n?/g, '\n'));
+      else exec('insertText', text);
       return;
     }
     const html = dt.getData('text/html');
@@ -3721,8 +3907,8 @@
   // 源码在阅读位置之前增删了几行，位置跟着平移
   function shiftLine(line, before, after) {
     if (line <= 0 || !before || before === after) return line;
-    const a = before.split('\n');
-    const b = after.split('\n');
+    const a = sourceLines(before);
+    const b = sourceLines(after);
     const common = Math.min(a.length, b.length);
     let head = 0;
     while (head < common && a[head] === b[head]) head++;
@@ -3923,7 +4109,7 @@
           if (image) out.push({ kind: 'text', runs: [image], align: 'center', ...place });
           else if (el.querySelector('pre')) out.push({ kind: 'code', lines: codeLines(el.querySelector('pre')), ...place });
         } else if (tag === 'TABLE') {
-          const rows = Array.from(el.rows, (row) => Array.from(row.cells, (cell) => ({ runs: runs(cell.childNodes), header: cell.tagName === 'TH',
+          const rows = Array.from(el.rows).filter((row) => !row.classList.contains('mp-gap')).map((row) => Array.from(row.cells, (cell) => ({ runs: runs(cell.childNodes), header: cell.tagName === 'TH',
             align: { center: 'center', right: 'right' }[cell.style.textAlign || cell.getAttribute('align')], span: cell.colSpan })));
           const widths = Array.from(el.rows[0]?.cells || [], (cell) => cell.getBoundingClientRect().width);
           if (rows.length) out.push({ kind: 'table', rows, widths });
