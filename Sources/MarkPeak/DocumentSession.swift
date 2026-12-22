@@ -1447,6 +1447,12 @@ final class DocumentSession: NSObject, ObservableObject {
             if sameText, let date = Self.modificationDate(of: fileURL) { nsDocument?.fileModificationDate = date }
             return
         }
+        // 磁盘上还是上次确认过的内容（如切回应用时的检查），只是这里有没保存的修改，不算冲突。刚存过盘又变回旧内容的除外
+        if diskFormat == disk.format, disk.text.utf8.elementsEqual(diskText.utf8), !OwnWrites.contains(text: markdown) {
+            hasConflict = false
+            if let date = Self.modificationDate(of: fileURL) { nsDocument?.fileModificationDate = date }
+            return
+        }
         if mode.isEditable, isLoaded, !flushed {
             // 先收下右侧还没写回的输入，再判断有没有修改
             let revision = renderRevision

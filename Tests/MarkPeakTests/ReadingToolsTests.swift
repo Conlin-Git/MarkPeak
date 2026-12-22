@@ -224,6 +224,45 @@ final class ReadingToolsTests: XCTestCase {
         XCTAssertTrue(session.hasConflict)
     }
 
+    /// 切回应用时会再检查一次文件。磁盘上没变时，有没保存的修改也不算冲突
+    func testUnsavedChangesAloneAreNotAConflict() async throws {
+        final class Stub: NSDocument {
+            var reloads = 0
+            override func revert(toContentsOf url: URL, ofType typeName: String) throws { reloads += 1 }
+        }
+        _ = NSApplication.shared
+        let text = "第一行 \(UUID().uuidString)\n"
+        let file = try folder(["a.md": text]).resolvingSymlinksInPath().appendingPathComponent("a.md")
+        let session = DocumentSession(templateURL: nil)
+        session.attach(fileURL: file, markdown: text)
+        let stub = Stub()
+        stub.fileURL = file
+        stub.fileType = "net.daringfireball.markdown"
+        NSDocumentController.shared.addDocument(stub)
+        defer { NSDocumentController.shared.removeDocument(stub) }
+        func check(_ conflict: Bool, _ label: String, line: UInt = #line) async throws {
+            NotificationCenter.default.post(name: NSApplication.didBecomeActiveNotification, object: NSApp)
+            try await Task.sleep(for: .milliseconds(500))
+            XCTAssertEqual(session.hasConflict, conflict, label, line: line)
+        }
+        session.update(markdown: text + "没保存的修改\n")
+        try await check(false, "磁盘没变")
+        try Data(text.utf8).write(to: file, options: .atomic)
+        try await check(false, "写入同样的内容")
+        try Data((text + "别处的修改\n").utf8).write(to: file, options: .atomic)
+        try await check(true, "真的被外部改过")
+        try await check(true, "没有处理之前一直提示")
+        try Data(text.utf8).write(to: file, options: .atomic)
+        try await check(false, "外部又改回原样")
+        XCTAssertEqual(stub.reloads, 0, "没保存的修改没有被磁盘内容覆盖")
+        // 刚存过盘又马上被外部改回旧内容，是真的外部改动，照旧重新载入
+        let saved = MarkdownDocument(text: text + "刚存盘 \(UUID().uuidString)\n")
+        session.update(markdown: saved.text)
+        OwnWrites.note(try saved.encoded())
+        try await check(false, "存盘后被改回旧内容")
+        XCTAssertEqual(stub.reloads, 1)
+    }
+
     func testOwnWritesAreRecognised() throws {
         let document = MarkdownDocument(text: "自己写的 \(UUID().uuidString)")
         let data = try document.encoded()
