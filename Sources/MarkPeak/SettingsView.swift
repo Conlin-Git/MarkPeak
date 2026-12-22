@@ -4,6 +4,7 @@ import SwiftUI
 struct SettingsView: View {
     @ObservedObject private var settings = ReadingSettings.shared
     @AppStorage(AppearanceMode.storageKey) private var appearance = AppearanceMode.system.rawValue
+    @AppStorage(DocumentSession.zoomKey) private var zoom = 1.0
 
     /// 常用中文正文字体排在前面，只列本机装了的
     private static let families = NSFontManager.shared.availableFontFamilies.filter { !$0.hasPrefix(".") }
@@ -53,6 +54,12 @@ struct SettingsView: View {
                 Toggle("在窗口底部显示字数", isOn: $settings.showsWordCount)
                 Toggle("专注模式：淡化当前段落以外的内容", isOn: $settings.focusMode)
                 Toggle("打字机模式：输入时光标行保持在窗口中间", isOn: $settings.typewriterMode)
+            }
+            Section("文稿") {
+                slider("新文稿缩放", $zoom, 0.75...2, step: 0.05) { "\(Int(($0 * 100).rounded()))%" }
+                LabeledContent("用 MarkPeak 打开 Markdown 文件") {
+                    Button("设为默认") { DefaultHandler.makeDefault(showResult: true) }
+                }
             }
             Section("复制") {
                 Picker("复制为富文本的样式", selection: $settings.copyTheme) {

@@ -12,7 +12,7 @@ struct MarkPeakApp: App {
         .defaultSize(width: 1040, height: 780)
         .commands { MarkPeakCommands() }
 
-        MenuBarExtra {
+        MenuBarExtra(isInserted: .constant(!OtohaBridge.hosted)) {
             StatusMenu()
         } label: {
             Image(nsImage: StatusMenu.icon)
@@ -35,6 +35,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldOpenUntitledFile(_ sender: NSApplication) -> Bool { false }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        if OtohaBridge.hosted { HostedMode.shared.start() }
         openingDocument = openingDocument || NSAppleEventManager.shared().currentAppleEvent?.eventID == kAEOpenDocuments
         let initial = NSDocumentController.shared.documents.first { $0.fileURL == nil && !$0.isDocumentEdited }
         DispatchQueue.main.async {
@@ -43,6 +44,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             // 双击文件启动时只显示该文件；直接启动应用时弹出打开面板；开机自启动时静默
             DockPolicy.start()
+            guard !OtohaBridge.hosted else {
+                HostedMode.shared.present(openingDocument: self.openingDocument || self.didReopen)
+                return
+            }
             // Finder 的打开文稿事件可能晚于首帧，仅延后兜底面板。
             if !self.openingDocument, !LaunchAtLogin.shared.launchedAtLogin, NSDocumentController.shared.documents.isEmpty {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
@@ -59,6 +64,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         didReopen = true
+        if OtohaBridge.hosted {
+            HostedMode.shared.showMenu()
+            return false
+        }
         if !flag {
             NSApp.activate()
             NSDocumentController.shared.openDocument(nil)
@@ -81,11 +90,14 @@ struct MarkPeakCommands: Commands {
                     Updater.shared.schedule.reschedule()
                 }))
             }
-            Button("检查更新…") { Task { await Updater.shared.check(userInitiated: true) } }
+            if !OtohaBridge.hosted {
+                Button("检查更新…") { Task { await Updater.shared.check(userInitiated: true) } }
+            }
             Button("设为 Markdown 默认打开方式") { DefaultHandler.makeDefault(showResult: true) }
             Toggle("开机自启动", isOn: Binding(
                 get: { launchAtLogin.isEnabled },
                 set: { launchAtLogin.setEnabled($0) }))
+                .disabled(OtohaBridge.hosted)
         }
 
         CommandGroup(after: .saveItem) {
