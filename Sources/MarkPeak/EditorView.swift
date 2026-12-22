@@ -1,4 +1,5 @@
 import AppKit
+import MarkPeakStyle
 import SwiftUI
 
 /// Markdown 源码编辑器：等宽字体、居中正文栏、轻量语法着色，滚动时同步预览。
@@ -56,7 +57,8 @@ struct EditorView: NSViewRepresentable {
         let coordinator = context.coordinator
         coordinator.textView = textView
         coordinator.lastSyncedVersion = version
-        coordinator.fontSize = 14 * session.zoom
+        coordinator.fontSize = Self.fontSize(session)
+        coordinator.style = ReadingSettings.shared.style
         textView.string = text
         textView.sourceIndex.rebuild(storage.string as NSString)
         storage.delegate = coordinator
@@ -96,8 +98,17 @@ struct EditorView: NSViewRepresentable {
             coordinator.wasVisible = true
             DispatchQueue.main.async { [weak session] in session?.sourceEditorDidAppear() }
         }
-        let size = 14 * session.zoom
+        let size = Self.fontSize(session)
         var needsRestyle = false
+        textView.updateBottomSpace()
+        coordinator.updateFocus()
+        if coordinator.style != ReadingSettings.shared.style {
+            coordinator.style = ReadingSettings.shared.style
+            scroll.backgroundColor = .markpeakEditorBackground
+            textView.backgroundColor = .markpeakEditorBackground
+            textView.setFrameSize(textView.frame.size)
+            needsRestyle = true
+        }
         if coordinator.fontSize != size {
             coordinator.fontSize = size
             needsRestyle = true
@@ -110,6 +121,9 @@ struct EditorView: NSViewRepresentable {
         if needsRestyle { coordinator.restyle() }
     }
 
+    /// 源码字号跟随正文字号等比变化，默认 14
+    static func fontSize(_ session: DocumentSession) -> CGFloat { 14 * session.zoom * ReadingSettings.shared.style.fontSize / 16 }
+
     static func dismantleNSView(_ scroll: NSScrollView, coordinator: Coordinator) {
         NotificationCenter.default.removeObserver(coordinator)
     }
@@ -121,6 +135,8 @@ struct EditorView: NSViewRepresentable {
         var parent: EditorView
         weak var textView: MarkPeakTextView?
         var fontSize: CGFloat = 14
+        var style = ReadingStyle()
+        private var dimmed = false
         var wasVisible = true
         private var pendingStyle: NSRange?
         private var syncScheduled = false
@@ -135,6 +151,27 @@ struct EditorView: NSViewRepresentable {
 
         func textViewDidChangeSelection(_ notification: Notification) {
             parent.session.sourceSelectionDidChange()
+            updateFocus()
+            if NSApp.currentEvent?.type == .keyDown { textView?.centerCaret() }
+        }
+
+        /// 专注模式：淡化可见范围内当前段落以外的文字。用临时属性，不影响语法着色和撤销
+        func updateFocus() {
+            guard let textView, let layout = textView.layoutManager, let container = textView.textContainer else { return }
+            let length = textView.textStorage?.length ?? 0
+            if dimmed { layout.removeTemporaryAttribute(.foregroundColor, forCharacterRange: NSRange(location: 0, length: length)) }
+            dimmed = ReadingSettings.shared.focusMode && length > 0
+            guard dimmed else { return }
+            let current = (textView.string as NSString).paragraphRange(for: textView.selectedRange())
+            let origin = textView.textContainerOrigin
+            let glyphs = layout.glyphRange(forBoundingRect: textView.visibleRect.offsetBy(dx: -origin.x, dy: -origin.y), in: container)
+            let visible = layout.characterRange(forGlyphRange: glyphs, actualGlyphRange: nil)
+            let color = MarkdownHighlighter.muted.withAlphaComponent(0.45)
+            for range in [NSRange(location: visible.location, length: max(0, min(current.location, NSMaxRange(visible)) - visible.location)),
+                          NSRange(location: max(visible.location, NSMaxRange(current)), length: max(0, NSMaxRange(visible) - max(visible.location, NSMaxRange(current))))]
+            where range.length > 0 {
+                layout.addTemporaryAttribute(.foregroundColor, value: color, forCharacterRange: range)
+            }
         }
 
         /// 只替换变化的部分：保留滚动位置和选区
@@ -211,7 +248,9 @@ struct EditorView: NSViewRepresentable {
             if !textView.hasMarkedText() {
                 applyPendingStyles()
                 parent.session.editorTextDidChange()
+                updateFocus()
             }
+            textView.centerCaret()
         }
 
         func textStorage(_ storage: NSTextStorage, didProcessEditing actions: NSTextStorageEditActions,
@@ -247,6 +286,7 @@ struct EditorView: NSViewRepresentable {
                 guard let self else { return }
                 self.syncScheduled = false
                 self.parent.session.updateEditorFindHighlights()
+                self.updateFocus()
                 if !self.suppressSync { self.syncPreview() }
             }
         }
@@ -358,16 +398,44 @@ final class MarkPeakTextView: NSTextView {
         if selection.length > 0 { setSelectedRange(NSRange(location: range.location, length: (result as NSString).length)) }
     }
 
+    /// 上方留白固定，打字机模式把多出来的高度都放在文末，最后一行也能停在窗口中间
+    private var bottomSpace: CGFloat = 36
+    override var textContainerOrigin: NSPoint { NSPoint(x: super.textContainerOrigin.x, y: 36) }
+
+    func updateBottomSpace() {
+        let height = enclosingScrollView?.contentView.bounds.height ?? 0
+        let space = ReadingSettings.shared.typewriterMode ? max(36, (height / 2).rounded()) : 36
+        guard bottomSpace != space else { return }
+        bottomSpace = space
+        textContainerInset = NSSize(width: textContainerInset.width, height: space)
+        sizeToFit() // 立即得到新的高度，否则第一次居中会被旧高度挡住
+    }
+
+    func centerCaret() {
+        guard ReadingSettings.shared.typewriterMode, let layout = layoutManager, let container = textContainer, let scroll = enclosingScrollView else { return }
+        updateBottomSpace()
+        let range = NSRange(location: selectedRange().location, length: 0)
+        layout.ensureLayout(for: container)
+        let line = range.location < (textStorage?.length ?? 0) || layout.extraLineFragmentRect.height == 0
+            ? layout.boundingRect(forGlyphRange: layout.glyphRange(forCharacterRange: range, actualCharacterRange: nil), in: container) : layout.extraLineFragmentRect
+        let visible = scroll.contentView.bounds.height
+        let y = min(max(0, bounds.height - visible), max(0, line.midY + textContainerOrigin.y - visible / 2))
+        guard abs(scroll.contentView.bounds.minY - y) > 2 else { return }
+        scroll.contentView.scroll(to: NSPoint(x: 0, y: y))
+        scroll.reflectScrolledClipView(scroll.contentView)
+    }
+
     override func setFrameSize(_ newSize: NSSize) {
-        let horizontal = max(32, (newSize.width - 760) / 2)
+        let horizontal = max(32, (newSize.width - CGFloat(ReadingSettings.shared.style.width) + 20) / 2)
         if textContainerInset.width != horizontal {
-            textContainerInset = NSSize(width: horizontal, height: 36)
+            textContainerInset = NSSize(width: horizontal, height: bottomSpace)
         }
         super.setFrameSize(newSize)
     }
 }
 
 /// 轻量 Markdown 语法着色（只改颜色和字重，不改字号，保证等宽对齐）
+@MainActor
 enum MarkdownHighlighter {
     static let text = NSColor.dynamic(light: 0x2A2C33, dark: 0xD4D6DD)
     static let heading = NSColor.dynamic(light: 0x14161C, dark: 0xF3F4F8)
@@ -391,16 +459,26 @@ enum MarkdownHighlighter {
     private static let strikeRx = rx(#"~~(?=\S)(.+?)(?<=\S)~~"#)
     private static let linkRx = rx(#"!?\[[^\]\n]*\]\([^)\n]*\)|<https?://[^>\s]+>"#)
     private static let inlineCodeRx = rx(#"(`+)(?!`)(.+?)(?<!`)\1(?!`)"#)
-    private static var attributes: (CGFloat, [NSAttributedString.Key: Any])?
+    private static var attributes: (CGFloat, String, [NSAttributedString.Key: Any])?
+
+    /// 设置里选了代码字体就用它，没有对应字重时退回常规
+    static func font(_ size: CGFloat, _ weight: NSFont.Weight = .regular) -> NSFont {
+        let family = ReadingSettings.shared.style.codeFont
+        if !family.isEmpty, let font = NSFontManager.shared.font(withFamily: family, traits: weight == .regular ? [] : .boldFontMask, weight: 5, size: size)
+            ?? NSFontManager.shared.font(withFamily: family, traits: [], weight: 5, size: size) { return font }
+        return .monospacedSystemFont(ofSize: size, weight: weight)
+    }
+
     static func baseAttributes(fontSize: CGFloat) -> [NSAttributedString.Key: Any] {
-        if let attributes, attributes.0 == fontSize { return attributes.1 }
+        let family = ReadingSettings.shared.style.codeFont
+        if let attributes, attributes.0 == fontSize, attributes.1 == family { return attributes.2 }
         let paragraph = NSMutableParagraphStyle()
         paragraph.lineHeightMultiple = 1.32
         paragraph.paragraphSpacing = 2
-        let value: [NSAttributedString.Key: Any] = [.font: NSFont.monospacedSystemFont(ofSize: fontSize, weight: .regular),
+        let value: [NSAttributedString.Key: Any] = [.font: font(fontSize),
                 .foregroundColor: text,
                 .paragraphStyle: paragraph]
-        attributes = (fontSize, value)
+        attributes = (fontSize, family, value)
         return value
     }
 
@@ -417,9 +495,9 @@ enum MarkdownHighlighter {
             storage.addAttribute(.foregroundColor, value: fence, range: full)
             return
         }
-        let bold = NSFont.monospacedSystemFont(ofSize: fontSize, weight: .bold)
-        let semibold = NSFont.monospacedSystemFont(ofSize: fontSize, weight: .semibold)
-        let italic = NSFontManager.shared.convert(NSFont.monospacedSystemFont(ofSize: fontSize, weight: .regular), toHaveTrait: .italicFontMask)
+        let bold = font(fontSize, .bold)
+        let semibold = font(fontSize, .semibold)
+        let italic = NSFontManager.shared.convert(font(fontSize), toHaveTrait: .italicFontMask)
 
         let string = (storage.string as NSString).substring(with: full)
         let local = NSRange(location: 0, length: full.length)
@@ -443,7 +521,7 @@ enum MarkdownHighlighter {
         each(linkRx) { storage.addAttribute(.foregroundColor, value: accent, range: $0) }
         each(inlineCodeRx) { storage.addAttribute(.foregroundColor, value: code, range: $0) }
         // 代码块与 front matter 最后处理，覆盖内部的其他着色
-        let plain = NSFont.monospacedSystemFont(ofSize: fontSize, weight: .regular)
+        let plain = font(fontSize)
         for range in index.codeStyles {
             if range.location >= NSMaxRange(full) { break }
             let overlap = NSIntersectionRange(range, full)

@@ -23,6 +23,7 @@ fi
 cd "$ROOT"
 [ -f Resources/AppIcon.icns ] || swift scripts/make-icon.swift Resources/AppIcon.icns
 swift build -c release --product MarkPeak
+swift build -c release --product MarkPeakQuickLook
 BIN="$(swift build -c release --show-bin-path)/MarkPeak"
 
 rm -rf "$APP"
@@ -32,10 +33,20 @@ cp Resources/Info.plist "$APP/Contents/Info.plist"
 cp Resources/AppIcon.icns "$APP/Contents/Resources/"
 cp -R Resources/web "$APP/Contents/Resources/web"
 printf 'APPL????' > "$APP/Contents/PkgInfo"
+# 访达空格预览扩展：版本号跟随主应用，网页模板直接用主应用里的那一份
+EXT="$APP/Contents/PlugIns/MarkPeakQuickLook.appex"
+mkdir -p "$EXT/Contents/MacOS"
+cp "$BIN"QuickLook "$EXT/Contents/MacOS/MarkPeakQuickLook"
+cp Resources/QuickLook/Info.plist "$EXT/Contents/Info.plist"
+for key in CFBundleShortVersionString CFBundleVersion LSMinimumSystemVersion; do
+    plutil -replace "$key" -string "$(plutil -extract "$key" raw Resources/Info.plist)" "$EXT/Contents/Info.plist"
+done
 # 去掉 SwiftPM 调试映射中的绝对路径，保留 .build 下的原始二进制。
-/usr/bin/strip -S "$APP/Contents/MacOS/MarkPeak"
+/usr/bin/strip -S "$APP/Contents/MacOS/MarkPeak" "$EXT/Contents/MacOS/MarkPeakQuickLook"
 # 固定品牌证书的公开指纹。缺少对应私钥时停止构建。
 source scripts/release.conf
+# 扩展必须在沙盒里运行，先签扩展再签应用
+codesign --force --sign "$identity" --entitlements Resources/QuickLook/QuickLook.entitlements "$EXT" >/dev/null
 codesign --force --sign "$identity" "$APP" >/dev/null
 codesign --verify --deep --strict "$APP"
 echo "已生成 $APP"

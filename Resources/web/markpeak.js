@@ -212,6 +212,59 @@
   md.block.ruler.at('reference', (state, line, ...rest) =>
     !state.src.startsWith('[^', state.bMarks[line] + state.tShift[line]) && reference(state, line, ...rest));
 
+  // ==高亮==、脚注和提示块只在预览中排版。编辑时按源码显示，写回时才不会改动原来的写法
+  md.inline.ruler.before('emphasis', 'markpeak_mark', (state, silent) => {
+    if (silent || state.env.edit || state.src.charCodeAt(state.pos) !== 0x3D) return false;
+    const found = state.scanDelims(state.pos, true);
+    if (found.length !== 2) return false;
+    const t = state.push('text', '', 0);
+    t.content = '==';
+    state.delimiters.push({ marker: 0x3D, length: 0, token: state.tokens.length - 1, end: -1, open: found.can_open, close: found.can_close });
+    state.pos += 2;
+    return true;
+  });
+  md.inline.ruler2.before('emphasis', 'markpeak_mark', (state) => {
+    const pair = (delimiters) => {
+      for (const start of delimiters) {
+        if (start.marker !== 0x3D || start.end === -1) continue;
+        for (const [index, nesting, type] of [[start.token, 1, 'mark_open'], [delimiters[start.end].token, -1, 'mark_close']]) {
+          Object.assign(state.tokens[index], { type, tag: 'mark', nesting, markup: '==', content: '' });
+        }
+        state.env.extended = true;
+      }
+    };
+    pair(state.delimiters);
+    for (const meta of state.tokens_meta) if (meta?.delimiters) pair(meta.delimiters);
+    return false;
+  });
+
+  // [^1]: 说明。后面缩进 4 格的段落也属于这条脚注，排版时统一移到文末
+  md.block.ruler.before('reference', 'markpeak_footnote', (state, startLine, endLine, silent) => {
+    if (state.env.edit || state.sCount[startLine] - state.blkIndent >= 4) return false;
+    const start = state.bMarks[startLine] + state.tShift[startLine];
+    const head = /^\[\^([^\]\s[]+)\]:[ \t]*/.exec(state.src.slice(start, state.eMarks[startLine]));
+    if (!head) return false;
+    if (silent) return true;
+    const open = state.push('markpeak_footnote_open', 'div', 1);
+    open.block = true;
+    open.attrSet('class', 'mp-footnote');
+    open.attrSet('data-mp-note', head[1].toLowerCase());
+    const { blkIndent, parentType } = state;
+    const saved = [state.bMarks[startLine], state.tShift[startLine], state.sCount[startLine]];
+    state.bMarks[startLine] = start + head[0].length;
+    state.tShift[startLine] = 0;
+    state.blkIndent += 4;
+    state.sCount[startLine] = state.blkIndent;
+    state.parentType = 'footnote';
+    state.md.block.tokenize(state, startLine, endLine);
+    [state.bMarks[startLine], state.tShift[startLine], state.sCount[startLine]] = saved;
+    state.blkIndent = blkIndent;
+    state.parentType = parentType;
+    open.map = [startLine, state.line];
+    state.push('markpeak_footnote_close', 'div', -1).block = true;
+    return true;
+  }, { alt: ['paragraph', 'reference'] });
+
   // 能安全放进段落的行内 HTML。其余标签（<div>、<title>、泛型 List<T> 等）没有闭合时
   // 会吞掉后面的段落，编辑时按源码显示，写回时原样输出
   const VOID_TAGS = new Set(['br', 'img', 'wbr', 'source', 'track']);
@@ -336,6 +389,26 @@
   const stripFrontMatter = (src) => src.replace(/^---[ \t]*\r?\n([\s\S]*?\r?\n)(?:---|\.\.\.)[ \t]*(?:\r?\n|$)/,
     (m, text) => (isYAML(text) ? '\n'.repeat((m.match(/\n/g) || []).length) : m));
 
+  // 简单的「键: 值」和列表排成表格，嵌套等复杂写法返回 null，按原文显示
+  function frontMatter(src) {
+    const text = /^---[ \t]*\r?\n([\s\S]*?)\r?\n(?:---|\.\.\.)[ \t]*(?:\r?\n|$)/.exec(src)?.[1];
+    if (!text || !isYAML(text)) return null;
+    const plain = (value) => value.trim().replace(/^(["'])(.*)\1$/, '$2');
+    const rows = [];
+    for (const line of text.split(/\r?\n/)) {
+      if (!line.trim() || line.startsWith('#')) continue;
+      const item = /^\s*-\s+(.*)$/.exec(line);
+      const pair = /^([^\s:#-][^:]*):(?:\s+(.*))?$/.exec(line);
+      const last = rows[rows.length - 1];
+      if (pair && !/^[|>]/.test(pair[2] || '')) {
+        const list = /^\[(.*)\]$/.exec((pair[2] || '').trim());
+        rows.push({ key: plain(pair[1]), open: !pair[2]?.trim(), values: list ? list[1].split(',').map(plain).filter(Boolean) : pair[2]?.trim() ? [plain(pair[2])] : [] });
+      } else if (item && last?.open && !/^[^\s"'][^"']*:\s/.test(item[1])) last.values.push(plain(item[1]));
+      else return { text, rows: null };
+    }
+    return rows.length ? { text, rows } : null;
+  }
+
   function safeDecode(value) {
     try { return decodeURIComponent(value); } catch { return value; }
   }
@@ -392,6 +465,7 @@
   let renderedBlocks = [];
   let references = {};
   let mixedHTML = false; // 含原始 HTML 的文档，预览与编辑的 DOM 不同
+  let extended = false; // 含只在预览中排版的 ==高亮==
   let highlightPending = false;
   let pendingHighlight = null;
   function sameBlock(a, b) {
@@ -453,6 +527,7 @@
     const { env, groups, renderTokens } = parsed;
     references = env.references || {};
     mixedHTML = !!env.mixedHTML;
+    extended = !!env.extended;
     // 预览时原始 HTML 块可以跨 Markdown 块闭合标签，作为一个 HTML 片段解析。
     // 编辑时每块各自解析：源码与顶层节点必须一一对应，否则写回会漏掉被吞进去的段落。
     if (blank || (mixedHTML && !edit)) {
@@ -602,12 +677,144 @@
     return scripts.get(name);
   }
 
+  const CALLOUTS = { note: '说明', tip: '提示', important: '重要', warning: '注意', caution: '警告' };
+  const CALLOUT_ALIAS = { info: 'note', abstract: 'note', summary: 'note', tldr: 'note', todo: 'note', example: 'note', quote: 'note', cite: 'note',
+    hint: 'tip', success: 'tip', check: 'tip', done: 'tip', question: 'important', help: 'important', faq: 'important',
+    attention: 'warning', danger: 'caution', error: 'caution', failure: 'caution', fail: 'caution', missing: 'caution', bug: 'caution' };
+  const make = (tag, className, ...children) => {
+    const el = document.createElement(tag);
+    if (className) el.className = className;
+    el.append(...children);
+    return el;
+  };
+
+  // 提示块、目录、脚注和文首信息：直接改预览的 DOM，切回编辑时会按源码重建
+  function decorate(root, front) {
+    let changed = false;
+    const marks = Array.from(root.querySelectorAll('span.mp-mark'));
+    for (const mark of marks) {
+      const kind = /^\[!([a-z][\w-]*)\]$/i.exec(mark.textContent)?.[1].toLowerCase();
+      const paragraph = mark.parentElement;
+      const quote = paragraph?.parentElement;
+      const type = CALLOUTS[kind] ? kind : CALLOUT_ALIAS[kind];
+      if (!type || paragraph.tagName !== 'P' || quote?.tagName !== 'BLOCKQUOTE' || quote.firstElementChild !== paragraph || mark.previousSibling) continue;
+      const title = make('p', 'mp-callout-title');
+      let node = mark.nextSibling;
+      mark.remove();
+      // 标记后面同一行的文字是自定义标题，换行之后才是正文
+      while (node) {
+        const next = node.nextSibling;
+        const end = node.nodeType === 3 ? node.data.indexOf('\n') : node.nodeName === 'BR' ? 0 : -1;
+        if (end >= 0) {
+          if (node.nodeType === 3) {
+            title.append(node.data.slice(0, end));
+            node.data = node.data.slice(end + 1);
+          } else node.remove();
+          break;
+        }
+        title.append(node);
+        node = next;
+      }
+      if (title.firstChild?.nodeType === 3) title.firstChild.data = title.firstChild.data.replace(/^[+-](?=\s|$)/, '').trimStart();
+      if (!title.textContent.trim()) title.textContent = CALLOUTS[type];
+      if (!paragraph.textContent.trim() && !paragraph.querySelector('img')) paragraph.remove();
+      quote.prepend(title);
+      quote.classList.add('mp-callout', `mp-callout-${type}`);
+      changed = true;
+    }
+    const headings = Array.from(root.querySelectorAll('h1, h2, h3, h4, h5, h6'));
+    for (const mark of marks) {
+      const paragraph = mark.parentElement;
+      if (!/^\[toc\]$/i.test(mark.textContent) || paragraph?.tagName !== 'P' || paragraph.textContent.trim() !== mark.textContent) continue;
+      const nav = make('nav', 'mp-toc');
+      if (paragraph.dataset.line) nav.dataset.line = paragraph.dataset.line;
+      const top = Math.min(...headings.map((h) => Number(h.tagName[1])));
+      const levels = [nav];
+      for (const heading of headings) {
+        if (!heading.textContent.trim()) continue;
+        const depth = Math.min(Number(heading.tagName[1]) - top + 1, levels.length);
+        levels.length = depth;
+        let list = levels[depth - 1].lastElementChild;
+        if (list?.tagName !== 'UL') levels[depth - 1].append(list = make('ul'));
+        const link = make('a', '', heading.textContent);
+        link.setAttribute('href', `#${encodeURIComponent(heading.id)}`);
+        const item = make('li', '', link);
+        list.append(item);
+        levels.push(item);
+      }
+      paragraph.replaceWith(nav);
+      changed = true;
+    }
+    const notes = new Map();
+    for (const el of root.querySelectorAll('.mp-footnote')) {
+      const label = el.dataset.mpNote;
+      notes.set(notes.has(label) ? Symbol(label) : label, { el, refs: 0, number: 0 });
+    }
+    if (notes.size) {
+      const used = [];
+      const isRef = (mark) => /^\[\^.+\]$/.test(mark.textContent) && notes.get(mark.textContent.slice(2, -1).toLowerCase());
+      // 先按正文中出现的顺序编号，再处理脚注里引用的脚注
+      for (const inNote of [false, true]) {
+        for (const mark of marks) {
+          const note = !!mark.closest('.mp-footnote') === inNote && root.contains(mark) && isRef(mark);
+          if (!note) continue;
+          if (!note.number) note.number = used.push(note);
+          const link = make('a', '', String(note.number));
+          link.id = `mp-ref-${note.number}${note.refs++ ? `-${note.refs}` : ''}`;
+          link.setAttribute('href', `#mp-note-${note.number}`);
+          mark.replaceWith(make('sup', 'mp-note-ref', link));
+        }
+      }
+      for (const note of notes.values()) if (!note.number) note.number = used.push(note);
+      const list = make('ol');
+      for (const { el, refs, number } of used) {
+        const item = make('li', '', ...el.childNodes);
+        item.id = `mp-note-${number}`;
+        for (const node of item.querySelectorAll('[data-line]')) node.removeAttribute('data-line');
+        if (refs) {
+          const back = make('a', 'mp-note-back', '↩');
+          back.setAttribute('href', `#mp-ref-${number}`);
+          const last = item.lastElementChild;
+          (last?.tagName === 'P' ? last : item).append(' ', back);
+        }
+        list.append(item);
+        el.remove();
+      }
+      root.append(make('section', 'mp-footnotes', list));
+      changed = true;
+    }
+    if (front) {
+      const box = make('div', 'mp-front');
+      if (front.rows) {
+        for (const { key, values } of front.rows) box.append(make('span', 'mp-front-key', key), make('span', 'mp-front-value', values.join('、')));
+      } else {
+        box.classList.add('mp-front-raw');
+        box.textContent = front.text;
+      }
+      root.prepend(box);
+      changed = true;
+    }
+    return changed;
+  }
+
+  function collectBlocks() {
+    blocks = Array.from($content().querySelectorAll('[data-line]'), (el) => ({ el, line: Number(el.dataset.line) }));
+    lastAnchorBlock = 0;
+    orderedBlockLines = blocks.every((b, i) => !i || b.line >= blocks[i - 1].line);
+  }
+
   let enhancing = Promise.resolve();
   async function enhancePreview() {
     const generation = ++previewGeneration;
     const stale = () => generation !== previewGeneration || editable;
     if (editable) return;
+    if (decorate($content(), blank ? null : frontMatter(markdown))) {
+      enhanced = true;
+      collectBlocks();
+    }
+    const plain = !enhanced;
     await enhance($content(), stale, () => { enhanced = true; });
+    if (!stale() && enhanced && (plain || $content().querySelector('.mp-math, .mp-diagram'))) settle();
     if (!stale() && enhanced) {
       find.index = null;
       if (find.q) runFind(find.q, true, false);
@@ -689,6 +896,7 @@
     const canReuse = !enhanced && !editedSinceRender && !observer?.takeRecords().length && baseHref === (base || '');
     stopObserving();
     baseHref = base || '';
+    anchor = shiftLine(anchor, markdown, String(src || ''));
     markdown = String(src || '');
     if (renderRevision !== revision) {
       editSequence = 0;
@@ -709,11 +917,9 @@
     resetSearchPaint();
     find.index = null;
     renderBlocks(root, text, canReuse, !!edit);
-    blocks = Array.from(root.querySelectorAll('[data-line]'), (el) => ({ el, line: Number(el.dataset.line) }));
-    lastAnchorBlock = 0;
-    orderedBlockLines = blocks.every((b, i) => !i || b.line >= blocks[i - 1].line);
+    collectBlocks();
     taskBoxes = root.querySelectorAll('.task-item input[type="checkbox"]');
-    enhanced = false;
+    enhanced = !edit && extended;
     applyMode(!!edit);
     enhancing = enhancePreview().catch(() => {});
     updateOutline();
@@ -1188,6 +1394,7 @@
     editable = edit;
     const root = $content();
     document.body.classList.toggle('mp-editing', edit);
+    updateFocus();
     if (edit) scheduleThumb();
     const hint = $hint();
     hint.textContent = edit ? '直接在这里书写…' : '空白文档 · 切换到「编辑」开始书写';
@@ -2942,6 +3149,52 @@
     requestAnimationFrame(updateToolbar);
   });
 
+  // ---------- 专注与打字机模式 ----------
+  let focusMode = false;
+  let typewriter = false;
+  let byKeyboard = false;
+  let focusBlock = null;
+  // 只淡化其他段落，用 data-mp- 属性标记当前段落，写回和复制时会忽略
+  function updateFocus() {
+    const at = editable && focusMode ? topOf(getSelection()?.anchorNode) : null;
+    const block = at?.nodeType === 1 ? at : null;
+    document.body.classList.toggle('mp-focus', !!block);
+    if (block === focusBlock) return;
+    focusBlock?.removeAttribute('data-mp-now');
+    block?.setAttribute('data-mp-now', '');
+    focusBlock = block;
+  }
+  // 键盘输入和移动光标时保持光标行在窗口中间。鼠标点击不滚动，避免点哪里都跳
+  function centerCaret() {
+    if (!editable || !typewriter || !byKeyboard) return;
+    const sel = getSelection();
+    if (!sel.rangeCount || !$content().contains(sel.focusNode)) return;
+    const range = document.createRange();
+    range.setStart(sel.focusNode, sel.focusOffset);
+    let rect = range.getBoundingClientRect();
+    if (!rect.height) rect = (sel.focusNode.nodeType === 1 ? sel.focusNode : sel.focusNode.parentElement).getBoundingClientRect();
+    const delta = rect.top + Math.min(rect.height, 60) / 2 - window.innerHeight / 2;
+    if (Math.abs(delta) > 4) window.scrollBy(0, delta);
+  }
+  document.addEventListener('keydown', () => { byKeyboard = true; }, true);
+  document.addEventListener('mousedown', () => { byKeyboard = false; }, true);
+  document.addEventListener('input', () => { byKeyboard = true; centerCaret(); });
+
+  let selectionTimer = 0;
+  let selectionSent = '';
+  document.addEventListener('selectionchange', () => {
+    updateFocus();
+    centerCaret();
+    clearTimeout(selectionTimer);
+    selectionTimer = setTimeout(() => {
+      const sel = getSelection();
+      const text = sel && !sel.isCollapsed && $content().contains(sel.anchorNode) ? sel.toString() : '';
+      if (text === selectionSent) return;
+      selectionSent = text;
+      post({ type: 'selection', text });
+    }, 150);
+  });
+
   // ---------- 带格式复制：浅色内联样式，粘贴到公众号、Notion、Word、邮件等保持排版 ----------
   const MONO = 'ui-monospace,"SF Mono",Menlo,Consolas,"Courier New",monospace';
   const BASE = 'font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Hiragino Sans GB","Microsoft YaHei","Helvetica Neue",sans-serif;font-size:15px;line-height:1.75;color:#24262D;';
@@ -2972,6 +3225,31 @@
     img: 'max-width:100%;border-radius:6px;',
     kbd: `font-family:${MONO};font-size:.8em;padding:.1em .4em;border:1px solid #DEDBD2;border-bottom-width:2px;border-radius:4px;background:#F5F3EE;`,
   };
+  // 公众号等编辑器只保留内联样式，每套主题都是在默认样式上改几个标签
+  const accented = (accent, tint, extra) => ({
+    h1: `${HEAD}color:${accent};font-size:1.7em;font-weight:700;margin:1em 0 .9em;text-align:center;`,
+    h3: `${HEAD}font-size:1.18em;font-weight:700;margin:1.5em 0 .6em;padding-left:.55em;border-left:4px solid ${accent};`,
+    h4: `color:${accent};line-height:1.35;font-size:1.06em;font-weight:700;margin:1.3em 0 .5em;`,
+    a: `color:${accent};text-decoration:none;border-bottom:1px solid ${accent};`,
+    strong: `font-weight:700;color:${accent};`,
+    mark: `background:${tint};padding:0 .2em;border-radius:3px;`,
+    blockquote: `margin:1.2em 0;padding:.7em 1em;border-left:4px solid ${accent};background:${tint};color:#3F434D;`,
+    code: `font-family:${MONO};font-size:.87em;background:${tint};color:${accent};padding:.15em .4em;border-radius:4px;`,
+    th: `border:1px solid #E1DED5;padding:7px 12px;background:${tint};font-weight:600;text-align:left;color:${accent};`,
+    ...extra,
+  });
+  const pill = (accent) => `display:table;color:#FFFFFF;background:${accent};line-height:1.4;font-size:1.25em;font-weight:700;margin:1.8em auto 1em;padding:.25em .9em;border-radius:6px;`;
+  const underline = (accent) => `${HEAD}font-size:1.35em;font-weight:700;margin:1.7em 0 .8em;padding-bottom:.35em;border-bottom:2px solid ${accent};`;
+  const COPY_THEMES = {
+    plain: {},
+    blue: accented('#2457C5', '#EEF3FE', { h2: underline('#2457C5') }),
+    green: accented('#1E7F4F', '#ECF7F0', { h2: pill('#1E7F4F') }),
+    orange: accented('#C2540A', '#FEF3E9', { h2: pill('#C2540A') }),
+    ink: accented('#16181E', '#F3F3F1', { h2: `${HEAD}font-size:1.35em;font-weight:700;margin:1.8em 0 .9em;text-align:center;letter-spacing:.06em;`,
+      strong: 'font-weight:700;color:#16181E;', p: 'margin:0 0 1.2em;letter-spacing:.02em;' }),
+  };
+  const CALLOUT_COLORS = { note: ['#2A6FC9', '#EEF4FC'], tip: ['#15803D', '#EDF8F0'], important: ['#7C3AED', '#F4EFFD'],
+    warning: ['#B45309', '#FDF5E7'], caution: ['#B91C1C', '#FCEEEE'] };
   const PRE_CODE = `font-family:${MONO};background:none;color:inherit;padding:0;font-size:inherit;border-radius:0;`;
   const HL = [
     [['hljs-keyword', 'hljs-selector-tag', 'hljs-doctag', 'hljs-template-tag'], 'color:#7C3AED;'],
@@ -2989,7 +3267,7 @@
 
   // 去掉界面元素与内部属性
   function clean(root) {
-    root.querySelectorAll('.code-copy, .code-lang').forEach((el) => el.remove());
+    root.querySelectorAll('.code-copy, .code-lang, .mp-front').forEach((el) => el.remove());
     root.querySelectorAll('mark.mp-find, .mp-raw').forEach((el) => el.replaceWith(...el.childNodes));
     // 公式只留 MathML：不依赖 KaTeX 样式，也不会把两种排版都显示出来
     root.querySelectorAll('.katex').forEach((el) => el.replaceWith(el.querySelector('math') || el.textContent));
@@ -3006,15 +3284,61 @@
     return root;
   }
 
-  function inlineStyles(root) {
+  // 图表的颜色写在自带的 <style> 里，粘贴时会被去掉，只剩黑块。把算好的样式写到每个图形上
+  const SHAPE_STYLE = ['fill', 'stroke', 'stroke-width', 'stroke-dasharray', 'opacity'];
+  const LABEL_STYLE = ['color', 'font-family', 'font-size', 'font-weight', 'line-height', 'text-align', 'white-space', 'background-color', 'display', 'margin', 'padding'];
+  function inlineDiagrams(root) {
+    const diagrams = root.querySelectorAll('svg');
+    if (!diagrams.length) return;
+    // 样式要挂到页面上才能计算
+    const stage = make('div', '', root);
+    stage.style.cssText = 'position:absolute;left:-99999px;top:0;width:720px;visibility:hidden;color-scheme:light;';
+    document.body.append(stage);
+    try {
+      for (const svg of diagrams) {
+        const values = Array.from(svg.querySelectorAll('*'), (el) => {
+          const computed = getComputedStyle(el);
+          return [el, (el instanceof SVGElement ? SHAPE_STYLE : LABEL_STYLE).map((name) => `${name}:${computed.getPropertyValue(name)};`).join('')];
+        });
+        for (const [el, css] of values) if (!/^(style|defs)$/i.test(el.tagName)) el.setAttribute('style', css);
+        svg.querySelectorAll('style').forEach((el) => el.remove());
+      }
+    } finally {
+      stage.remove();
+      root.remove();
+    }
+  }
+
+  function inlineStyles(root, theme) {
+    inlineDiagrams(root);
+    const styles = { ...STYLE, ...COPY_THEMES[theme] };
+    // 目录和脚注的页内跳转粘贴后失效，只留文字
+    root.querySelectorAll('.mp-note-back').forEach((el) => el.remove());
+    root.querySelectorAll('.mp-toc a, .mp-note-ref a').forEach((el) => el.replaceWith(...el.childNodes));
+    const special = new Map();
+    for (const el of root.querySelectorAll('.mp-callout')) {
+      const [color, tint] = CALLOUT_COLORS[/mp-callout-(\w+)/.exec(el.className)[1]];
+      special.set(el, `margin:1.2em 0;padding:.8em 1em;border-left:4px solid ${color};border-radius:4px;background:${tint};color:#24262D;`);
+      special.set(el.querySelector('.mp-callout-title'), `margin:0 0 .4em;font-weight:700;color:${color};`);
+    }
+    for (const el of root.querySelectorAll('blockquote > p:last-child')) {
+      special.set(el, `${special.get(el) ?? styles.p}margin-bottom:0;`);
+    }
+    for (const el of root.querySelectorAll('.mp-footnotes')) {
+      special.set(el, 'margin-top:2.4em;padding-top:1em;border-top:1px solid #E7E4DC;font-size:.88em;color:#5F6370;');
+    }
     root.querySelectorAll('input[type="checkbox"]').forEach((box) => {
       box.replaceWith(document.createTextNode(box.hasAttribute('checked') ? '☑ ' : '☐ '));
     });
     root.querySelectorAll('.task-list').forEach((el) => { el.style.cssText = 'list-style:none;padding-left:.2em;'; });
     root.querySelectorAll('.table-wrap, .code-block').forEach((el) => el.replaceWith(...el.childNodes));
     for (const el of root.querySelectorAll('*')) {
+      if (el.closest('svg')) {
+        el.removeAttribute('class');
+        continue;
+      }
       const tag = el.tagName.toLowerCase();
-      let css = tag === 'code' && el.parentElement && el.parentElement.tagName === 'PRE' ? PRE_CODE : (STYLE[tag] || '');
+      let css = tag === 'code' && el.parentElement && el.parentElement.tagName === 'PRE' ? PRE_CODE : (special.get(el) ?? styles[tag] ?? '');
       for (const [classes, style] of HL) {
         if (classes.some((c) => el.classList.contains(c))) { css += style; break; }
       }
@@ -3126,11 +3450,49 @@
   let anchor = -1;
   let anchorWidth = window.innerWidth;
   let anchorFrame = 0;
+  let restoredY = 0;
+  let moved = false; // 对齐阅读位置之后又滚动过
+  let positionTimer = 0;
   function restoreAnchor() {
     anchorWidth = window.innerWidth;
     scrollToLine(anchor, false);
+    restoredY = window.scrollY;
+    moved = false;
+  }
+  // 图片、公式和图表比正文晚完成排版，会把读到的位置推走。还没有滚动过时重新对齐
+  function settle() {
+    if (!editable && !moved && anchor > 0) restoreAnchor();
+  }
+  document.addEventListener('load', (event) => {
+    if (event.target instanceof HTMLImageElement && $content()?.contains(event.target)) settle();
+  }, true);
+  // 源码在阅读位置之前增删了几行，位置跟着平移
+  function shiftLine(line, before, after) {
+    if (line <= 0 || !before || before === after) return line;
+    const a = before.split('\n');
+    const b = after.split('\n');
+    const common = Math.min(a.length, b.length);
+    let head = 0;
+    while (head < common && a[head] === b[head]) head++;
+    if (line < head) return line;
+    let tail = 0;
+    while (tail < common - head && a[a.length - 1 - tail] === b[b.length - 1 - tail]) tail++;
+    const shifted = line >= a.length - tail ? line + b.length - a.length : Math.min(line, Math.max(head, b.length - tail));
+    // 前后都有改动时，找回正在读的那一行。同样的文字有多处时取最近的
+    let at = Math.min(Math.floor(line), a.length - 1);
+    while (at > 0 && !a[at].trim()) at--;
+    const offset = Math.round(shifted - line);
+    for (let step = 0; step < b.length; step++) {
+      for (const i of [at + offset - step, at + offset + step]) {
+        if (b[i] === a[at] && a[at].trim()) return line + i - at;
+      }
+    }
+    return shifted;
   }
   window.addEventListener('scroll', () => {
+    if (Math.abs(window.scrollY - restoredY) > 2) moved = true;
+    clearTimeout(positionTimer);
+    positionTimer = setTimeout(() => post({ type: 'position', line: anchorLine() }), 400);
     if (anchorFrame) return;
     anchorFrame = requestAnimationFrame(() => {
       anchorFrame = 0;
@@ -3143,8 +3505,186 @@
     if (window.innerWidth !== anchorWidth) restoreAnchor();
   });
 
+  // 排好版的正文。编辑时公式、图表和脚注显示为源码，另外渲染一份
+  async function previewRoot() {
+    if (!editable) {
+      await enhancing;
+      return $content();
+    }
+    const root = document.createElement('article');
+    root.innerHTML = blank ? '' : previewHTML(parseBlocks(stripFrontMatter(markdown), false));
+    fillRaw(root);
+    resolveURLs(root);
+    decorate(root, null);
+    await enhance(root, () => false, () => {}).catch(() => {});
+    return root;
+  }
+
+  // ---------- 离屏导出页：PDF、长图和 Word ----------
+  // 等公式、图表、字体和图片都就绪。图片最多等 10 秒，下载不到的按缺图处理
+  async function ready() {
+    await enhancing;
+    await document.fonts.ready;
+    const pending = Array.from($content().querySelectorAll('img')).filter((img) => !img.complete);
+    const loaded = Promise.all(pending.map((img) => new Promise((done) => {
+      img.addEventListener('load', done, { once: true });
+      img.addEventListener('error', done, { once: true });
+    })));
+    await Promise.race([loaded, new Promise((done) => setTimeout(done, 10000))]);
+  }
+
+  // 打印时 WebKit 会把链接的位置写进 PDF。在标题和脚注前放看不见的链接，导出后据此生成书签和页内跳转
+  function markTargets(origin) {
+    const root = $content();
+    const wanted = new Set(Array.from(root.querySelectorAll('a[href^="#"]'), (a) => anchorTarget(safeDecode(a.getAttribute('href').slice(1)))));
+    const targets = [];
+    for (const el of root.querySelectorAll('h1, h2, h3, h4, h5, h6, [id]')) {
+      const heading = /^H[1-6]$/.test(el.tagName) && el.textContent.trim();
+      if (!heading && !wanted.has(el)) continue;
+      const flag = make('a', 'mp-target', '\u200b');
+      flag.setAttribute('href', origin + targets.length);
+      targets.push({ id: el.id, level: heading ? Number(el.tagName[1]) : 0, title: heading ? el.textContent.trim().replace(/\s+/g, ' ') : '' });
+      (el.tagName === 'LI' ? el.querySelector('p') || el : el).prepend(flag);
+    }
+    // 兼容旧写法的锚点统一改成目标自己的 id
+    for (const a of root.querySelectorAll('a[href^="#"]')) {
+      const target = anchorTarget(safeDecode(a.getAttribute('href').slice(1)));
+      if (target?.id) a.setAttribute('href', `#${encodeURIComponent(target.id)}`);
+    }
+    return targets;
+  }
+
+  // 长图太高时分成几张，只在两块内容之间切开
+  const pageBreaks = () => ({ height: Math.ceil(document.documentElement.scrollHeight),
+    tops: Array.from($content().children, (el) => Math.floor(el.getBoundingClientRect().top + window.scrollY)).filter((y) => y > 0) });
+
+  // Word 的内容模型：段落、列表、表格和代码由原生代码写成 docx，公式、图表和图片记下位置后截图
+  let shots = [];
+  function wordModel() {
+    shots = [];
+    const out = [];
+    let lists = 0;
+    const shot = (el, extra) => {
+      const rect = el.getBoundingClientRect();
+      return rect.width < 1 || rect.height < 1 ? null : { shot: shots.push(el) - 1, width: rect.width, height: rect.height, ...extra };
+    };
+    const formula = (el) => {
+      const tex = el.querySelector('annotation[encoding="application/x-tex"]')?.textContent || el.textContent;
+      const box = el.querySelector('.katex-display > .katex > .katex-html') || el.querySelector('.katex-html');
+      if (!box) return { text: tex };
+      const size = parseFloat(getComputedStyle(box).fontSize);
+      const depth = Math.max(0, ...Array.from(box.querySelectorAll('.strut'), (n) => -parseFloat(n.style.verticalAlign) || 0));
+      return shot(box, { alt: tex, depth: depth * size }) || { text: tex };
+    };
+    const TAG_FORMAT = { STRONG: { b: 1 }, B: { b: 1 }, EM: { i: 1 }, I: { i: 1 }, DEL: { s: 1 }, S: { s: 1 }, STRIKE: { s: 1 },
+      U: { u: 1 }, INS: { u: 1 }, MARK: { mark: 1 }, SUP: { sup: 1 }, SUB: { sub: 1 }, CODE: { code: 1 }, KBD: { code: 1 } };
+    function runs(nodes, format = {}, into = []) {
+      for (const node of nodes) {
+        if (node.nodeType === 3) {
+          let text = node.data.replace(/\s+/g, ' ');
+          if (!into.length || into[into.length - 1].br) text = text.trimStart();
+          if (text) into.push({ text, ...format });
+          continue;
+        }
+        if (node.nodeType !== 1 || SKIP_TAGS.has(node.tagName) || node.hidden) continue;
+        if (node.classList.contains('mp-math')) into.push({ ...formula(node), ...format });
+        else if (node.classList.contains('mp-note-back')) continue;
+        else if (node.tagName === 'BR') into.push({ br: 1 });
+        else if (node.tagName === 'INPUT') into.push({ text: node.checked ? '☑ ' : '☐ ' });
+        else if (node.tagName === 'IMG') {
+          const alt = node.getAttribute('alt') || '';
+          into.push(node.naturalWidth && shot(node, { alt, src: node.src }) || { text: alt || '图片' });
+        } else if (node.tagName === 'svg' || node.tagName === 'SVG') into.push(shot(node, { alt: '' }) || { text: '' });
+        else if (node.tagName === 'A' && node.getAttribute('href')) {
+          const href = node.getAttribute('data-mp-href') || node.getAttribute('href');
+          runs(node.childNodes, { ...format, ...(href[0] === '#' ? { anchor: anchorTarget(safeDecode(href.slice(1)))?.id } : { href }) }, into);
+        } else runs(node.childNodes, { ...format, ...TAG_FORMAT[node.tagName] }, into);
+      }
+      return into;
+    }
+    // WebKit 返回 rgb() 形式的颜色
+    const colorOf = (el) => (getComputedStyle(el).color.match(/\d+/g) || []).slice(0, 3).map((n) => Number(n).toString(16).padStart(2, '0')).join('');
+    function codeLines(pre) {
+      const lines = [[]];
+      const walk = (node, color) => {
+        if (node.nodeType === 3) {
+          node.data.split('\n').forEach((part, i) => {
+            if (i) lines.push([]);
+            if (part) lines[lines.length - 1].push({ text: part, color });
+          });
+        } else for (const child of node.childNodes) walk(child, node.tagName === 'SPAN' ? colorOf(node) : color);
+      };
+      walk(pre, '');
+      if (lines.length > 1 && !lines[lines.length - 1].length) lines.pop();
+      return lines;
+    }
+    const text = (nodes, place, extra) => {
+      const content = runs(nodes);
+      while (content.length && (content[content.length - 1].br || !content[content.length - 1].text?.trim() && content[content.length - 1].text !== undefined)) content.pop();
+      if (content.length) out.push({ kind: 'text', runs: content, ...place, ...extra });
+    };
+    function walk(container, place) {
+      for (const unit of blockUnits(container)) {
+        if (!unit.el) { text(unit.inline, place); continue; }
+        const el = unit.el;
+        const tag = el.tagName;
+        if (/^H[1-6]$/.test(tag)) text(el.childNodes, place, { heading: Number(tag[1]), id: el.id });
+        else if (tag === 'P') {
+          if (el.classList.contains('mp-math-block') || (el.children.length === 1 && el.querySelector(':scope > .mp-math .katex-display') && el.textContent.trim() === el.firstElementChild.textContent.trim())) text(el.childNodes, place, { align: 'center' });
+          else if (blockUnits(el).some((u) => u.el)) walk(el, place);
+          else text(el.childNodes, place, el.classList.contains('mp-callout-title') ? { title: 1 } : { align: { center: 'center', right: 'right' }[el.style.textAlign || el.getAttribute('align')] });
+        } else if (tag === 'HR') out.push({ kind: 'rule' });
+        else if (tag === 'UL' || tag === 'OL') {
+          const list = { id: ++lists, ordered: tag === 'OL', level: place.list ? place.list.level + 1 : 0, start: Number(el.getAttribute('start') || 1),
+            plain: el.classList.contains('task-list') };
+          for (const item of el.children) {
+            const from = out.length;
+            walk(item, { ...place, list: { ...list, continued: true } });
+            const first = out[from];
+            if (first?.kind === 'text' && first.list?.id === list.id) Object.assign(first, { list: { ...list }, ...(item.id ? { id: item.id } : {}) });
+          }
+        } else if (tag === 'BLOCKQUOTE') {
+          const callout = /mp-callout-(\w+)/.exec(el.className)?.[1];
+          walk(el, { ...place, quote: (place.quote || 0) + 1, ...(callout ? { callout } : {}) });
+        } else if (tag === 'PRE') out.push({ kind: 'code', lines: codeLines(el), ...place });
+        else if (el.classList.contains('code-block')) {
+          const diagram = el.querySelector('.mp-diagram svg');
+          const image = diagram && shot(diagram, { alt: '图表' });
+          if (image) out.push({ kind: 'text', runs: [image], align: 'center', ...place });
+          else if (el.querySelector('pre')) out.push({ kind: 'code', lines: codeLines(el.querySelector('pre')), ...place });
+        } else if (tag === 'TABLE') {
+          const rows = Array.from(el.rows, (row) => Array.from(row.cells, (cell) => ({ runs: runs(cell.childNodes), header: cell.tagName === 'TH',
+            align: { center: 'center', right: 'right' }[cell.style.textAlign || cell.getAttribute('align')], span: cell.colSpan })));
+          const widths = Array.from(el.rows[0]?.cells || [], (cell) => cell.getBoundingClientRect().width);
+          if (rows.length) out.push({ kind: 'table', rows, widths });
+        } else if (el.classList.contains('mp-front')) continue;
+        else {
+          if (el.classList.contains('mp-footnotes')) out.push({ kind: 'rule' });
+          walk(el, place);
+        }
+      }
+    }
+    walk($content(), {});
+    return out;
+  }
+  // 把要截图的内容滚进视口，返回它在视口中的位置
+  function shotRect(index) {
+    const el = shots[index];
+    window.scrollTo(0, window.scrollY + el.getBoundingClientRect().top - 20);
+    const { left, top, width, height } = el.getBoundingClientRect();
+    return { left, top, width, height };
+  }
+
   window.MarkPeak = {
-    toggleOutline, refreshImages,
+    toggleOutline, refreshImages, ready, markTargets, pageBreaks, wordModel, shotRect,
+    openAt(line) { anchor = line; },
+    reveal(line) { scrollToLine(line, false); anchor = line; },
+    restyled() { restoreAnchor(); scheduleThumb(); },
+    setWriting(options) {
+      focusMode = !!options.focus;
+      typewriter = !!options.typewriter;
+      updateFocus();
+    },
     jump: id => anchorTarget(id)?.scrollIntoView(),
     syncScroll: enabled => { syncScroll = enabled; },
     undo: () => replay(true), redo: () => replay(false),
@@ -3179,27 +3719,23 @@
       const sel = window.getSelection();
       return !!(sel && !sel.isCollapsed && $content().contains(sel.anchorNode));
     },
-    richCopy(selectionOnly) {
-      const root = fragment(selectionOnly);
+    // 编辑时公式、脚注等显示为源码：没有选中内容就按预览的样子复制全文
+    async copyRich(theme) {
+      flushEdits();
+      const whole = !this.hasSelection() && (!blank || editable) ? await previewRoot() : null;
+      return this.richCopy(true, theme, whole);
+    },
+    richCopy(selectionOnly, theme, whole) {
+      const root = whole ? clean(make('div', '', ...whole.cloneNode(true).childNodes)) : fragment(selectionOnly);
       const text = plainText(root);
       // 不支持 MathML 的编辑器会把源码注释也当成正文
       root.querySelectorAll('math annotation').forEach((el) => el.remove());
-      inlineStyles(root);
+      inlineStyles(root, theme);
       return { html: `<div style='${BASE}'>${root.innerHTML}</div>`, text };
     },
     async exportPage() {
       flushEdits();
-      let root = $content();
-      if (editable) {
-        // 编辑时公式和图表显示为源码：另外渲染一份预览用于导出
-        root = document.createElement('article');
-        root.innerHTML = blank ? '' : previewHTML(parseBlocks(stripFrontMatter(markdown), false));
-        fillRaw(root);
-        resolveURLs(root);
-        await enhance(root, () => false, () => {}).catch(() => {});
-      } else {
-        await enhancing;
-      }
+      const root = await previewRoot();
       const title = root.querySelector('h1')?.textContent.trim() || '';
       const images = {};
       for (const img of root.querySelectorAll('img[data-mp-src]')) images[img.getAttribute('src')] = img.getAttribute('data-mp-src');

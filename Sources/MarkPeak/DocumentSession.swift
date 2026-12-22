@@ -1,5 +1,6 @@
 import AppKit
 import ImageIO
+import MarkPeakStyle
 import SwiftUI
 import UniformTypeIdentifiers
 import WebKit
@@ -47,6 +48,14 @@ final class DocumentSession: NSObject, ObservableObject {
         @Published var matchCase = false
         @Published var regex = false
     }
+    final class CountState: ObservableObject {
+        @Published var total = 0
+        @Published var selected = 0
+    }
+    /// 磁盘上的文稿被其他应用改写，而这里还有没保存的修改
+    @Published private(set) var hasConflict = false
+    let counter = CountState()
+    @Published private(set) var quickOpenVisible = false
     let search = SearchState()
     let toolbar = ToolbarState()
     let notice = ToastState()
@@ -120,6 +129,7 @@ final class DocumentSession: NSObject, ObservableObject {
     var fileURL: URL? {
         didSet {
             guard fileURL != oldValue else { return }
+            watchFile()
             if isLoaded, matchesRenderedSource {
                 // 内容没有变化：只更新相对地址的基准，保留光标、撤销记录和尚未写回的输入
                 webView.callAsyncJavaScript("MarkPeak.setBase(base)", arguments: ["base": baseHref],
@@ -155,12 +165,24 @@ final class DocumentSession: NSObject, ObservableObject {
     private var webComposing = false
     private static let sessions = NSHashTable<DocumentSession>.weakObjects()
     private static var pendingAnchors: [URL: String] = [:]
+    private static var pendingLines: [URL: Int] = [:]
+    private var watcher: FileWatcher?
+    /// 最近一次确认的磁盘内容，和它不同就是有未保存的修改
+    private var diskText = ""
+    private var activation: NSObjectProtocol?
+    private var positionRestored = false
+    private var countWork: Task<Void, Never>?
+    private var selection = ""
     @Published var reverseScroll = false {
         didSet { webView.evaluateJavaScript("MarkPeak.syncScroll(\(reverseScroll))") }
     }
     private func jumpIfNeeded() {
-        guard let url = fileURL?.resolvingSymlinksInPath().standardizedFileURL, isLoaded,
-              let id = Self.pendingAnchors.removeValue(forKey: url) else { return }
+        guard let url = fileURL?.resolvingSymlinksInPath().standardizedFileURL, isLoaded else { return }
+        if let line = Self.pendingLines.removeValue(forKey: url) {
+            webView.callAsyncJavaScript("MarkPeak.reveal(line)", arguments: ["line": line], in: nil, in: .page, completionHandler: nil)
+            if sourceVisible { editorScrollToLine?(Double(line)) }
+        }
+        guard let id = Self.pendingAnchors.removeValue(forKey: url) else { return }
         webView.callAsyncJavaScript("MarkPeak.jump(id)", arguments: ["id": id], in: nil, in: .page, completionHandler: nil)
     }
     func toggleOutline() { webView.evaluateJavaScript("MarkPeak.toggleOutline()") }
@@ -168,8 +190,8 @@ final class DocumentSession: NSObject, ObservableObject {
     func statistics() {
         let text = markdown
         Task {
-            let count = await Task.detached { text.filter { !$0.isWhitespace }.count }.value
-            flash("\(count) 字 · 预计阅读 \(max(1, (count + 399) / 400)) 分钟")
+            let count = await Task.detached { TextCount.words(inMarkdown: text) }.value
+            flash("\(count.formatted()) 字 · 预计阅读 \(TextCount.minutes(for: count)) 分钟")
         }
     }
     func saveImage(_ data: Data, toSource: Bool) {
@@ -201,6 +223,7 @@ final class DocumentSession: NSObject, ObservableObject {
         let config = WKWebViewConfiguration()
         config.preferences.isElementFullscreenEnabled = false
         config.defaultWebpagePreferences.allowsContentJavaScript = true
+        config.userContentController.addUserScript(WKUserScript(source: ReadingSettings.shared.style.script, injectionTime: .atDocumentStart, forMainFrameOnly: true))
         let proxy = ScriptMessageProxy()
         config.userContentController.add(proxy, name: "markpeak")
         webView = WKWebView(frame: .zero, configuration: config)
@@ -235,6 +258,8 @@ final class DocumentSession: NSObject, ObservableObject {
 
     deinit {
         if let flagsMonitor { NSEvent.removeMonitor(flagsMonitor) }
+        if let activation { NotificationCenter.default.removeObserver(activation) }
+        countWork?.cancel()
     }
 
     private func refreshCursorForModifiers(_ event: NSEvent) {
@@ -255,6 +280,7 @@ final class DocumentSession: NSObject, ObservableObject {
         self.markdown = markdown
         self.fileURL = fileURL
         scheduleRender(immediately: true)
+        scheduleCount()
     }
 
     func update(markdown: String, version: UInt64 = MarkdownDocument.nextVersion()) {
@@ -262,6 +288,7 @@ final class DocumentSession: NSObject, ObservableObject {
         sourceVersion = version
         self.markdown = markdown
         scheduleRender(immediately: false)
+        scheduleCount()
     }
 
     private func scheduleRender(immediately: Bool) {
@@ -287,8 +314,13 @@ final class DocumentSession: NSObject, ObservableObject {
         editSequence = 0
         recoveringRevision = nil
         let revision = renderRevision
-        webView.callAsyncJavaScript("return MarkPeak.render(src, base, editable, revision)",
-                                    arguments: ["src": source, "base": baseHref, "editable": mode.isEditable, "revision": revision],
+        var start: Any = NSNull()
+        if !positionRestored, let fileURL {
+            positionRestored = true
+            if ReadingSettings.shared.restoresPosition, let line = ReadingPositions.line(for: fileURL) { start = line }
+        }
+        webView.callAsyncJavaScript("if (start !== null) MarkPeak.openAt(start); return MarkPeak.render(src, base, editable, revision)",
+                                    arguments: ["src": source, "base": baseHref, "editable": mode.isEditable, "revision": revision, "start": start],
                                     in: nil, in: .page) { [weak self] result in
             guard let self, self.renderRevision == revision else { return }
             self.jumpIfNeeded()
@@ -315,6 +347,7 @@ final class DocumentSession: NSObject, ObservableObject {
         confirmPatch?(sourceVersion)
         onVersionedEdit?(source, sourceVersion)
         onEdit?(source)
+        scheduleCount()
     }
 
     private func receiveEdit(_ message: [String: Any]) {
@@ -823,6 +856,8 @@ final class DocumentSession: NSObject, ObservableObject {
     /// 左侧源码的光标移动：更新工具栏高亮
     func sourceSelectionDidChange() {
         guard sourceFocused, let editor else { return }
+        let range = editor.selectedRange()
+        select(range.length > 0 && range.length <= 1_000_000 ? (editor.string as NSString).substring(with: range) : "")
         var state = SourceFormatter.state(of: editor)
         state.canUndo = editor.undoManager?.canUndo ?? false
         state.canRedo = editor.undoManager?.canRedo ?? false
@@ -990,7 +1025,8 @@ final class DocumentSession: NSObject, ObservableObject {
         let request = UUID()
         Self.richCopyRequest = request
         let changeCount = pasteboard.changeCount
-        webView.callAsyncJavaScript("return MarkPeak.richCopy(true)", arguments: [:], in: nil, in: .page) { [weak self] result in
+        webView.callAsyncJavaScript("return await MarkPeak.copyRich(theme)", arguments: ["theme": ReadingSettings.shared.copyTheme.rawValue],
+                                    in: nil, in: .page) { [weak self] result in
             guard let self, case .success(let value) = result, let dict = value as? [String: Any],
                   let html = dict["html"] as? String, let text = dict["text"] as? String else {
                 self?.flash("复制失败")
@@ -1048,11 +1084,80 @@ final class DocumentSession: NSObject, ObservableObject {
     }
 
     func exportPDF() {
+        let options = ExportChoices()
+        export(type: .pdf, ext: "pdf", name: "PDF", accessory: PDFOptionsView(choices: options)) { [weak self] url in
+            options.pdf.save(to: .standard)
+            try await self?.writePDF(to: url, options: options.pdf)
+        }
+    }
+
+    func exportWord() {
+        export(type: UTType("org.openxmlformats.wordprocessingml.document") ?? .data, ext: "docx", name: "Word 文档") { [weak self] url in
+            try await self?.writeWord(to: url)
+        }
+    }
+
+    func exportImage() {
+        let options = ExportChoices()
+        export(type: .png, ext: "png", name: "长图", accessory: ImageOptionsView(choices: options)) { [weak self] url in
+            options.image.save(to: .standard)
+            try await self?.writeImages(to: url, options: options.image)
+        }
+    }
+
+    private func export(type: UTType, ext: String, name: String, accessory: some View = EmptyView(), write: @escaping @MainActor (URL) async throws -> Void) {
         guard isLoaded else { return }
-        askSaveURL(type: .pdf, ext: "pdf") { [weak self] url in
-            self?.writePDF(to: url) { ok in
-                self?.flash(ok ? "已导出 PDF" : "没有导出 PDF，请确认目标文件夹可以写入")
+        askSaveURL(type: type, ext: ext, accessory: accessory is EmptyView ? nil : NSHostingView(rootView: accessory)) { [weak self] url in
+            self?.flash("正在导出\(name)…", keep: true)
+            Task { @MainActor in
+                do {
+                    try await write(url)
+                    self?.flash("已导出\(name)")
+                } catch {
+                    self?.flash("没有导出\(name)")
+                    self?.presentError(error)
+                }
             }
+        }
+    }
+
+    /// 右侧刚输入、还没写回的文字也要导出
+    private func exportPage(width: CGFloat, height: CGFloat = 1200, style: ReadingStyle, dark: Bool = false) async throws -> ExportPage {
+        guard let templateURL else { throw ExportPage.Failure(message: "找不到预览模板。") }
+        if mode.isEditable, isLoaded {
+            let revision = renderRevision
+            let value = try? await webView.callAsyncJavaScript("return MarkPeak.finishVisualEdit(revision, sequence)",
+                                                               arguments: ["revision": revision, "sequence": editSequence], in: nil, contentWorld: .page)
+            applySnapshot(value ?? nil, revision: revision)
+        }
+        let page = ExportPage(templateURL: templateURL, width: width, height: height, style: style, dark: dark)
+        try await page.open(markdown, base: baseHref)
+        return page
+    }
+
+    func writePDF(to url: URL, options: PDFOptions = PDFOptions()) async throws {
+        let page = try await exportPage(width: options.paper.size.width, style: ReadingSettings.shared.style)
+        try await page.pdf(options, title: exportBaseName).write(to: url, options: .atomic)
+    }
+
+    func writeWord(to url: URL) async throws {
+        var style = ReadingStyle()
+        style.theme = .plain
+        let page = try await exportPage(width: 712, style: style)
+        try await page.word(title: exportBaseName).write(to: url, options: .atomic)
+    }
+
+    /// 太长时分成「名称-1.png」「名称-2.png」…
+    func writeImages(to url: URL, options: ImageOptions = ImageOptions()) async throws {
+        var style = ReadingSettings.shared.style
+        style.width = Double(options.width.points)
+        let page = try await exportPage(width: options.width.points, style: style, dark: options.dark)
+        try await page.call("document.documentElement.classList.add('mp-image'); await new Promise(done => setTimeout(done, 0))")
+        try await page.images(scale: options.width.scale, limit: 30_000 / options.width.scale) { image, index, count in
+            if count > 1 { flash("正在导出长图 \(index + 1) / \(count)…", keep: true) }
+            let base = url.deletingPathExtension()
+            let target = count == 1 ? url : base.deletingLastPathComponent().appendingPathComponent("\(base.lastPathComponent)-\(index + 1).png")
+            try await Task.detached(priority: .userInitiated) { try ExportPage.png(image).write(to: target, options: .atomic) }.value
         }
     }
 
@@ -1070,12 +1175,13 @@ final class DocumentSession: NSObject, ObservableObject {
             let images = dict["images"] as? [String: String] ?? [:]
             let title = (dict["title"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? self.exportBaseName
             let escapedTitle = Self.escapeHTML(title)
+            let theme = ReadingSettings.shared.style.htmlAttributes
             let cssURL = Bundle.main.url(forResource: "style", withExtension: "css", subdirectory: "web")
             Self.htmlExportQueue.async {
                 let css = cssURL.flatMap { try? String(contentsOf: $0, encoding: .utf8) } ?? ""
                 let header = """
                 <!doctype html>
-                <html lang="zh-CN">
+                <html lang="zh-CN"\(theme)>
                 <head>
                 <meta charset="utf-8">
                 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -1100,56 +1206,22 @@ final class DocumentSession: NSObject, ObservableObject {
         }
     }
 
-    /// A4 分页 PDF，打印样式强制浅色
-    func writePDF(to url: URL, completion: @escaping (Bool) -> Void) {
-        let info = makePrintInfo()
-        info.jobDisposition = .save
-        info.dictionary()[NSPrintInfo.AttributeKey.jobSavingURL] = url
-        runPrint(info: info, showPanel: false, completion: completion)
-    }
-
     func printDocument() {
         guard isLoaded else { return }
-        runPrint(info: makePrintInfo(), showPanel: true, completion: nil)
-    }
-
-    private func makePrintInfo() -> NSPrintInfo {
-        let info = (NSPrintInfo.shared.copy() as? NSPrintInfo) ?? NSPrintInfo()
-        info.paperSize = NSSize(width: 595.28, height: 841.89) // A4
-        info.topMargin = 54
-        info.bottomMargin = 54
-        info.leftMargin = 50
-        info.rightMargin = 50
-        info.horizontalPagination = .fit
-        info.verticalPagination = .automatic
-        info.isHorizontallyCentered = false
-        info.isVerticallyCentered = false
-        return info
-    }
-
-    private var printCompletion: ((Bool) -> Void)?
-
-    private func runPrint(info: NSPrintInfo, showPanel: Bool, completion: ((Bool) -> Void)?) {
-        guard let window = webView.window else { completion?(false); return }
+        guard let window = webView.window else { return }
+        let info = PDFOptions().printInfo
         let operation = webView.printOperation(with: info)
-        operation.showsPrintPanel = showPanel
-        operation.showsProgressPanel = true
         operation.jobTitle = exportBaseName
-        if let view = operation.view, view.frame.isEmpty {
-            view.frame = NSRect(x: 0, y: 0, width: info.paperSize.width, height: info.paperSize.height)
-        }
-        printCompletion = completion
-        operation.runModal(for: window, delegate: self,
-                           didRun: #selector(printOperationDidRun(_:success:contextInfo:)), contextInfo: nil)
+        if let view = operation.view, view.frame.isEmpty { view.frame = NSRect(origin: .zero, size: info.paperSize) }
+        operation.runModal(for: window, delegate: nil, didRun: nil, contextInfo: nil)
     }
 
-    @objc private func printOperationDidRun(_ operation: NSPrintOperation, success: Bool, contextInfo: UnsafeMutableRawPointer?) {
-        printCompletion?(success)
-        printCompletion = nil
-    }
-
-    private func askSaveURL(type: UTType, ext: String, then handler: @escaping (URL) -> Void) {
+    private func askSaveURL(type: UTType, ext: String, accessory: NSView? = nil, then handler: @escaping (URL) -> Void) {
         let panel = NSSavePanel()
+        if let accessory {
+            accessory.setFrameSize(accessory.fittingSize)
+            panel.accessoryView = accessory
+        }
         panel.allowedContentTypes = [type]
         panel.canCreateDirectories = true
         panel.isExtensionHidden = false
@@ -1176,10 +1248,12 @@ final class DocumentSession: NSObject, ObservableObject {
 
     // MARK: 提示
 
-    func flash(_ message: String) {
+    /// keep：一直显示到下一条提示，用于耗时的导出
+    func flash(_ message: String, keep: Bool = false) {
         toastToken += 1
         let token = toastToken
         withAnimation(.easeOut(duration: 0.18)) { toast = message }
+        guard !keep else { return }
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) { [weak self] in
             guard let self, self.toastToken == token else { return }
             withAnimation(.easeIn(duration: 0.25)) { self.toast = nil }
@@ -1191,6 +1265,10 @@ final class DocumentSession: NSObject, ObservableObject {
         switch type {
         case "scroll":
             if reverseScroll, sourceVisible, let line = dict["line"] as? Double, line.isFinite, abs(line) < 100_000_000 { editorScrollToLine?(line) }
+        case "position":
+            guard ReadingSettings.shared.restoresPosition, let fileURL, let line = (dict["line"] as? NSNumber)?.doubleValue, line.isFinite else { return }
+            ReadingPositions.save(line, for: fileURL)
+        case "selection": select(dict["text"] as? String ?? "")
         case "composition": webComposing = dict["active"] as? Bool == true
         case "imageTooLarge": flash("图片超过 25 MB")
         case "image":
@@ -1218,6 +1296,159 @@ final class DocumentSession: NSObject, ObservableObject {
             if let href = dict["href"] as? String, let url = URL(string: href) { open(url) }
         default:
             break
+        }
+    }
+
+    // MARK: 字数
+
+    private func scheduleCount() {
+        countWork?.cancel()
+        let text = markdown
+        countWork = Task { [counter] in
+            try? await Task.sleep(for: .milliseconds(250))
+            guard !Task.isCancelled else { return }
+            let count = await Task.detached(priority: .utility) { TextCount.words(inMarkdown: text) }.value
+            if !Task.isCancelled, counter.total != count { counter.total = count }
+        }
+    }
+
+    private func select(_ text: String) {
+        guard text != selection else { return }
+        selection = text
+        let count = text.isEmpty ? 0 : TextCount.words(in: text)
+        if counter.selected != count { counter.selected = count }
+    }
+
+    // MARK: 设置
+
+    static func applySettings() {
+        for session in sessions.allObjects { session.applySettings() }
+    }
+
+    private func applySettings() {
+        webView.underPageBackgroundColor = .markpeakPaper
+        guard isLoaded else { return }
+        webView.evaluateJavaScript(ReadingSettings.shared.style.script, completionHandler: nil)
+        applyWritingOptions()
+    }
+
+    private func applyWritingOptions() {
+        webView.callAsyncJavaScript("MarkPeak.setWriting(options)", arguments: ["options": ReadingSettings.shared.writingOptions],
+                                    in: nil, in: .page, completionHandler: nil)
+    }
+
+    // MARK: 外部改动
+
+    private var nsDocument: NSDocument? {
+        if let document = webView.window?.windowController?.document as? NSDocument { return document }
+        guard let path = fileURL?.resolvingSymlinksInPath().standardizedFileURL else { return nil }
+        return NSDocumentController.shared.documents.first { $0.fileURL?.resolvingSymlinksInPath().standardizedFileURL == path }
+    }
+
+    private func watchFile() {
+        hasConflict = false
+        diskText = Self.read(fileURL)
+        watcher = fileURL.map { FileWatcher($0) { [weak self] in self?.diskDidChange() } }
+        guard activation == nil else { return }
+        activation = NotificationCenter.default.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.watcher?.resume() }
+        }
+    }
+
+    /// 没有未保存的修改时直接换成磁盘上的内容，并保持阅读位置；否则交给用户选择
+    private func diskDidChange(flushed: Bool = false) {
+        guard let fileURL, let data = try? Data(contentsOf: fileURL), let disk = try? MarkdownDocument(data: data) else { return }
+        if OwnWrites.contains(data) || disk.text.utf8.elementsEqual(markdown.utf8) {
+            diskText = disk.text
+            hasConflict = false
+            // 内容相同但时间变了：同步修改时间，避免保存时误报
+            if disk.text.utf8.elementsEqual(markdown.utf8), let date = Self.modificationDate(of: fileURL) { nsDocument?.fileModificationDate = date }
+            return
+        }
+        if mode.isEditable, isLoaded, !flushed {
+            // 先收下右侧还没写回的输入，再判断有没有修改
+            let revision = renderRevision
+            webView.callAsyncJavaScript("return MarkPeak.finishVisualEdit(revision, sequence)", arguments: ["revision": revision, "sequence": editSequence],
+                                        in: nil, in: .page) { [weak self] result in
+                guard let self else { return }
+                if case .success(let value) = result { self.applySnapshot(value, revision: revision) }
+                self.diskDidChange(flushed: true)
+            }
+            return
+        }
+        // 直接比较内容。NSDocument 的已修改标记要等下一个事件才更新，会漏掉刚输入的文字
+        guard diskText.utf8.elementsEqual(markdown.utf8), editor?.hasMarkedText() != true, !webComposing else {
+            hasConflict = true
+            return
+        }
+        loadFromDisk()
+    }
+
+    private static func modificationDate(of url: URL) -> Date? {
+        (try? FileManager.default.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date
+    }
+
+    private static func read(_ url: URL?) -> String {
+        url.flatMap { try? MarkdownDocument(data: Data(contentsOf: $0)).text } ?? ""
+    }
+
+    func loadFromDisk() {
+        guard let fileURL, let document = nsDocument, let type = document.fileType else { return }
+        do {
+            try document.revert(toContentsOf: fileURL, ofType: type)
+            diskText = Self.read(fileURL)
+            hasConflict = false
+        } catch { presentError(error) }
+    }
+
+    /// 以这里的内容为准：认下磁盘上的新时间，之后照常保存
+    func keepMine() {
+        guard let fileURL, let document = nsDocument else { return }
+        if let date = Self.modificationDate(of: fileURL) { document.fileModificationDate = date }
+        diskText = Self.read(fileURL)
+        hasConflict = false
+        document.updateChangeCount(.changeDone)
+        document.autosave(withImplicitCancellability: false) { _ in }
+    }
+
+    func copyMine() {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(markdown, forType: .string)
+        flash("已拷贝这里的全文")
+    }
+
+    // MARK: 打开其他文稿
+
+    func toggleQuickOpen() {
+        if quickOpenVisible { closeQuickOpen(); return }
+        guard FolderBrowser.shared.root(for: fileURL) != nil else {
+            flash("请先保存文稿，或在「文件」菜单打开一个文件夹")
+            return
+        }
+        quickOpenVisible = true
+    }
+
+    func closeQuickOpen() {
+        quickOpenVisible = false
+        webView.window?.makeFirstResponder(sourceVisible ? editor : webView)
+    }
+
+    /// 在当前窗口旁以标签页打开，已经打开的直接切过去
+    static func open(_ url: URL, line: Int? = nil, beside window: NSWindow?) {
+        let target = url.resolvingSymlinksInPath().standardizedFileURL
+        if let line { pendingLines[target] = line }
+        NSDocumentController.shared.openDocument(withContentsOf: url, display: true) { document, already, error in
+            if let error {
+                pendingLines[target] = nil
+                if let window { NSAlert(error: error).beginSheetModal(for: window) } else { NSAlert(error: error).runModal() }
+                return
+            }
+            guard let opened = document?.windowControllers.first?.window else { return }
+            if !already, let window, opened !== window, window.tabGroup?.windows.contains(opened) != true {
+                window.addTabbedWindow(opened, ordered: .above)
+            }
+            opened.makeKeyAndOrderFront(nil)
+            sessions.allObjects.first { $0.fileURL?.resolvingSymlinksInPath().standardizedFileURL == target }?.jumpIfNeeded()
         }
     }
 
@@ -1250,6 +1481,8 @@ extension DocumentSession: WKNavigationDelegate, WKUIDelegate {
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         isLoaded = true
         lastRendered = nil
+        webView.evaluateJavaScript(ReadingSettings.shared.style.script, completionHandler: nil)
+        applyWritingOptions()
         scheduleRender(immediately: true)
         if findVisible, !sourceVisible, !findQuery.isEmpty { performFind() }
     }
@@ -1257,6 +1490,7 @@ extension DocumentSession: WKNavigationDelegate, WKUIDelegate {
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         isLoaded = false
         lastRendered = nil
+        positionRestored = false
         webView.reload()
     }
 

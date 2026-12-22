@@ -64,7 +64,9 @@ struct MarkdownDocument: FileDocument {
     }
 
     func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper {
-        try FileWrapper(regularFileWithContents: encoded())
+        let data = try encoded()
+        OwnWrites.note(data)
+        return FileWrapper(regularFileWithContents: data)
     }
 
     init(data: Data) throws {

@@ -74,6 +74,7 @@ struct StatusMenu: View {
             NSApp.activate()
             DefaultHandler.makeDefault(showResult: true)
         }
+        SettingsLink { Text("设置…") }
         Button("检查更新…") { Task { await Updater.shared.check(userInitiated: true) } }
         Divider()
         Button("关于 MarkPeak") {

@@ -17,6 +17,8 @@ struct MarkPeakApp: App {
         } label: {
             Image(nsImage: StatusMenu.icon)
         }
+
+        Settings { SettingsView() }
     }
 }
 
@@ -87,13 +89,23 @@ struct MarkPeakCommands: Commands {
         }
 
         CommandGroup(after: .saveItem) {
+            Button("打开文件夹…") { FolderBrowser.shared.chooseFolder(beside: session?.webView.window) }
+                .keyboardShortcut("o", modifiers: [.command, .control])
+            Button("快速打开…") { session?.toggleQuickOpen() }
+                .keyboardShortcut("o", modifiers: [.command, .option])
+                .disabled(session == nil)
+            Divider()
             Button("刷新本地图片") { session?.refreshImages() }.keyboardShortcut("r").disabled(session == nil)
             Divider()
             Button("导出 PDF…") { session?.exportPDF() }
                 .keyboardShortcut("e", modifiers: [.command, .shift])
                 .disabled(session == nil)
+            Button("导出 Word…") { session?.exportWord() }
+                .disabled(session == nil)
             Button("导出 HTML…") { session?.exportHTML() }
                 .keyboardShortcut("e", modifiers: [.command, .option])
+                .disabled(session == nil)
+            Button("导出长图…") { session?.exportImage() }
                 .disabled(session == nil)
         }
 
@@ -108,6 +120,7 @@ struct MarkPeakCommands: Commands {
             Button("复制为富文本") { session?.copyRich() }
                 .keyboardShortcut("c", modifiers: [.command, .shift])
                 .disabled(session == nil)
+            Menu("富文本样式") { CopyThemePicker() }
         }
 
         CommandGroup(replacing: .textEditing) {
@@ -118,6 +131,9 @@ struct MarkPeakCommands: Commands {
                     .keyboardShortcut("g")
                 Button("查找上一个") { session?.findPrevious() }
                     .keyboardShortcut("g", modifiers: [.command, .shift])
+                Divider()
+                Button("在文件夹中查找…") { FolderBrowser.shared.focusSearch() }
+                .keyboardShortcut("f", modifiers: [.command, .shift])
             }
             .disabled(session == nil)
         }
@@ -181,6 +197,8 @@ struct MarkPeakCommands: Commands {
                     .disabled(session == nil)
             }
             Divider()
+            WindowToggles()
+            Divider()
             Picker("外观", selection: Binding(
                 get: { appearance },
                 set: { AppearanceMode.set(AppearanceMode(rawValue: $0) ?? .system) })) {
@@ -209,5 +227,19 @@ struct MarkPeakCommands: Commands {
         } else {
             NSApp.sendAction(Selector(redo ? "redo:" : "undo:"), to: nil, from: nil)
         }
+    }
+}
+
+/// 「显示」菜单里的开关，状态变化时单独刷新
+private struct WindowToggles: View {
+    @ObservedObject private var browser = FolderBrowser.shared
+    @ObservedObject private var settings = ReadingSettings.shared
+
+    var body: some View {
+        Toggle("文件夹侧栏", isOn: $browser.sidebarVisible)
+            .keyboardShortcut("s", modifiers: [.command, .control])
+        Toggle("专注模式", isOn: $settings.focusMode)
+        Toggle("打字机模式", isOn: $settings.typewriterMode)
+        Toggle("字数", isOn: $settings.showsWordCount)
     }
 }

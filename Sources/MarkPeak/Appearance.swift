@@ -1,4 +1,5 @@
 import AppKit
+import MarkPeakStyle
 
 /// 应用外观：跟随系统 / 浅色 / 深色。设置全局生效，预览区通过 prefers-color-scheme 跟随。
 enum AppearanceMode: String, CaseIterable, Identifiable {
@@ -46,8 +47,13 @@ extension NSColor {
                   blue: CGFloat(hex & 0xFF) / 255, alpha: alpha)
     }
 
-    /// 与预览页 --bg 保持一致，避免加载时闪白
-    static let markpeakPaper = NSColor.dynamic(light: 0xFBFAF7, dark: 0x18191F)
-    static let markpeakEditorBackground = NSColor.dynamic(light: 0xF6F5F1, dark: 0x141519)
-    static let markpeakDivider = NSColor.dynamic(light: 0xE4E1D8, dark: 0x2A2C36)
+    /// 与预览页的主题配色保持一致，避免加载时闪白。换主题后要重新取值
+    static var markpeakPaper: NSColor { themed(\.paper) }
+    static var markpeakEditorBackground: NSColor { themed(\.editor) }
+    static var markpeakDivider: NSColor { themed(\.divider) }
+
+    private static func themed(_ color: KeyPath<ReadingTheme.Palette, UInt32>) -> NSColor {
+        let theme = ReadingSettings.theme
+        return .dynamic(light: theme.light[keyPath: color], dark: theme.dark[keyPath: color])
+    }
 }

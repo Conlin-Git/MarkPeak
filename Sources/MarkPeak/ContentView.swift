@@ -7,7 +7,10 @@ struct ContentView: View {
     let fileURL: URL?
 
     @StateObject private var session: DocumentSession
+    @ObservedObject private var settings = ReadingSettings.shared
+    @ObservedObject private var browser = FolderBrowser.shared
     @AppStorage("splitFraction") private var splitFraction = 0.5
+    @AppStorage("folderSidebarWidth") private var sidebarWidth = 230.0
     @Environment(\.colorScheme) private var colorScheme
     @State private var didAppear = false
     @State private var sourceCreated = false
@@ -19,24 +22,16 @@ struct ContentView: View {
         _session = StateObject(wrappedValue: session())
     }
     var body: some View {
-        VStack(spacing: 0) {
-            if session.mode.isEditable {
-                FormatBar(session: session, toolbar: session.toolbar)
-                Divider()
-            }
-            editorArea
+        HStack(spacing: 0) {
+            if browser.sidebarVisible { sidebar }
+            document(in: session)
         }
-        .background(Color(nsColor: .markpeakPaper))
-        .overlay(alignment: .topTrailing) {
-            if session.findVisible {
-                FindBar(session: session, search: session.search)
-                    .padding(.top, session.mode.isEditable ? 52 : 10)
-                    .padding(.trailing, 18)
-                    .transition(.move(edge: .top).combined(with: .opacity))
+        .overlay(alignment: .top) {
+            if session.quickOpenVisible, let root = browser.root(for: fileURL) {
+                QuickOpen(store: FolderStore.store(for: root), session: session) { session.closeQuickOpen() }
+                    .padding(.top, 40)
             }
         }
-        .animation(.easeOut(duration: 0.15), value: session.findVisible)
-        .overlay(alignment: .bottom) { ToastView(notice: session.notice) }
         .toolbar { toolbarContent }
         .focusedSceneObject(session)
         .onAppear {
@@ -49,6 +44,46 @@ struct ContentView: View {
         }
         .onChange(of: document.sourceVersion) { _, version in session.update(markdown: document.text, version: version) }
         .onChange(of: fileURL) { _, newValue in session.fileURL = newValue }
+    }
+
+    @ViewBuilder private var sidebar: some View {
+        Group {
+            if let root = browser.root(for: fileURL) {
+                FolderSidebar(store: FolderStore.store(for: root), browser: browser, session: session, fileURL: fileURL)
+                    .id(root)
+            } else {
+                VStack(spacing: 10) {
+                    Text("保存文稿后显示所在的文件夹").font(.system(size: 12)).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                    Button("打开文件夹…") { browser.chooseFolder(beside: session.webView.window) }
+                }.padding(16).frame(maxHeight: .infinity)
+            }
+        }
+        .frame(width: sidebarWidth)
+        .background(Color(nsColor: .markpeakEditorBackground))
+        SidebarDivider(width: $sidebarWidth)
+    }
+
+    private func document(in session: DocumentSession) -> some View {
+        VStack(spacing: 0) {
+            if session.mode.isEditable {
+                FormatBar(session: session, toolbar: session.toolbar)
+                Divider()
+            }
+            if session.hasConflict { ConflictBar(session: session) }
+            editorArea
+            if settings.showsWordCount { CountBar(counter: session.counter) }
+        }
+        .background(Color(nsColor: .markpeakPaper))
+        .overlay(alignment: .topTrailing) {
+            if session.findVisible {
+                FindBar(session: session, search: session.search)
+                    .padding(.top, session.mode.isEditable ? 52 : 10)
+                    .padding(.trailing, 18)
+                    .transition(.move(edge: .top).combined(with: .opacity))
+            }
+        }
+        .animation(.easeOut(duration: 0.15), value: session.findVisible)
+        .overlay(alignment: .bottom) { ToastView(notice: session.notice).padding(.bottom, settings.showsWordCount ? 20 : 0) }
     }
 
     private var editorArea: some View {
@@ -79,6 +114,11 @@ struct ContentView: View {
 
     @ToolbarContentBuilder
     private var toolbarContent: some ToolbarContent {
+        ToolbarItem(placement: .navigation) {
+            Button { browser.sidebarVisible.toggle() } label: { Label("文件夹侧栏", systemImage: "folder") }
+                .pointingHandCursor()
+                .help(browser.sidebarVisible ? "收起文件夹侧栏（⌃⌘S）" : "显示文件夹侧栏（⌃⌘S）")
+        }
         ToolbarItem(placement: .principal) {
             Picker("模式", selection: $session.mode) {
                 ForEach(DocumentSession.Mode.allCases) { mode in
@@ -102,20 +142,24 @@ struct ContentView: View {
             .pointingHandCursor()
             .help(colorScheme == .dark ? "切换为浅色" : "切换为深色")
 
-            Button {
-                session.copyRich()
+            Menu {
+                CopyThemePicker()
             } label: {
                 Label("复制为富文本", systemImage: "doc.on.doc")
+            } primaryAction: {
+                session.copyRich()
             }
             .pointingHandCursor()
-            .help("复制为富文本（⇧⌘C）：有选中内容时只复制选中部分")
+            .help("复制为富文本（⇧⌘C）：有选中内容时只复制选中部分。按住可选择排版样式")
 
             Menu {
                 Button("字数与阅读时间") { session.statistics() }
                 if session.sourceVisible { Toggle("预览滚动同步到源码", isOn: $session.reverseScroll) }
                 Divider()
                 Button("导出 PDF…") { session.exportPDF() }
+                Button("导出 Word…") { session.exportWord() }
                 Button("导出 HTML…") { session.exportHTML() }
+                Button("导出长图…") { session.exportImage() }
                 Divider()
                 Button("打印…") { session.printDocument() }
             } label: {
@@ -123,10 +167,76 @@ struct ContentView: View {
             }
             .pointingHandCursor()
             .accessibilityLabel("导出")
-            .help("导出 PDF、HTML 或打印")
+            .help("导出 PDF、Word、HTML、长图或打印")
         }
     }
 
+}
+
+/// 复制样式在工具栏和「编辑」菜单里共用
+struct CopyThemePicker: View {
+    @ObservedObject private var settings = ReadingSettings.shared
+    var body: some View {
+        Picker("富文本样式", selection: $settings.copyTheme) {
+            ForEach(CopyTheme.allCases) { Text($0.title).tag($0) }
+        }.pickerStyle(.inline)
+    }
+}
+
+private struct CountBar: View {
+    @ObservedObject var counter: DocumentSession.CountState
+    var body: some View {
+        HStack {
+            Spacer()
+            Text(counter.selected > 0 ? "已选 \(counter.selected.formatted()) / \(counter.total.formatted()) 字"
+                 : "\(counter.total.formatted()) 字 · 约 \(TextCount.minutes(for: counter.total)) 分钟")
+                .font(.system(size: 11).monospacedDigit())
+                .foregroundStyle(.secondary)
+        }
+        .padding(.horizontal, 14)
+        .frame(height: 22)
+    }
+}
+
+private struct ConflictBar: View {
+    @ObservedObject var session: DocumentSession
+    var body: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+            Text("这篇文稿刚被其他应用修改，这里还有没保存的修改").font(.system(size: 12.5)).lineLimit(2)
+            Spacer(minLength: 8)
+            Button("拷贝我的全文") { session.copyMine() }
+            Button("使用磁盘版本") { session.loadFromDisk() }
+            Button("保留我的修改") { session.keepMine() }
+        }
+        .controlSize(.small)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .background(Color.orange.opacity(0.14))
+    }
+}
+
+private struct SidebarDivider: View {
+    @ObservedObject private var settings = ReadingSettings.shared // 换主题后重新取色
+    @Binding var width: Double
+    @State private var start: Double?
+
+    var body: some View {
+        Rectangle()
+            .fill(Color(nsColor: .markpeakDivider))
+            .frame(width: 1)
+            .padding(.horizontal, 2)
+            .background(Color(nsColor: .markpeakEditorBackground))
+            .contentShape(Rectangle())
+            .cursor(.resizeLeftRight, held: start != nil)
+            .gesture(DragGesture(minimumDistance: 0, coordinateSpace: .global)
+                .onChanged { value in
+                    if start == nil { start = width }
+                    width = min(420, max(170, (start ?? width) + value.translation.width))
+                }
+                .onEnded { _ in start = nil })
+            .help("拖动调整侧栏宽度")
+    }
 }
 
 private struct ToastView: View {
@@ -150,6 +260,7 @@ private struct ToastView: View {
 /// 拖动区域占用自己的布局宽度：盖在编辑区 / 预览区（原生视图）上方的部分收不到鼠标事件
 private struct SplitDivider: View {
     static let width: CGFloat = 7
+    @ObservedObject private var settings = ReadingSettings.shared // 换主题后重新取色
     @Binding var fraction: Double
     let totalWidth: CGFloat
     @State private var hovering = false
@@ -334,6 +445,7 @@ private struct FindField: NSViewRepresentable {
 
 /// 编辑模式顶部的格式工具栏：不懂 Markdown 语法也能像富文本编辑器一样设置格式
 private struct FormatBar: View {
+    @ObservedObject private var settings = ReadingSettings.shared // 换主题后重新取色
     @ObservedObject var session: DocumentSession
     @ObservedObject var toolbar: DocumentSession.ToolbarState
 

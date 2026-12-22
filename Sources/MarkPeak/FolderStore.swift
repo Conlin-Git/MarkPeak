@@ -1,0 +1,303 @@
+import AppKit
+import CoreServices
+
+/// 侧栏里的一个文件夹或 Markdown 文件
+struct FolderNode: Identifiable, Equatable, Sendable {
+    let url: URL
+    let name: String
+    /// 文件为 nil
+    var children: [FolderNode]?
+    var id: String { url.path }
+}
+
+struct FolderFile: Identifiable, Equatable, Sendable {
+    let url: URL
+    /// 相对根目录的路径，用于快速打开时匹配和显示
+    let path: String
+    var id: String { url.path }
+    var name: String { url.lastPathComponent }
+    var folder: String { (path as NSString).deletingLastPathComponent }
+}
+
+enum FolderScanner {
+    static let extensions: Set<String> = ["md", "markdown", "mdown", "mkd", "mkdn"]
+    static let fileLimit = 5_000
+    static let folderLimit = 20_000
+    private static let skipped: Set<String> = ["node_modules", "bower_components", "__pycache__", "Pods", "DerivedData"]
+    /// 从个人目录往下找时不主动进入，避免无端弹出访问授权
+    private static let personal: Set<String> = ["Library", "Desktop", "Documents", "Downloads", "Movies", "Music", "Pictures", "Applications"]
+
+    struct Result: Equatable, Sendable {
+        var nodes: [FolderNode] = []
+        var files: [FolderFile] = []
+        var truncated = false
+    }
+
+    /// 逐层往下找，数量到上限时先保证浅层完整
+    static func scan(_ root: URL, home: URL = FileManager.default.homeDirectoryForCurrentUser) -> Result {
+        let root = root.standardizedFileURL
+        let homePath = home.standardizedFileURL.path
+        let keys: [URLResourceKey] = [.isDirectoryKey, .isPackageKey, .isSymbolicLinkKey]
+        var queue = [root]
+        var next = 0
+        var files: [URL] = []
+        var truncated = false
+        while next < queue.count, !Task.isCancelled {
+            let folder = queue[next]
+            next += 1
+            if next > folderLimit || files.count >= fileLimit { truncated = true; break }
+            guard let items = try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: keys, options: [.skipsHiddenFiles]) else { continue }
+            for item in items {
+                let values = try? item.resourceValues(forKeys: Set(keys))
+                if values?.isDirectory == true {
+                    let name = item.lastPathComponent
+                    guard values?.isPackage != true, values?.isSymbolicLink != true, !skipped.contains(name),
+                          !(folder.standardizedFileURL.path == homePath && personal.contains(name)) else { continue }
+                    queue.append(item)
+                } else if extensions.contains(item.pathExtension.lowercased()) {
+                    files.append(item)
+                }
+            }
+        }
+        if files.count > fileLimit { files.removeLast(files.count - fileLimit); truncated = true }
+        let depth = root.pathComponents.count
+        let entries = files.map { (url: $0, parts: Array($0.standardizedFileURL.pathComponents.dropFirst(depth))) }.filter { !$0.parts.isEmpty }
+        let nodes = tree(entries, at: root, level: 0)
+        return Result(nodes: nodes, files: flatten(nodes, prefix: ""), truncated: truncated)
+    }
+
+    private static func tree(_ entries: [(url: URL, parts: [String])], at folder: URL, level: Int) -> [FolderNode] {
+        var folders: [String: [(url: URL, parts: [String])]] = [:]
+        var result: [FolderNode] = []
+        for entry in entries {
+            if entry.parts.count == level + 1 {
+                result.append(FolderNode(url: entry.url, name: entry.parts[level], children: nil))
+            } else {
+                folders[entry.parts[level], default: []].append(entry)
+            }
+        }
+        func sorted(_ nodes: [FolderNode]) -> [FolderNode] { nodes.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending } }
+        let directories = folders.map { name, items in
+            let url = folder.appendingPathComponent(name, isDirectory: true)
+            return FolderNode(url: url, name: name, children: tree(items, at: url, level: level + 1))
+        }
+        return sorted(directories) + sorted(result)
+    }
+
+    private static func flatten(_ nodes: [FolderNode], prefix: String) -> [FolderFile] {
+        // 当前层的文件排在子文件夹前面，快速打开时先看到浅层的
+        nodes.filter { $0.children == nil }.map { FolderFile(url: $0.url, path: prefix + $0.name) }
+            + nodes.flatMap { node in node.children.map { flatten($0, prefix: prefix + node.name + "/") } ?? [] }
+    }
+}
+
+/// 一个根目录对应一份列表，同一目录的窗口和标签页共用
+@MainActor
+final class FolderStore: ObservableObject {
+    private static let stores = NSMapTable<NSString, FolderStore>.strongToWeakObjects()
+
+    static func store(for root: URL) -> FolderStore {
+        let path = root.resolvingSymlinksInPath().standardizedFileURL
+        if let store = stores.object(forKey: path.path as NSString) { return store }
+        let store = FolderStore(root: path)
+        stores.setObject(store, forKey: path.path as NSString)
+        return store
+    }
+
+    let root: URL
+    @Published private(set) var content = FolderScanner.Result()
+    @Published private(set) var loaded = false
+    @Published private(set) var expanded: Set<String> = []
+
+    private var scan: Task<Void, Never>?
+    private var watcher: FolderWatcher?
+
+    private init(root: URL) {
+        self.root = root
+        refresh()
+        watcher = FolderWatcher(root) { [weak self] in self?.refresh() }
+    }
+
+    func refresh() {
+        scan?.cancel()
+        scan = Task { [root, weak self] in
+            let result = await Task.detached(priority: .userInitiated) { FolderScanner.scan(root) }.value
+            guard !Task.isCancelled, let self else { return }
+            if self.content != result { self.content = result }
+            self.loaded = true
+        }
+    }
+
+    func toggle(_ node: FolderNode) {
+        if expanded.remove(node.id) == nil { expanded.insert(node.id) }
+    }
+
+    /// 展开到指定文件所在的位置
+    func reveal(_ file: URL) {
+        var folder = file.resolvingSymlinksInPath().standardizedFileURL.deletingLastPathComponent()
+        var paths: Set<String> = []
+        while folder.path.hasPrefix(root.path + "/") {
+            paths.insert(folder.path)
+            folder.deleteLastPathComponent()
+        }
+        if !paths.isSubset(of: expanded) { expanded.formUnion(paths) }
+    }
+
+    struct Row: Identifiable {
+        let node: FolderNode
+        let depth: Int
+        var id: String { node.id }
+    }
+
+    var rows: [Row] {
+        var result: [Row] = []
+        func add(_ nodes: [FolderNode], _ depth: Int) {
+            for node in nodes {
+                result.append(Row(node: node, depth: depth))
+                if let children = node.children, expanded.contains(node.id) { add(children, depth + 1) }
+            }
+        }
+        add(content.nodes, 0)
+        return result
+    }
+}
+
+/// 只关心增删和改名，内容改动不需要重新列目录
+private final class FolderWatcher {
+    private var stream: FSEventStreamRef?
+    private let onChange: @MainActor () -> Void
+
+    init(_ folder: URL, onChange: @escaping @MainActor () -> Void) {
+        self.onChange = onChange
+        var context = FSEventStreamContext(version: 0, info: Unmanaged.passUnretained(self).toOpaque(), retain: nil, release: nil, copyDescription: nil)
+        let callback: FSEventStreamCallback = { _, info, count, _, flags, _ in
+            guard let info else { return }
+            let changed = kFSEventStreamEventFlagItemCreated | kFSEventStreamEventFlagItemRemoved | kFSEventStreamEventFlagItemRenamed
+                | kFSEventStreamEventFlagMustScanSubDirs | kFSEventStreamEventFlagRootChanged
+            guard (0..<count).contains(where: { Int(flags[$0]) & changed != 0 }) else { return }
+            let watcher = Unmanaged<FolderWatcher>.fromOpaque(info).takeUnretainedValue()
+            MainActor.assumeIsolated { watcher.onChange() }
+        }
+        stream = FSEventStreamCreate(nil, callback, &context, [folder.path] as CFArray, FSEventStreamEventId(kFSEventStreamEventIdSinceNow), 0.8,
+                                     FSEventStreamCreateFlags(kFSEventStreamCreateFlagFileEvents | kFSEventStreamCreateFlagWatchRoot))
+        if let stream {
+            FSEventStreamSetDispatchQueue(stream, .main)
+            FSEventStreamStart(stream)
+        }
+    }
+
+    deinit {
+        if let stream {
+            FSEventStreamStop(stream)
+            FSEventStreamInvalidate(stream)
+            FSEventStreamRelease(stream)
+        }
+    }
+}
+
+/// 快速打开的模糊匹配：按顺序包含每个字符即可，连续、位于词首和文件名里的得分更高
+enum FuzzyMatch {
+    static func score(_ query: String, _ path: String) -> Int? {
+        let needle = Array(query.lowercased().filter { !$0.isWhitespace })
+        guard !needle.isEmpty else { return 0 }
+        let original = Array(path)
+        let hay = original.map { Character($0.lowercased().first.map(String.init) ?? " ") }
+        let nameStart = (hay.lastIndex(of: "/") ?? -1) + 1
+        func run(from start: Int) -> Int? {
+            var total = 0
+            var at = start
+            var previous = -2
+            for char in needle {
+                guard let found = hay[at...].firstIndex(of: char) else { return nil }
+                total += 1
+                if found == previous + 1 { total += 6 }
+                if found == 0 || "/ -_.".contains(hay[found - 1]) || (original[found].isUppercase && !original[found - 1].isUppercase) { total += 5 }
+                if found >= nameStart { total += 2 }
+                if found == nameStart { total += 6 }
+                previous = found
+                at = found + 1
+            }
+            return total * 100 - hay.count
+        }
+        // 优先只在文件名里匹配，匹配不到再用整个路径
+        return run(from: nameStart).map { $0 + 1_000 } ?? run(from: 0)
+    }
+
+    static func best(_ query: String, in files: [FolderFile], limit: Int = 50) -> [FolderFile] {
+        var scored: [(index: Int, score: Int)] = []
+        for (index, file) in files.enumerated() {
+            if let value = score(query, file.path) { scored.append((index, value)) }
+        }
+        scored.sort { $0.score == $1.score ? $0.index < $1.index : $0.score > $1.score }
+        return scored.prefix(limit).map { files[$0.index] }
+    }
+}
+
+/// 在文件夹内查找文件名和正文
+enum FolderSearch {
+    struct Line: Equatable, Sendable {
+        /// 从 0 开始的源码行
+        let number: Int
+        let text: String
+    }
+    struct Hit: Identifiable, Equatable, Sendable {
+        let file: FolderFile
+        let lines: [Line]
+        var id: String { file.id }
+    }
+    struct Result: Equatable, Sendable {
+        var hits: [Hit] = []
+        var truncated = false
+    }
+
+    static let linesPerFile = 20
+    static let totalLines = 500
+    private static let sizeLimit = 5 * 1024 * 1024
+
+    static func run(_ query: String, in files: [FolderFile]) async -> Result {
+        let query = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else { return Result() }
+        let width = max(1, (files.count + 3) / 4)
+        let parts = await withTaskGroup(of: (Int, [Hit]).self) { group in
+            for start in stride(from: 0, to: files.count, by: width) {
+                group.addTask {
+                    (start, files[start..<min(files.count, start + width)].compactMap { Task.isCancelled ? nil : hit(query, $0) })
+                }
+            }
+            var all: [(Int, [Hit])] = []
+            for await part in group { all.append(part) }
+            return all.sorted { $0.0 < $1.0 }.flatMap(\.1)
+        }
+        var result = Result()
+        var total = 0
+        for hit in parts {
+            if total >= totalLines { result.truncated = true; break }
+            total += max(1, hit.lines.count)
+            result.hits.append(hit)
+        }
+        return result
+    }
+
+    private static func hit(_ query: String, _ file: FolderFile) -> Hit? {
+        let options: String.CompareOptions = [.caseInsensitive]
+        var lines: [Line] = []
+        if let size = try? file.url.resourceValues(forKeys: [.fileSizeKey]).fileSize, size <= sizeLimit,
+           let data = try? Data(contentsOf: file.url), let text = try? MarkdownDocument(data: data).text, text.range(of: query, options: options) != nil {
+            var number = 0
+            text.enumerateLines { line, stop in
+                if let range = line.range(of: query, options: options) {
+                    lines.append(Line(number: number, text: excerpt(line, around: range)))
+                    if lines.count >= linesPerFile { stop = true }
+                }
+                number += 1
+            }
+        }
+        return lines.isEmpty && file.name.range(of: query, options: options) == nil ? nil : Hit(file: file, lines: lines)
+    }
+
+    private static func excerpt(_ line: String, around range: Range<String.Index>) -> String {
+        let start = line.index(range.lowerBound, offsetBy: -16, limitedBy: line.startIndex) ?? line.startIndex
+        let end = line.index(range.upperBound, offsetBy: 80, limitedBy: line.endIndex) ?? line.endIndex
+        return (start > line.startIndex ? "…" : "") + line[start..<end].trimmingCharacters(in: .whitespaces)
+    }
+}

@@ -131,7 +131,7 @@ final class VisualEditingTests: WebScriptTestCase {
 
     func testLeadingRuleIsNotMistakenForFrontMatter() async throws {
         try await check(#"""
-          const shown = (source) => { MarkPeak.render(source, '', false, ++revision); return root.innerText.replace(/\s+/g, ' ').trim(); };
+          const shown = (source) => { MarkPeak.render(source, '', false, ++revision); root.querySelector('.mp-front')?.remove(); return root.innerText.replace(/\s+/g, ' ').trim(); };
           expect('分割线', shown('---\n\n第一段\n\n---\n\n第二段'), '第一段 第二段');
           expect('分割线后紧跟正文', shown('---\n第一段\n\n---\n\n第二段'), '第一段 第二段');
           expect('front matter', shown('---\ntitle: 标题\ntags:\n  - a\n---\n\n正文'), '正文');
