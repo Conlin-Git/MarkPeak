@@ -120,6 +120,12 @@ final class DocumentSession: NSObject, ObservableObject {
     var fileURL: URL? {
         didSet {
             guard fileURL != oldValue else { return }
+            if isLoaded, matchesRenderedSource {
+                // 内容没有变化：只更新相对地址的基准，保留光标、撤销记录和尚未写回的输入
+                webView.callAsyncJavaScript("MarkPeak.setBase(base)", arguments: ["base": baseHref],
+                                            in: nil, in: .page, completionHandler: nil)
+                return
+            }
             lastRendered = nil
             scheduleRender(immediately: true)
         }
@@ -272,6 +278,8 @@ final class DocumentSession: NSObject, ObservableObject {
         }
     }
 
+    private var baseHref: String { fileURL?.deletingLastPathComponent().absoluteString ?? "" }
+
     private func flushRender() {
         let source = markdown
         lastRendered = sourceVersion
@@ -279,9 +287,8 @@ final class DocumentSession: NSObject, ObservableObject {
         editSequence = 0
         recoveringRevision = nil
         let revision = renderRevision
-        let base = fileURL?.deletingLastPathComponent().absoluteString ?? ""
         webView.callAsyncJavaScript("return MarkPeak.render(src, base, editable, revision)",
-                                    arguments: ["src": source, "base": base, "editable": mode.isEditable, "revision": revision],
+                                    arguments: ["src": source, "base": baseHref, "editable": mode.isEditable, "revision": revision],
                                     in: nil, in: .page) { [weak self] result in
             guard let self, self.renderRevision == revision else { return }
             self.jumpIfNeeded()
@@ -344,6 +351,29 @@ final class DocumentSession: NSObject, ObservableObject {
               let snapshot = value as? [String: Any], let sequence = snapshot["sequence"] as? Int,
               sequence > editSequence, let text = snapshot["markdown"] as? String else { return }
         applyEdit(text, sequence: sequence)
+    }
+
+    /// 写回前自检没有通过：文稿保持上一次的内容，由用户决定如何处理刚才的修改
+    private func showRejectedEdit(_ draft: String) {
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "这次修改没有写回文稿"
+        alert.informativeText = "写回前检查发现，结果会丢失没有编辑过的内容，已停止写回，文稿保持上一次的内容。\n\n"
+            + "可以先拷贝刚才修改的段落，还原后在源码面板中粘贴。"
+        alert.addButton(withTitle: "拷贝修改并还原")
+        alert.addButton(withTitle: "直接还原")
+        let handle: (NSApplication.ModalResponse) -> Void = { [weak self] response in
+            if response == .alertFirstButtonReturn {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(draft, forType: .string)
+            }
+            self?.webView.evaluateJavaScript("MarkPeak.discardEdit()")
+        }
+        if let window = webView.window {
+            alert.beginSheetModal(for: window, completionHandler: handle)
+        } else {
+            handle(alert.runModal())
+        }
     }
 
     // MARK: 模式与滚动同步
@@ -591,28 +621,70 @@ final class DocumentSession: NSObject, ObservableObject {
         return options
     }
 
+    /// 查找和全部替换共用同一份结果。正则按行匹配 ^ 和 $，跳过零长度的匹配
+    nonisolated static func matches(of query: String, in text: String, options: NSString.CompareOptions,
+                                    limit: Int = .max) -> [NSRange] {
+        let string = text as NSString
+        var found: [NSRange] = []
+        if options.contains(.regularExpression) {
+            var flags: NSRegularExpression.Options = [.anchorsMatchLines]
+            if options.contains(.caseInsensitive) { flags.insert(.caseInsensitive) }
+            guard let regex = try? NSRegularExpression(pattern: query, options: flags) else { return [] }
+            regex.enumerateMatches(in: text, range: NSRange(location: 0, length: string.length)) { match, _, stop in
+                if let range = match?.range, range.length > 0 { found.append(range) }
+                if found.count >= limit || Task.isCancelled { stop.pointee = true }
+            }
+            return found
+        }
+        var start = 0
+        while start < string.length, found.count < limit, !Task.isCancelled {
+            let range = string.range(of: query, options: options, range: NSRange(location: start, length: string.length - start))
+            if range.location == NSNotFound || range.length == 0 { break }
+            found.append(range)
+            start = NSMaxRange(range)
+        }
+        return found
+    }
+
     func replaceFound(with replacement: String, all: Bool) {
         guard sourceVisible, let editor, !editor.hasMarkedText(), !findQuery.isEmpty,
               !findSearching, editorFindRevision == editorRevision,
               editorMatches.indices.contains(editorMatchIndex) else { return }
-        let range = all ? NSRange(location: 0, length: (editor.string as NSString).length) : editorMatches[editorMatchIndex]
-        guard all else { editor.insertText(replacement, replacementRange: range); return }
+        guard all else {
+            let range = editorMatches[editorMatchIndex]
+            editor.insertText(replacement, replacementRange: range)
+            // 从替换后的文字末尾继续找，避免替换内容含有查找内容时停在原处
+            editor.setSelectedRange(NSRange(location: range.location + (replacement as NSString).length, length: 0))
+            searchEditor(reveal: true)
+            return
+        }
         let request = editorFindRequest
         let snapshot = editor.string
         let query = findQuery
         let options = searchOptions
-        let template = search.regex ? NSRegularExpression.escapedTemplate(for: replacement) : replacement
         findSearching = true
         Task {
             let value = await Task.detached(priority: .userInitiated) {
-                (snapshot as NSString).replacingOccurrences(of: query, with: template, options: options, range: range)
+                let string = snapshot as NSString
+                let result = NSMutableString()
+                var end = 0
+                for range in Self.matches(of: query, in: snapshot, options: options) {
+                    result.append(string.substring(with: NSRange(location: end, length: range.location - end)))
+                    result.append(replacement)
+                    end = NSMaxRange(range)
+                }
+                result.append(string.substring(from: end))
+                return result as String
             }.value
             // 只有当前请求可以结束搜索，过期结果不能清除下一次查询的状态。
             guard request == editorFindRequest else { return }
             findSearching = false
             guard editor === self.editor, editorFindRevision == editorRevision, query == findQuery,
                   options == searchOptions, !editor.hasMarkedText(), sourceVisible, findVisible else { return }
-            editor.insertText(value, replacementRange: range)
+            let caret = editor.selectedRange().location
+            editor.insertText(value, replacementRange: NSRange(location: 0, length: (editor.string as NSString).length))
+            editor.setSelectedRange(NSRange(location: min(caret, (value as NSString).length), length: 0))
+            editor.scrollRangeToVisible(editor.selectedRange())
         }
     }
 
@@ -643,17 +715,7 @@ final class DocumentSession: NSObject, ObservableObject {
         editorFindWork = Task.detached(priority: .userInitiated) { [weak self, snapshot = editor.string] in
             if debounced { try? await Task.sleep(for: .milliseconds(150)) }
             guard !Task.isCancelled else { return }
-            let string = snapshot as NSString
-            var matches: [NSRange] = []
-            let length = string.length
-            var start = 0
-            while start < length, matches.count <= Self.findDisplayLimit, !Task.isCancelled {
-                let range = NSRange(location: start, length: length - start)
-                let found = string.range(of: query, options: options, range: range)
-                if found.location == NSNotFound || found.length == 0 { break }
-                matches.append(found)
-                start = NSMaxRange(found)
-            }
+            let matches = Self.matches(of: query, in: snapshot, options: options, limit: Self.findDisplayLimit + 1)
             guard !Task.isCancelled else { return }
             await self?.applyEditorFind(matches, request: request, editorID: editorID, revision: revision, reveal: reveal)
         }
@@ -765,6 +827,17 @@ final class DocumentSession: NSObject, ObservableObject {
         state.canUndo = editor.undoManager?.canUndo ?? false
         state.canRedo = editor.undoManager?.canRedo ?? false
         if state != formatState { formatState = state }
+    }
+
+    /// 菜单里的撤销 / 重做：正文和源码走各自的记录，查找框等输入框仍由系统处理
+    func undoFromMenu(redo: Bool) {
+        let responder = webView.window?.firstResponder
+        let otherWindow = NSApp.keyWindow.map { $0 !== webView.window } ?? false // 链接、代码语言等弹窗里的输入框
+        if mode.isEditable, !otherWindow, responder === editor || !(responder is NSTextView) {
+            if redo { redoEdit() } else { undoEdit() }
+        } else {
+            NSApp.sendAction(Selector(redo ? "redo:" : "undo:"), to: nil, from: nil)
+        }
     }
 
     // 可视编辑区按 Markdown 补丁撤销，左侧源码使用独立撤销管理器。
@@ -978,14 +1051,14 @@ final class DocumentSession: NSObject, ObservableObject {
         guard isLoaded else { return }
         askSaveURL(type: .pdf, ext: "pdf") { [weak self] url in
             self?.writePDF(to: url) { ok in
-                if ok { self?.flash("已导出 PDF") }
+                self?.flash(ok ? "已导出 PDF" : "没有导出 PDF，请确认目标文件夹可以写入")
             }
         }
     }
 
     /// 生成自包含的 HTML：内联样式表，本地图片转 data URI；深浅色跟随阅读者系统
     func writeHTML(to url: URL, completion: @escaping (Error?) -> Void) {
-        webView.callAsyncJavaScript("return {body: MarkPeak.exportBody(), title: MarkPeak.title()}", arguments: [:],
+        webView.callAsyncJavaScript("return await MarkPeak.exportPage()", arguments: [:],
                                     in: nil, in: .page) { [weak self] result in
             guard let self else { return }
             let dict: [String: Any]
@@ -994,6 +1067,7 @@ final class DocumentSession: NSObject, ObservableObject {
             case .failure(let error): completion(error); return
             }
             let body = dict["body"] as? String ?? ""
+            let images = dict["images"] as? [String: String] ?? [:]
             let title = (dict["title"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? self.exportBaseName
             let escapedTitle = Self.escapeHTML(title)
             let cssURL = Bundle.main.url(forResource: "style", withExtension: "css", subdirectory: "web")
@@ -1017,7 +1091,7 @@ final class DocumentSession: NSObject, ObservableObject {
                 """
                 let footer = "\n</article>\n</body>\n</html>\n"
                 do {
-                    try ImageEmbedder.writePage(header: header, body: body, footer: footer, to: url)
+                    try ImageEmbedder.writePage(header: header, body: body, footer: footer, originals: images, to: url)
                     DispatchQueue.main.async { completion(nil) }
                 } catch {
                     DispatchQueue.main.async { completion(error) }
@@ -1129,6 +1203,8 @@ final class DocumentSession: NSObject, ObservableObject {
             NSPasteboard.general.setString(text, forType: .string)
         case "edited":
             receiveEdit(dict)
+        case "editRejected":
+            showRejectedEdit(dict["draft"] as? String ?? "")
         case "findChanged":
             applyFindInfo(dict)
         case "formatState":
@@ -1185,12 +1261,10 @@ extension DocumentSession: WKNavigationDelegate, WKUIDelegate {
     }
 
     private func open(_ url: URL) {
-        let markdownExtensions: Set<String> = ["md", "markdown", "mdown", "mkd", "mkdn"]
-        if url.isFileURL && !FileManager.default.fileExists(atPath: url.path) {
+        switch LinkPolicy.action(for: url) {
+        case .missing:
             flash("找不到文件：" + url.lastPathComponent)
-            return
-        }
-        if url.isFileURL, markdownExtensions.contains(url.pathExtension.lowercased()) {
+        case .markdown:
             var components = URLComponents(url: url, resolvingAgainstBaseURL: false)
             components?.fragment = nil
             let target = (components?.url ?? url).resolvingSymlinksInPath().standardizedFileURL
@@ -1199,8 +1273,31 @@ extension DocumentSession: WKNavigationDelegate, WKUIDelegate {
                 if error != nil { Self.pendingAnchors[target] = nil; return }
                 Self.sessions.allObjects.first { $0.fileURL?.resolvingSymlinksInPath().standardizedFileURL == target }?.jumpIfNeeded()
             }
-        } else {
+        case .open:
             NSWorkspace.shared.open(url)
+        case .reveal:
+            NSWorkspace.shared.activateFileViewerSelecting([url.resolvingSymlinksInPath()])
+            flash("为安全起见，已在访达中显示：" + url.lastPathComponent)
+        case .confirm:
+            confirmOpening(url)
+        }
+    }
+
+    /// 文稿里的链接可能来自他人，其他协议会直接启动对应的应用，先给用户看完整地址
+    private func confirmOpening(_ url: URL) {
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "用其他应用打开这个链接？"
+        alert.informativeText = url.absoluteString
+        alert.addButton(withTitle: "取消")
+        alert.addButton(withTitle: "打开")
+        let handle: (NSApplication.ModalResponse) -> Void = { response in
+            if response == .alertSecondButtonReturn { NSWorkspace.shared.open(url) }
+        }
+        if let window = webView.window {
+            alert.beginSheetModal(for: window, completionHandler: handle)
+        } else {
+            handle(alert.runModal())
         }
     }
 }

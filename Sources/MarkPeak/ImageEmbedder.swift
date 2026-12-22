@@ -1,4 +1,5 @@
 import Foundation
+import ImageIO
 import UniformTypeIdentifiers
 
 /// 复制和导出共用同一套 URL 替换规则。文件导出直接写入各段，不在内存组装含所有图片的 HTML。
@@ -25,10 +26,11 @@ enum ImageEmbedder {
         return data
     }
 
-    static func writePage(header: String, body: String, footer: String, to url: URL) throws {
+    /// originals：图片绝对地址对应的原始写法。无法内嵌的图片写回原地址，不带出本机路径
+    static func writePage(header: String, body: String, footer: String, originals: [String: String] = [:], to url: URL) throws {
         try writeAtomically(to: url) { file in
             try file.write(contentsOf: Data(header.utf8))
-            try writeEmbeddedHTML(body, write: { try file.write(contentsOf: $0) }, position: { try file.offset() },
+            try writeEmbeddedHTML(body, originals: originals, write: { try file.write(contentsOf: $0) }, position: { try file.offset() },
                                   rewind: { offset in
                                       try file.truncate(atOffset: offset)
                                       try file.seek(toOffset: offset)
@@ -63,7 +65,7 @@ enum ImageEmbedder {
     }
 
     /// 重复引用直接复用已经输出的 URI 字节。导出只记录位置，图片本身不会留在内存里。
-    private static func writeEmbeddedHTML(_ html: String, write: (Data) throws -> Void,
+    private static func writeEmbeddedHTML(_ html: String, originals: [String: String] = [:], write: (Data) throws -> Void,
                                           position: () throws -> UInt64,
                                           rewind: (UInt64) throws -> Void,
                                           copy: (Range<UInt64>) throws -> Void) rethrows {
@@ -79,6 +81,9 @@ enum ImageEmbedder {
         for match in matches {
             let range = match.range(at: 3)
             let raw = ns.substring(with: range)
+            let original = originals[raw.replacingOccurrences(of: "&amp;", with: "&")].map {
+                $0.replacingOccurrences(of: "&", with: "&amp;").replacingOccurrences(of: "\"", with: "&quot;")
+            } ?? raw
             try autoreleasepool {
                 if let previous = locations[raw] {
                     try writePrefix(upTo: range.location)
@@ -93,10 +98,12 @@ enum ImageEmbedder {
                     } else {
                         // 文件可能在读取期间变动。撤销残缺的 URI，保留原链接。
                         try rewind(start)
-                        try write(Data(raw.utf8))
+                        try write(Data(original.utf8))
                     }
                 } else {
-                    return
+                    guard original != raw else { return }
+                    try writePrefix(upTo: range.location)
+                    try write(Data(original.utf8))
                 }
                 cursor = NSMaxRange(range)
             }
@@ -130,9 +137,20 @@ enum ImageEmbedder {
         guard let url = URL(string: unescaped), url.isFileURL,
               let values = try? url.resolvingSymlinksInPath().resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
               values.isRegularFile == true, let size = values.fileSize, size <= maxBytes,
+              let type = imageType(of: url),
               let file = try? FileHandle(forReadingFrom: url) else { return nil }
-        let mime = UTType(filenameExtension: url.pathExtension)?.preferredMIMEType ?? "application/octet-stream"
-        return (file, size, mime)
+        return (file, size, type.preferredMIMEType ?? "application/octet-stream")
+    }
+
+    /// 只内嵌图片。文稿里的 <img> 可以指向任何本地文件，导出后再分享会带出文件内容。
+    /// 扩展名按符号链接最终指向的文件判断，扩展名看不出时由 ImageIO 识别内容。
+    private static func imageType(of url: URL) -> UTType? {
+        let target = url.resolvingSymlinksInPath()
+        if let type = UTType(filenameExtension: target.pathExtension), type.conforms(to: .image) { return type }
+        guard let image = CGImageSourceCreateWithURL(target as CFURL, nil), CGImageSourceGetCount(image) > 0,
+              let identifier = CGImageSourceGetType(image) as String?,
+              let type = UTType(identifier), type.conforms(to: .image) else { return nil }
+        return type
     }
 
     private static func writeBase64(_ file: FileHandle, size: Int, write: (Data) throws -> Void) rethrows -> Bool {

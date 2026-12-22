@@ -33,6 +33,8 @@ struct MarkdownDocument: FileDocument {
     private struct Format {
         let encoding: String.Encoding
         var bom = Data()
+        /// 全文统一使用 CRLF 的文件：编辑时用 LF，保存时还原。混用换行符的文件保持原样
+        var crlf = false
 
         func bytes(for text: String) throws -> Data {
             guard let bytes = text.data(using: encoding) else {
@@ -72,17 +74,17 @@ struct MarkdownDocument: FileDocument {
             format = marked
             let payload = data.dropFirst(marked.bom.count)
             if let decoded = Self.losslessText(payload, format: marked) {
-                text = decoded
+                (text, format.crlf) = Self.unifiedLineBreaks(decoded)
                 return
             }
         } else if !data.contains(0) {
             if let decoded = Self.losslessText(data, format: format) {
-                text = decoded
+                (text, format.crlf) = Self.unifiedLineBreaks(decoded)
                 return
             }
             if let decoded = Self.losslessText(data, format: Self.gb18030) {
                 format = Self.gb18030
-                text = decoded
+                (text, format.crlf) = Self.unifiedLineBreaks(decoded)
                 return
             }
         }
@@ -90,7 +92,41 @@ struct MarkdownDocument: FileDocument {
     }
 
     func encoded() throws -> Data {
-        try format.bom + format.bytes(for: text)
+        try format.bom + format.bytes(for: format.crlf ? Self.restoredLineBreaks(text) : text)
+    }
+
+    /// 逐字节处理：Swift 把 \r\n 当作一个字符，按字符查找会漏掉与组合符号相邻的换行
+    private static func unifiedLineBreaks(_ text: String) -> (String, Bool) {
+        var output: [UInt8] = []
+        output.reserveCapacity(text.utf8.count)
+        var previous: UInt8 = 0
+        var found = false
+        for byte in text.utf8 {
+            // 出现单独的 CR 或 LF 就是混用，不做转换
+            if (byte == 10) != (previous == 13) { return (text, false) }
+            if byte == 10 {
+                output[output.count - 1] = 10
+                found = true
+            } else {
+                output.append(byte)
+            }
+            previous = byte
+        }
+        guard found, previous != 13 else { return (text, false) }
+        return (String(decoding: output, as: UTF8.self), true)
+    }
+
+    private static func restoredLineBreaks(_ text: String) -> String {
+        var output: [UInt8] = []
+        output.reserveCapacity(text.utf8.count + text.utf8.count / 32)
+        var previous: UInt8 = 0
+        for byte in text.utf8 {
+            // 粘贴进来的内容可能本来就带 CRLF
+            if byte == 10, previous != 13 { output.append(13) }
+            output.append(byte)
+            previous = byte
+        }
+        return String(decoding: output, as: UTF8.self)
     }
 
     private static func losslessText(_ data: Data, format: Format) -> String? {

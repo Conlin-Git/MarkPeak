@@ -151,6 +151,11 @@ body {
 .markpeak .code-copy:hover { color: var(--fg); border-color: var(--muted); }
 .markpeak .code-block:hover .code-lang { opacity: 0; }
 
+/* 图表使用浅色配色，深色外观下垫一层浅底，线条和文字才看得清 */
+@media screen and (prefers-color-scheme: dark) {
+  .markpeak .mp-diagram { background: #FBFAF7; border-radius: 10px; padding: 12px; }
+}
+
 .markpeak .table-wrap { overflow-x: auto; margin: 0 0 1.35em; }
 .markpeak table { border-collapse: collapse; font-size: .94em; min-width: 50%; }
 .markpeak th, .markpeak td { border: 1px solid var(--border); padding: 8px 14px; text-align: left; vertical-align: top; }
@@ -178,6 +183,7 @@ body {
 .mp-editing .markpeak .code-block:hover .code-lang { opacity: 1; color: var(--accent); }
 .mp-editing .markpeak .task-item input { cursor: pointer; }
 .mp-editing .markpeak .mp-raw { outline: 1px dashed var(--border); outline-offset: 4px; border-radius: 4px; }
+.mp-editing .markpeak .mp-src { color: var(--muted); }
 .mp-editing .markpeak a { cursor: text; }
 .mp-editing.mp-meta .markpeak a[href] { cursor: pointer; }
 

@@ -122,6 +122,13 @@ struct MarkPeakCommands: Commands {
             .disabled(session == nil)
         }
 
+        CommandGroup(replacing: .undoRedo) {
+            Button("撤销") { performUndo(redo: false) }
+                .keyboardShortcut("z")
+            Button("重做") { performUndo(redo: true) }
+                .keyboardShortcut("z", modifiers: [.command, .shift])
+        }
+
         CommandMenu("格式") {
             let enabled = session?.mode.isEditable == true
             Group {
@@ -192,6 +199,15 @@ struct MarkPeakCommands: Commands {
                 .keyboardShortcut("0")
                 .disabled(session == nil)
             Divider()
+        }
+    }
+
+    /// 与 ⌘Z 使用同一份撤销记录，否则菜单无法撤销直接改动页面的列表、表格等操作
+    private func performUndo(redo: Bool) {
+        if let session {
+            session.undoFromMenu(redo: redo)
+        } else {
+            NSApp.sendAction(Selector(redo ? "redo:" : "undo:"), to: nil, from: nil)
         }
     }
 }

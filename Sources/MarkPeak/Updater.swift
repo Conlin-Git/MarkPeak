@@ -9,6 +9,8 @@ final class Updater {
     let schedule = UpdateSchedule(prefix: "MarkPeak")
     private var checking = false
     private var installing = false
+    /// 等待应用退出后替换文件的脚本
+    private var relauncher: Process?
 
     var repository: String {
         Bundle.main.object(forInfoDictionaryKey: "MarkPeakUpdateRepository") as? String ?? "Conlin-Git/MarkPeak"
@@ -26,7 +28,7 @@ final class Updater {
 
     func check(userInitiated: Bool) async {
         guard !UpdateSchedule.hosted, !checking else { return }
-        guard !installing else {
+        guard !installing, relauncher == nil else {
             if !userInitiated { schedule.reschedule(minimum: 60) }
             return
         }
@@ -108,12 +110,14 @@ final class Updater {
     private func install(_ archive: URL, version: String, page: URL) async {
         let progress = ProgressPanel(title: "正在下载 MarkPeak \(version)…")
         progress.show()
+        let work = FileManager.default.temporaryDirectory.appendingPathComponent("MarkPeakUpdate-\(UUID().uuidString)", isDirectory: true)
         do {
-            let newApp = try await download(archive, expectedVersion: version)
+            let newApp = try await download(archive, to: work, expectedVersion: version)
             progress.close()
-            try relaunch(replacingWith: newApp)
+            try relaunch(replacingWith: newApp, work: work)
         } catch {
             progress.close()
+            try? FileManager.default.removeItem(at: work)
             let alert = NSAlert()
             alert.messageText = "更新失败"
             alert.informativeText = error.localizedDescription
@@ -124,8 +128,7 @@ final class Updater {
     }
 
     /// 下载并解压，校验包标识、版本与签名完整性，返回解压出的 MarkPeak.app。
-    private func download(_ url: URL, expectedVersion: String) async throws -> URL {
-        let work = FileManager.default.temporaryDirectory.appendingPathComponent("MarkPeakUpdate-\(UUID().uuidString)", isDirectory: true)
+    private func download(_ url: URL, to work: URL, expectedVersion: String) async throws -> URL {
         try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
         var request = URLRequest(url: url, timeoutInterval: 120)
         request.setValue("MarkPeak/\(currentVersion)", forHTTPHeaderField: "User-Agent")
@@ -157,20 +160,39 @@ final class Updater {
     }
 
     /// 退出后由脚本原位替换应用并重新打开；替换失败时恢复旧版本。
-    private func relaunch(replacingWith newApp: URL) throws {
+    private func relaunch(replacingWith newApp: URL, work: URL) throws {
         let target = Bundle.main.bundleURL
         let parent = target.deletingLastPathComponent()
         guard FileManager.default.isWritableFile(atPath: parent.path) else {
             throw UpdateError("没有权限替换 \(target.path)。")
         }
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/bash")
+        process.arguments = ["-c", Self.relaunchScript(pid: ProcessInfo.processInfo.processIdentifier, target: target, newApp: newApp, work: work)]
+        // 正常更新时应用已经退出，收不到这个回调。用户取消退出，或一直停在保存提示时，脚本等待超时后回到这里
+        process.terminationHandler = { _ in
+            DispatchQueue.main.async { Updater.shared.relaunchDidNotHappen(work: work) }
+        }
+        try process.run()
+        relauncher = process
+        NSApp.terminate(nil)
+    }
+
+    private func relaunchDidNotHappen(work: URL) {
+        relauncher = nil
+        try? FileManager.default.removeItem(at: work)
+        alert("更新没有完成", "MarkPeak 没有退出，已保留当前版本 \(currentVersion)。处理好未保存的文稿后，可以重新检查更新。")
+    }
+
+    nonisolated static func relaunchScript(pid: Int32, target: URL, newApp: URL, work: URL, attempts: Int = 300) -> String {
         func quote(_ text: String) -> String { "'" + text.replacingOccurrences(of: "'", with: "'\\''") + "'" }
         let backup = target.path + ".old"
         let lsregister = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
-        let script = """
+        return """
         attempts=0
-        while kill -0 \(ProcessInfo.processInfo.processIdentifier) 2>/dev/null; do
+        while kill -0 \(pid) 2>/dev/null; do
             attempts=$((attempts+1))
-            if [ "$attempts" -ge 300 ]; then exit 1; fi
+            if [ "$attempts" -ge \(attempts) ]; then rm -rf \(quote(work.path)); exit 1; fi
             sleep 0.2
         done
         rm -rf \(quote(backup))
@@ -182,13 +204,8 @@ final class Updater {
         xattr -dr com.apple.quarantine \(quote(target.path)) 2>/dev/null
         \(lsregister) -f \(quote(target.path))
         open \(quote(target.path))
-        rm -rf \(quote(newApp.deletingLastPathComponent().deletingLastPathComponent().path))
+        rm -rf \(quote(work.path))
         """
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/bin/bash")
-        process.arguments = ["-c", script]
-        try process.run()
-        NSApp.terminate(nil)
     }
 
     nonisolated private static func run(_ tool: String, _ arguments: [String]) throws {

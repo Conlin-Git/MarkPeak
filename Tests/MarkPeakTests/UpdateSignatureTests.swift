@@ -1,3 +1,4 @@
+import AppKit
 import CryptoKit
 import XCTest
 @testable import MarkPeak
@@ -39,6 +40,41 @@ final class UpdateSignatureTests: XCTestCase {
         let incomplete = try feed([hosted, hosted + ".sig", archive])
         XCTAssertEqual(try ReleaseInfo.decode(complete).archive?.name, archive)
         XCTAssertNil(try ReleaseInfo.decode(incomplete).archive)
+    }
+
+    func testRelaunchTimeoutKeepsInstalledAppAndCleansUp() throws {
+        let manager = FileManager.default
+        let directory = manager.temporaryDirectory.appendingPathComponent("更新 '\(UUID().uuidString)")
+        defer { try? manager.removeItem(at: directory) }
+        let target = directory.appendingPathComponent("MarkPeak.app")
+        let work = directory.appendingPathComponent("work")
+        let newApp = work.appendingPathComponent("unpacked/MarkPeak.app")
+        for url in [target, newApp] { try manager.createDirectory(at: url, withIntermediateDirectories: true) }
+        try Data("旧版".utf8).write(to: target.appendingPathComponent("version"))
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/bash")
+        // 当前进程不会退出，等同于用户一直停在保存提示
+        process.arguments = ["-c", Updater.relaunchScript(pid: ProcessInfo.processInfo.processIdentifier, target: target,
+                                                          newApp: newApp, work: work, attempts: 2)]
+        try process.run()
+        process.waitUntilExit()
+        XCTAssertEqual(process.terminationStatus, 1)
+        XCTAssertEqual(try Data(contentsOf: target.appendingPathComponent("version")), Data("旧版".utf8))
+        XCTAssertFalse(manager.fileExists(atPath: work.path))
+        XCTAssertFalse(manager.fileExists(atPath: target.path + ".old"))
+    }
+
+    @MainActor func testLoginItemStateFollowsSystemSettings() {
+        _ = NSApplication.shared
+        var system = true
+        let item = LaunchAtLogin(status: { system })
+        XCTAssertTrue(item.isEnabled)
+        system = false
+        NotificationCenter.default.post(name: NSMenu.didBeginTrackingNotification, object: nil)
+        XCTAssertFalse(item.isEnabled)
+        system = true
+        NotificationCenter.default.post(name: NSApplication.didBecomeActiveNotification, object: nil)
+        XCTAssertTrue(item.isEnabled)
     }
 
     func testOnlyAuthenticArchiveIsAccepted() throws {

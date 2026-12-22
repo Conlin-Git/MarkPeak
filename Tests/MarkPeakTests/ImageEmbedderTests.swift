@@ -55,6 +55,34 @@ final class ImageEmbedderTests: XCTestCase {
         }
     }
 
+    func testOnlyImagesAreEmbedded() throws {
+        try inDirectory { directory in
+            let png = try XCTUnwrap(Data(base64Encoded:
+                "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR4nGNgAAIAAAUAAXpeqz8AAAAASUVORK5CYII="))
+            func file(_ name: String, _ data: Data) throws -> URL {
+                let url = directory.appendingPathComponent(name)
+                try data.write(to: url)
+                return url
+            }
+            let secret = try file("id_rsa", Data("PRIVATE".utf8))
+            let config = try file("config.json", Data("{}".utf8))
+            // 图片扩展名的符号链接指向非图片文件
+            let disguised = directory.appendingPathComponent("logo.png")
+            try FileManager.default.createSymbolicLink(at: disguised, withDestinationURL: secret)
+            for url in [secret, config, disguised] {
+                let html = "<img src=\"\(url.absoluteString)\">"
+                XCTAssertEqual(ImageEmbedder.clipboardHTML(html), Data(html.utf8), url.lastPathComponent)
+            }
+            // 没有扩展名但内容确实是图片，仍然内嵌
+            let plain = try file("cover", png)
+            XCTAssertEqual(ImageEmbedder.clipboardHTML("<img src=\"\(plain.absoluteString)\">"),
+                           Data("<img src=\"data:image/png;base64,\(png.base64EncodedString())\">".utf8))
+            let svg = try file("a.svg", Data("<svg xmlns='http://www.w3.org/2000/svg'/>".utf8))
+            XCTAssertTrue(String(decoding: ImageEmbedder.clipboardHTML("<img src=\"\(svg.absoluteString)\">"), as: UTF8.self)
+                .contains("data:image/svg+xml;base64,"))
+        }
+    }
+
     func testPartialWriteLeavesExistingFileIntactAndRemovesTemporaryFile() throws {
         try inDirectory { directory in
             let url = directory.appendingPathComponent("keep.html")

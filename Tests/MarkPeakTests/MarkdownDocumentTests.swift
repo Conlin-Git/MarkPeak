@@ -25,6 +25,24 @@ final class MarkdownDocumentTests: XCTestCase {
         }
     }
 
+    func testWindowsLineBreaksAreUnifiedAndRestored() throws {
+        let original = "# 标题\r\n\u{0301}正文 😀\r\n\r\n结尾\r\n"
+        for (bom, encoding) in [([UInt8](), String.Encoding.utf8), ([0xff, 0xfe], .utf16LittleEndian)] {
+            let input = Data(bom) + (try XCTUnwrap(original.data(using: encoding)))
+            var document = try MarkdownDocument(data: input)
+            XCTAssertFalse(document.text.utf8.contains(13))
+            XCTAssertEqual(try document.encoded(), input)
+            // 编辑时新增的 LF 和粘贴进来的 CRLF 都按原文件的换行保存
+            document.text += "新行\n粘贴\r\n"
+            XCTAssertEqual(try document.encoded(), Data(bom) + (try XCTUnwrap((original + "新行\r\n粘贴\r\n").data(using: encoding))))
+        }
+        for mixed in ["a\r\nb\nc\r\n", "a\rb\r\n", "a\r\nb\r", "a\nb\n", "没有换行"] {
+            let document = try MarkdownDocument(data: Data(mixed.utf8))
+            XCTAssertTrue(document.text.utf8.elementsEqual(mixed.utf8), mixed.debugDescription)
+            XCTAssertEqual(try document.encoded(), Data(mixed.utf8))
+        }
+    }
+
     func testOnlyOneBOMIsRemoved() throws {
         let input = Data([0xef, 0xbb, 0xbf, 0xef, 0xbb, 0xbf, 65])
         let document = try MarkdownDocument(data: input)

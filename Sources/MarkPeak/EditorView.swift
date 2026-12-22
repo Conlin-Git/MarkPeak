@@ -337,7 +337,18 @@ final class MarkPeakTextView: NSTextView {
     private func indent(_ remove: Bool) {
         let text = string as NSString
         let selection = selectedRange()
-        if !remove && selection.length == 0 { insertText("    ", replacementRange: selection); return }
+        if !remove && selection.length == 0 {
+            // 列表项里按 Tab 缩进整项，与 ⇧Tab 对应；在标记后直接插入空格会变成代码块
+            let line = text.lineRange(for: selection)
+            let inList = text.substring(with: line).firstMatch(of: #/^[ \t]*(?:[-+*]|\d{1,9}[.)])[ \t]/#) != nil
+            guard inList, sourceIndex.fence(at: selection.location, in: text) == nil else {
+                insertText("    ", replacementRange: selection)
+                return
+            }
+            insertText("    ", replacementRange: NSRange(location: line.location, length: 0))
+            setSelectedRange(NSRange(location: selection.location + 4, length: 0))
+            return
+        }
         let range = text.lineRange(for: selection)
         let old = text.substring(with: range)
         let result = old.replacingOccurrences(of: remove ? #"(?m)^(?:\t| {1,4})"# : #"(?m)^(?=.)"#,

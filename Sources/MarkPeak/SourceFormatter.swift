@@ -187,7 +187,7 @@ enum SourceFormatter {
         // 多行选区逐行加标记会产生不成对的符号，按行分别包裹
         let pieces = selected.components(separatedBy: "\n")
         let wrapped = pieces.map { line -> String in
-            let core = line.trimmingCharacters(in: .whitespaces)
+            let core = line.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !core.isEmpty, let range = line.range(of: core, options: .literal) else { return line }
             return line.replacingCharacters(in: range, with: marker + core + marker)
         }.joined(separator: "\n")
@@ -208,13 +208,11 @@ enum SourceFormatter {
         let text = textView.string as NSString
         let selection = textView.selectedRange()
         let block = text.lineRange(for: selection)
-        var original = text.substring(with: block)
-        let newline = original.hasSuffix("\n")
-        if newline { original.removeLast() }
+        let (original, newline) = splitLineBreak(text.substring(with: block))
         let lines = original.components(separatedBy: "\n")
         let result = body(lines).joined(separator: "\n")
         let resultLength = (result as NSString).length
-        let replacement = result + (newline ? "\n" : "")
+        let replacement = result + newline
         let select: NSRange
         if lines.count == 1, selection.length == 0 {
             let fromEnd = block.location + (original as NSString).length - selection.location
@@ -294,18 +292,16 @@ enum SourceFormatter {
             let innerStart = NSMaxRange(block.open)
             let innerEnd = block.close?.location ?? text.length
             var inner = innerEnd > innerStart ? text.substring(with: NSRange(location: innerStart, length: innerEnd - innerStart)) : ""
-            if block.close != nil, !inner.isEmpty, text.substring(with: block.close!).hasSuffix("\n") == false, inner.hasSuffix("\n") {
-                inner.removeLast()
+            if block.close != nil, !inner.isEmpty, splitLineBreak(text.substring(with: block.close!)).1.isEmpty {
+                inner = splitLineBreak(inner).0
             }
             let caret = max(block.open.location, min(selection.location - (innerStart - block.open.location), block.open.location + (inner as NSString).length))
             replace(textView, whole, with: inner, select: NSRange(location: caret, length: 0))
             return
         }
         let block = text.lineRange(for: selection)
-        var body = text.substring(with: block)
-        let newline = body.hasSuffix("\n")
-        if newline { body.removeLast() }
-        let wrapped = "```\n" + body + "\n```" + (newline ? "\n" : "")
+        let (body, newline) = splitLineBreak(text.substring(with: block))
+        let wrapped = "```\n" + body + "\n```" + newline
         let select = body.isEmpty
             ? NSRange(location: block.location + 4, length: 0)
             : NSRange(location: block.location + 4, length: (body as NSString).length)
@@ -319,9 +315,7 @@ enum SourceFormatter {
         let text = textView.string as NSString
         let selection = textView.selectedRange()
         let line = text.lineRange(for: NSRange(location: NSMaxRange(selection), length: 0))
-        var content = text.substring(with: line)
-        let newline = content.hasSuffix("\n")
-        if newline { content.removeLast() }
+        let (content, newline) = splitLineBreak(text.substring(with: line))
         let contentEnd = line.location + (content as NSString).length
         let blockLength = (block as NSString).length
         let insertion: String
@@ -329,7 +323,7 @@ enum SourceFormatter {
         let blockStart: Int
         if content.trimmingCharacters(in: .whitespaces).isEmpty {
             range = NSRange(location: line.location, length: (content as NSString).length)
-            insertion = block + (newline ? "" : "\n")
+            insertion = block + (newline.isEmpty ? "\n" : "")
             blockStart = line.location
         } else {
             range = NSRange(location: contentEnd, length: 0)
@@ -342,6 +336,12 @@ enum SourceFormatter {
     }
 
     // MARK: 工具
+
+    /// 拆出行尾的换行符。\r\n 在 Swift 里是一个字符，hasSuffix("\n") 不成立
+    private static func splitLineBreak(_ text: String) -> (String, String) {
+        guard let last = text.last, last == "\n" || last == "\r\n" else { return (text, "") }
+        return (String(text.dropLast()), String(last))
+    }
 
     private static func replace(_ textView: NSTextView, _ range: NSRange, with string: String, select: NSRange) {
         guard textView.shouldChangeText(in: range, replacementString: string) else { return }

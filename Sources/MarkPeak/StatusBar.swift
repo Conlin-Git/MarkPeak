@@ -54,7 +54,11 @@ struct StatusMenu: View {
         Menu("最近打开") {
             ForEach(NSDocumentController.shared.recentDocumentURLs.prefix(12), id: \.self) { url in
                 Button(url.lastPathComponent) {
-                    NSDocumentController.shared.openDocument(withContentsOf: url, display: true) { _, _, _ in }
+                    NSDocumentController.shared.openDocument(withContentsOf: url, display: true) { _, _, error in
+                        guard let error else { return }
+                        NSApp.activate()
+                        NSAlert(error: error).runModal()
+                    }
                 }
             }
         }
