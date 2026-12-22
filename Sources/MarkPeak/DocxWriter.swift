@@ -5,7 +5,7 @@ import UniformTypeIdentifiers
 /// markpeak.js 中 wordModel() 给出的内容模型
 struct WordRun: Decodable {
     var text: String?
-    var b, i, s, u, code, mark, sup, sub, br: Int?
+    var b, i, s, u, code, mark, sup, sub, br, tab, muted: Int?
     var href, anchor, color: String?
     var shot: Int?
     var width, height, depth: Double?
@@ -39,6 +39,8 @@ struct WordBlock: Decodable {
     var quote: Int?
     var callout: String?
     var title: Int?
+    /// 简历页头：姓名和联系方式
+    var head: Int?
     var list: WordList?
     var lines: [[WordRun]]?
     var rows: [[WordCell]]?
@@ -50,6 +52,8 @@ struct WordBlock: Decodable {
 /// 直接写出 docx：标题、列表和表格都是 Word 自带的样式，可以继续编辑。
 struct DocxWriter {
     private let title: String
+    private let resume: ResumeState?
+    private var photo: Int?
     private var media: [(name: String, data: Data)] = []
     private var mediaByShot: [Int: Int] = [:]
     private var mediaByKey: [String: Int] = [:]
@@ -58,11 +62,33 @@ struct DocxWriter {
     private var drawings = 0
     private var bookmarkSerial = 0
 
-    /// A4 去掉左右各 1 英寸边距后的宽度
-    private static let contentTwips = 9026
-    private static let contentEMU = 5_731_510.0
+    /// 左右边距：普通文稿 1 英寸，简历 16 毫米
+    private var margin: Int { resume == nil ? 1440 : 907 }
+    private var contentTwips: Int { 11906 - margin * 2 }
+    private var contentEMU: Double { Double(contentTwips) * 635 }
+    private var accent: String { String((resume?.color ?? "#1F4E8C").dropFirst()) }
 
-    init(title: String) { self.title = title }
+    init(title: String, resume: ResumeState? = nil, photo: Data? = nil) {
+        self.title = title
+        self.resume = resume
+        if let photo {
+            media.append(("photo.jpeg", photo))
+            self.photo = 0
+        }
+    }
+
+    /// 证件照按 5:7 居中裁切，缩到打印够用的大小
+    static func portrait(_ url: URL) -> Data? {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceCreateThumbnailWithTransform: true,
+                                                                         kCGImageSourceThumbnailMaxPixelSize: 1400] as CFDictionary) else { return nil }
+        let width = min(CGFloat(image.width), CGFloat(image.height) * 5 / 7), height = width * 7 / 5
+        guard let cropped = image.cropping(to: CGRect(x: (CGFloat(image.width) - width) / 2, y: (CGFloat(image.height) - height) / 2, width: width, height: height)) else { return nil }
+        let data = NSMutableData()
+        guard let target = CGImageDestinationCreateWithData(data, UTType.jpeg.identifier as CFString, 1, nil) else { return nil }
+        CGImageDestinationAddImage(target, cropped, [kCGImageDestinationLossyCompressionQuality: 0.92] as CFDictionary)
+        return CGImageDestinationFinalize(target) ? data as Data : nil
+    }
 
     mutating func add(_ data: Data, ext: String, for shot: Int, key: String?) {
         if let key, let index = mediaByKey[key] { mediaByShot[shot] = index; return }
@@ -90,9 +116,11 @@ struct DocxWriter {
     mutating func finish(_ blocks: [WordBlock]) throws -> Data {
         for block in blocks { if let id = block.id, !id.isEmpty, bookmarks[id] == nil { bookmarks[id] = bookmarks.count + 1 } }
         var body = ""
-        for block in blocks { body += xml(for: block) }
+        let head = photo == nil ? 0 : blocks.prefix { $0.head == 1 }.count
+        if photo != nil { body += header(Array(blocks.prefix(head))) }
+        for block in blocks.dropFirst(head) { body += xml(for: block) }
         let document = Self.head + "<w:document \(Self.namespaces)><w:body>\(body)<w:sectPr><w:pgSz w:w=\"11906\" w:h=\"16838\"/>"
-            + "<w:pgMar w:top=\"1440\" w:right=\"1440\" w:bottom=\"1440\" w:left=\"1440\" w:header=\"720\" w:footer=\"720\" w:gutter=\"0\"/></w:sectPr></w:body></w:document>"
+            + "<w:pgMar w:top=\"\(resume == nil ? 1440 : 740)\" w:right=\"\(margin)\" w:bottom=\"\(resume == nil ? 1440 : 680)\" w:left=\"\(margin)\" w:header=\"\(resume == nil ? 720 : 400)\" w:footer=\"\(resume == nil ? 720 : 400)\" w:gutter=\"0\"/></w:sectPr></w:body></w:document>"
 
         var relations = "<Relationship Id=\"rIdStyles\" Type=\"\(Self.relation)/styles\" Target=\"styles.xml\"/>"
             + "<Relationship Id=\"rIdNumbering\" Type=\"\(Self.relation)/numbering\" Target=\"numbering.xml\"/>"
@@ -117,7 +145,7 @@ struct DocxWriter {
             + "<dc:title>\(Self.escape(title))</dc:title></cp:coreProperties>")
         zip.add("word/document.xml", document)
         zip.add("word/_rels/document.xml.rels", Self.head + "<Relationships xmlns=\"\(package)/relationships\">\(relations)</Relationships>")
-        zip.add("word/styles.xml", Self.styles)
+        zip.add("word/styles.xml", styles)
         zip.add("word/numbering.xml", numbering(blocks.compactMap(\.list)))
         for item in media { zip.add("word/media/\(item.name)", item.data, compress: false) }
         return zip.finish()
@@ -177,8 +205,9 @@ struct DocxWriter {
             if style != "Quote" { properties += style == "CodeBlock" ? "" : "<w:pBdr><w:left w:val=\"single\" w:sz=\"18\" w:space=\"8\" w:color=\"BCD6F0\"/></w:pBdr>" }
             left += 240 * quote
         }
+        if block.runs?.contains(where: { $0.tab == 1 }) == true { properties += "<w:tabs><w:tab w:val=\"right\" w:pos=\"\(contentTwips)\"/></w:tabs>" }
         if left > 0 { properties += "<w:ind w:left=\"\(left)\"\(hanging > 0 ? " w:hanging=\"\(hanging)\"" : "")/>" }
-        if let align = block.align { properties += "<w:jc w:val=\"\(align)\"/>" }
+        if let align = block.align ?? (block.head == 1 && resume?.style != .modern ? "center" : nil) { properties += "<w:jc w:val=\"\(align)\"/>" }
         var body = content
         if block.title == 1, let callout = block.callout, let color = Self.calloutColors[callout]?.0 {
             body = content.replacingOccurrences(of: "<w:r><w:t", with: "<w:r><w:rPr><w:b/><w:color w:val=\"\(color)\"/></w:rPr><w:t")
@@ -188,6 +217,7 @@ struct DocxWriter {
 
     private mutating func inline(_ run: WordRun, bold: Bool = false) -> String {
         if run.br == 1 { return "<w:r><w:br/></w:r>" }
+        if run.tab == 1 { return "<w:r><w:tab/></w:r>" }
         if let shot = run.shot {
             if let index = mediaByShot[shot] { return drawing(run, media: index) }
             return "<w:r>\(Self.text(run.alt ?? ""))</w:r>"
@@ -196,11 +226,11 @@ struct DocxWriter {
         var format = ""
         // rPr 的子元素顺序同样固定
         if run.code == 1 { format += "<w:rStyle w:val=\"CodeText\"/>" }
-        if run.b == 1 || bold { format += "<w:b/>" }
+        if run.b == 1 || bold { format += "<w:b/>" } else if run.muted == 1 { format += "<w:b w:val=\"0\"/>" }
         if run.i == 1 { format += "<w:i/>" }
         if run.s == 1 { format += "<w:strike/>" }
         let link = run.href != nil || run.anchor != nil
-        if link { format += "<w:color w:val=\"2463B5\"/>" }
+        if link { format += "<w:color w:val=\"2463B5\"/>" } else if run.muted == 1 { format += "<w:color w:val=\"5E636E\"/><w:sz w:val=\"19\"/>" }
         if run.u == 1 || (link && run.sup != 1) { format += "<w:u w:val=\"single\"/>" }
         if run.mark == 1 { format += "<w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"FBE7A1\"/>" }
         if run.sup == 1 { format += "<w:vertAlign w:val=\"superscript\"/>" } else if run.sub == 1 { format += "<w:vertAlign w:val=\"subscript\"/>" }
@@ -216,7 +246,7 @@ struct DocxWriter {
     private mutating func drawing(_ run: WordRun, media index: Int) -> String {
         drawings += 1
         let width = max(1, run.width ?? 1) * 9525, height = max(1, run.height ?? 1) * 9525
-        let ratio = min(1, Self.contentEMU / width)
+        let ratio = min(1, contentEMU / width)
         let size = "cx=\"\(Int(width * ratio))\" cy=\"\(Int(height * ratio))\""
         let alt = Self.escape(run.alt ?? "")
         // 行内公式按基线下沉，单位是半磅
@@ -230,6 +260,22 @@ struct DocxWriter {
             + "<pic:spPr><a:xfrm><a:off x=\"0\" y=\"0\"/><a:ext \(size)/></a:xfrm><a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>"
     }
 
+    /// 页头和证件照放进一行无边框表格：照片不会压到下面的栏目，各种软件里位置都一致
+    private mutating func header(_ blocks: [WordBlock]) -> String {
+        guard let photo, let resume else { return "" }
+        let side = Int(resume.photoWidth * 56.7) + 200
+        // 居中的页头在左侧留出同样的宽度，姓名才在页面正中
+        let widths = resume.style == .modern ? [contentTwips - side, side] : [side, contentTwips - side * 2, side]
+        var cells = resume.style == .modern ? [] : ["<w:p/>"]
+        let text = blocks.map { xml(for: $0) }.joined()
+        cells.append(text.isEmpty ? "<w:p/>" : text)
+        let pixels = resume.photoWidth * 96 / 25.4
+        cells.append("<w:p><w:pPr><w:spacing w:after=\"0\"/><w:jc w:val=\"right\"/></w:pPr>" + drawing(WordRun(width: pixels, height: pixels * 7 / 5, alt: "证件照"), media: photo) + "</w:p>")
+        return "<w:tbl><w:tblPr><w:tblW w:w=\"\(contentTwips)\" w:type=\"dxa\"/><w:tblLayout w:type=\"fixed\"/><w:tblCellMar><w:left w:w=\"0\" w:type=\"dxa\"/><w:right w:w=\"0\" w:type=\"dxa\"/></w:tblCellMar></w:tblPr><w:tblGrid>"
+            + widths.map { "<w:gridCol w:w=\"\($0)\"/>" }.joined() + "</w:tblGrid><w:tr>"
+            + zip(widths, cells).map { "<w:tc><w:tcPr><w:tcW w:w=\"\($0)\" w:type=\"dxa\"/></w:tcPr>\($1)</w:tc>" }.joined() + "</w:tr></w:tbl>"
+    }
+
     private mutating func table(_ block: WordBlock) -> String {
         let rows = block.rows ?? []
         let columns = max(1, rows.map { $0.reduce(0) { $0 + max(1, $1.span ?? 1) } }.max() ?? 1)
@@ -237,7 +283,7 @@ struct DocxWriter {
         if widths.count != columns { widths = Array(repeating: 1, count: columns) }
         // 窄表格保持原宽，宽表格压到页面宽度以内
         let total = widths.reduce(0, +)
-        let target = block.widths?.count == columns ? min(Double(Self.contentTwips), total * 15) : Double(Self.contentTwips)
+        let target = block.widths?.count == columns ? min(Double(contentTwips), total * 15) : Double(contentTwips)
         let twips = widths.map { Int($0 / total * target) }
         var xml = "<w:tbl><w:tblPr><w:tblW w:w=\"\(twips.reduce(0, +))\" w:type=\"dxa\"/><w:tblBorders>"
         for side in ["top", "left", "bottom", "right", "insideH", "insideV"] { xml += "<w:\(side) w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"D9D9D9\"/>" }
@@ -288,27 +334,40 @@ struct DocxWriter {
     private static let namespaces = "xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" xmlns:r=\"\(relation)\" "
         + "xmlns:wp=\"http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing\""
 
-    private static let styles: String = {
+    private var styles: String {
         func paragraph(_ id: String, _ name: String, _ properties: String, _ run: String, next: String? = "Normal") -> String {
             "<w:style w:type=\"paragraph\" w:styleId=\"\(id)\"><w:name w:val=\"\(name)\"/><w:basedOn w:val=\"Normal\"/>" + (next.map { "<w:next w:val=\"\($0)\"/>" } ?? "")
                 + "<w:qFormat/><w:pPr>\(properties)</w:pPr><w:rPr>\(run)</w:rPr></w:style>"
         }
         let mono = "<w:rFonts w:ascii=\"Menlo\" w:hAnsi=\"Menlo\" w:cs=\"Menlo\"/>"
-        var xml = head + "<w:styles \(namespaces)><w:docDefaults><w:rPrDefault><w:rPr><w:rFonts w:ascii=\"Calibri\" w:hAnsi=\"Calibri\" w:eastAsia=\"DengXian\" w:cs=\"Calibri\"/>"
-            + "<w:sz w:val=\"22\"/><w:szCs w:val=\"22\"/><w:lang w:val=\"en-US\" w:eastAsia=\"zh-CN\"/></w:rPr></w:rPrDefault>"
-            + "<w:pPrDefault><w:pPr><w:spacing w:after=\"140\" w:line=\"312\" w:lineRule=\"auto\"/></w:pPr></w:pPrDefault></w:docDefaults>"
+        let serif = resume?.style == .serif
+        let latin = serif ? "Times New Roman" : "Calibri", chinese = serif ? "SimSun" : "DengXian", size = resume == nil ? 22 : 21
+        var xml = Self.head + "<w:styles \(Self.namespaces)><w:docDefaults><w:rPrDefault><w:rPr><w:rFonts w:ascii=\"\(latin)\" w:hAnsi=\"\(latin)\" w:eastAsia=\"\(chinese)\" w:cs=\"\(latin)\"/>"
+            + "<w:sz w:val=\"\(size)\"/><w:szCs w:val=\"\(size)\"/><w:lang w:val=\"en-US\" w:eastAsia=\"zh-CN\"/></w:rPr></w:rPrDefault>"
+            + "<w:pPrDefault><w:pPr><w:spacing w:after=\"\(resume == nil ? 140 : 40)\" w:line=\"\(resume == nil ? 312 : 288)\" w:lineRule=\"auto\"/></w:pPr></w:pPrDefault></w:docDefaults>"
             + "<w:style w:type=\"paragraph\" w:default=\"1\" w:styleId=\"Normal\"><w:name w:val=\"Normal\"/><w:qFormat/></w:style>"
-        for (level, size) in [40, 32, 27, 24, 22, 22].enumerated() {
+        for (level, size) in (resume == nil ? [40, 32, 27, 24, 22, 22] : [40, 25, 22, 22, 21, 21]).enumerated() {
+            var border = ""
+            var color = level > 3 ? "5F6370" : "16181E"
+            var spacing = "w:before=\"\(level == 0 ? 120 : 300)\" w:after=\"120\""
+            if let resume {
+                spacing = ["w:before=\"0\" w:after=\"60\"", "w:before=\"200\" w:after=\"90\""].dropFirst(level).first ?? "w:before=\"100\" w:after=\"30\""
+                if level == 1 {
+                    if resume.style != .serif { color = accent }
+                    border = resume.style == .modern ? "<w:pBdr><w:left w:val=\"single\" w:sz=\"24\" w:space=\"6\" w:color=\"\(accent)\"/></w:pBdr>"
+                        : "<w:pBdr><w:bottom w:val=\"single\" w:sz=\"8\" w:space=\"2\" w:color=\"\(accent)\"/></w:pBdr>"
+                }
+            }
             xml += paragraph("Heading\(level + 1)", "heading \(level + 1)",
-                             "<w:keepNext/><w:keepLines/><w:spacing w:before=\"\(level == 0 ? 120 : 300)\" w:after=\"120\"/><w:outlineLvl w:val=\"\(level)\"/>",
-                             "<w:b/><w:color w:val=\"\(level > 3 ? "5F6370" : "16181E")\"/><w:sz w:val=\"\(size)\"/><w:szCs w:val=\"\(size)\"/>")
+                             "<w:keepNext/><w:keepLines/>\(border)<w:spacing \(spacing)/><w:outlineLvl w:val=\"\(level)\"/>",
+                             "<w:b/><w:color w:val=\"\(color)\"/><w:sz w:val=\"\(size)\"/><w:szCs w:val=\"\(size)\"/>")
         }
         xml += paragraph("Quote", "Quote", "<w:pBdr><w:left w:val=\"single\" w:sz=\"18\" w:space=\"8\" w:color=\"BCD6F0\"/></w:pBdr>", "<w:color w:val=\"5F6370\"/>", next: nil)
         xml += paragraph("CodeBlock", "Code Block", "<w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"F6F7F8\"/><w:spacing w:line=\"264\" w:lineRule=\"auto\"/>",
                          mono + "<w:sz w:val=\"18\"/><w:szCs w:val=\"18\"/>", next: nil)
         xml += "<w:style w:type=\"character\" w:styleId=\"CodeText\"><w:name w:val=\"Code Text\"/><w:rPr>\(mono)<w:color w:val=\"9A3B52\"/><w:sz w:val=\"20\"/><w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"F1F1EF\"/></w:rPr></w:style>"
         return xml + "</w:styles>"
-    }()
+    }
 
     private static func text(_ value: String) -> String { "<w:t xml:space=\"preserve\">\(escape(value))</w:t>" }
 

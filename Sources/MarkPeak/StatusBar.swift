@@ -66,6 +66,9 @@ struct StatusMenu: View {
             NSApp.activate()
             NSDocumentController.shared.newDocument(nil)
         }
+        Menu("新建简历") {
+            ForEach(ResumeTemplate.allCases) { template in Button(template.title) { template.create() } }
+        }
         Divider()
         Toggle("开机自启动", isOn: Binding(
             get: { launchAtLogin.isEnabled },

@@ -306,6 +306,77 @@ body {
 .hljs-emphasis { font-style: italic; }
 .hljs-strong { font-weight: 700; }
 
+/* ---------- 简历：A4 纸面，始终按浅色显示 ---------- */
+html:has(> body.mp-resume) { background: #E5E6EA; }
+.mp-resume { position: relative; background: #E5E6EA; overflow-x: hidden; }
+@media screen and (prefers-color-scheme: dark) {
+  html:has(> body.mp-resume), .mp-resume { background: #26272C; }
+}
+.mp-resume.mp-exact { overflow: visible; }
+.markpeak.mp-cv, #cv-layer {
+  --bg: #FFFFFF; --fg: #24262B; --heading: #15171C; --muted: #5E636E; --border: #D9DBE0;
+  --accent: var(--cv-accent, #1F4E8C); --accent-line: transparent; --selection: rgba(56, 140, 230, .18);
+  --code-inline-bg: #F2F3F5; --code-inline-fg: #24262B; --pre-bg: #F7F7F8; --quote-bar: #C9CCD3; --th-bg: #F5F6F7; --mark: #FBE7A1;
+  --find: rgba(255, 204, 0, .32); --find-current: #FFB020; --find-current-fg: #1B1C20;
+  color-scheme: light;
+}
+#cv-layer { position: absolute; top: 0; left: 0; width: 794px; z-index: 0; pointer-events: none; transform-origin: 0 0; }
+.mp-sheet { position: absolute; left: 0; width: 100%; background: #FFFFFF; box-shadow: 0 1px 10px rgba(0, 0, 0, .13); }
+.mp-exact .mp-sheet { box-shadow: none; }
+.mp-page-line { position: absolute; left: 0; width: 100%; border-top: 1px dashed #D9822B; }
+.mp-page-line::after {
+  content: attr(data-page); position: absolute; right: 8px; top: 3px; color: #B4661A;
+  font: 500 11px/1.4 -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif;
+}
+.markpeak.mp-cv, .mp-editing .markpeak.mp-cv {
+  position: relative; z-index: 1; box-sizing: border-box; width: 794px; max-width: none; margin: 0;
+  padding: var(--cv-top, 48px) var(--cv-side, 62px) var(--cv-bottom, 44px);
+  color: var(--fg); font-size: var(--cv-size, 14px); line-height: var(--cv-line, 1.62); transform-origin: 0 0;
+}
+.mp-cv h1, .mp-cv h2, .mp-cv h3, .mp-cv h4 { letter-spacing: 0; }
+.mp-cv h1 { margin: 0 0 calc(var(--cv-gap, 1) * 4px); padding: 0; border: 0; font-size: 1.95em; line-height: 1.3; }
+.mp-cv h2 {
+  margin: calc(var(--cv-gap, 1) * 15px) 0 calc(var(--cv-gap, 1) * 7px); padding: 0 0 .18em;
+  color: var(--accent); font-size: 1.18em; line-height: 1.4; font-weight: 680; border-bottom: 1.5px solid var(--accent);
+}
+/* 证件照比页头高时，第一个栏目从照片下方开始 */
+.mp-cv > h2:first-of-type { margin-top: calc(var(--cv-gap, 1) * 13px + var(--cv-clear, 0px)); }
+.mp-cv h3, .mp-cv h4 { margin: calc(var(--cv-gap, 1) * 9px) 0 calc(var(--cv-gap, 1) * 3px); font-size: 1.05em; line-height: 1.45; color: var(--heading); }
+.mp-cv h2 + h3 { margin-top: 0; }
+.mp-cv p { margin: 0 0 calc(var(--cv-gap, 1) * 4px); }
+.mp-cv ul, .mp-cv ol { margin: 0 0 calc(var(--cv-gap, 1) * 5px); padding-left: 1.3em; }
+.mp-cv li { margin: calc(var(--cv-gap, 1) * 2.5px) 0; }
+.mp-cv a { border-bottom: 0; }
+.mp-cv hr { margin: calc(var(--cv-gap, 1) * 10px) 0; }
+.mp-cv blockquote { margin: calc(var(--cv-gap, 1) * 6px) 0; }
+.mp-cv [data-mp-head]:not(h1) { color: var(--muted); font-size: .95em; }
+.mp-cv .mp-date { flex: none; color: var(--muted); font-size: .92em; font-weight: 400; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.mp-cv .mp-entry { display: flex; justify-content: space-between; align-items: baseline; gap: 16px; }
+.mp-editing .mp-cv :is(h2, h3, h4) > .mp-date { float: right; }
+.mp-photo {
+  position: absolute; top: var(--cv-top, 48px); right: var(--cv-side, 62px); width: var(--cv-photo, 98px); aspect-ratio: 5 / 7;
+  object-fit: cover; border-radius: 0 !important;
+}
+.mp-cv [data-mp-break] { margin-top: 0 !important; }
+
+.mp-cv[data-cv="classic"] [data-mp-head], .mp-cv[data-cv="serif"] [data-mp-head] { text-align: center; }
+.mp-cv[data-cv="classic"] h1 { letter-spacing: .06em; }
+.mp-cv[data-cv-photo] [data-mp-head] { margin-right: calc(var(--cv-photo, 98px) + 16px); }
+.mp-cv[data-cv-photo]:not([data-cv="modern"]) [data-mp-head] { margin-left: calc(var(--cv-photo, 98px) + 16px); }
+
+.mp-cv[data-cv="modern"] h1 { font-size: 2.1em; }
+.mp-cv[data-cv="modern"] h2 {
+  padding: .16em .6em; border: 0; border-left: 4px solid var(--accent); font-size: 1.12em;
+  background: color-mix(in srgb, var(--accent) 8%, #FFFFFF);
+}
+
+.mp-cv[data-cv="serif"], .mp-cv[data-cv="serif"] :is(h1, h2, h3, h4) { font-family: "Songti SC", "STSong", "Source Han Serif SC", "New York", serif; }
+.mp-cv[data-cv="serif"] h1 { font-size: 2.05em; letter-spacing: .12em; }
+.mp-cv[data-cv="serif"] h2 { color: var(--heading); font-weight: 700; letter-spacing: .06em; border-bottom: 1px solid var(--accent); }
+
+/* 导出的网页没有外层纸面，由正文自己画出来 */
+body:not(.mp-resume) > .mp-cv { margin: 24px auto; background: #FFFFFF; box-shadow: 0 1px 10px rgba(0, 0, 0, .13); }
+
 /* 导出长图：左右留白收窄，不带文首信息 */
 .mp-image .markpeak { padding: 40px 26px 48px; }
 .mp-image pre { white-space: pre-wrap; overflow-wrap: anywhere; }
@@ -334,6 +405,9 @@ body {
   .markpeak mark.mp-find { background: none !important; color: inherit !important; box-shadow: none !important; }
   .markpeak h1, .markpeak h2, .markpeak h3, .markpeak h4 { break-after: avoid; }
   .markpeak pre, .markpeak table, .markpeak img, .markpeak blockquote { break-inside: avoid; }
+  #cv-layer { display: none; }
+  .markpeak.mp-cv { margin: 0 !important; box-shadow: none !important; }
+  .mp-cv li, .mp-cv h2, .mp-cv h3 { break-inside: avoid; }
 }
 
 /* 编辑时滚动指示器覆盖在纸面上，系统常显滚动条也不会挤压正文。 */

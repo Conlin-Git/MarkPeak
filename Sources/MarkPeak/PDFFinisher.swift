@@ -121,7 +121,9 @@ enum PDFFinisher {
         }
         context.closePDF()
 
-        guard options.bookmarks, targets.contains(where: { $0.level > 0 }), let result = PDFDocument(data: data as Data) else { return data as Data }
+        guard options.bookmarks, targets.contains(where: { $0.level > 0 }), let result = PDFDocument(data: data as Data) else {
+            return PDFTextRepair.repair(data as Data)
+        }
         let root = PDFOutline()
         var stack: [(level: Int, node: PDFOutline)] = [(0, root)]
         for (index, target) in targets.enumerated() where target.level > 0 {
@@ -136,7 +138,7 @@ enum PDFFinisher {
         }
         for index in 0..<root.numberOfChildren { root.child(at: index)?.isOpen = true }
         result.outlineRoot = root
-        return result.dataRepresentation() ?? data as Data
+        return PDFTextRepair.repair(result.dataRepresentation() ?? data as Data)
     }
 
     private static func drawNumber(_ text: String, in box: CGRect, _ context: CGContext) {

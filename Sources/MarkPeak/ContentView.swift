@@ -37,7 +37,8 @@ struct ContentView: View {
         .onAppear {
             guard !didAppear else { return }
             didAppear = true
-            if document.text.isEmpty { session.mode = .edit }
+            // 空白文稿和从模板新建的文稿直接进入编辑
+            if document.text.isEmpty || fileURL == nil { session.mode = .edit }
             let binding = $document
             session.onVersionedEdit = { binding.wrappedValue.applyVisualEdit($0, version: $1) }
             session.attach(fileURL: fileURL, markdown: document.text, version: document.sourceVersion)
@@ -67,6 +68,10 @@ struct ContentView: View {
         VStack(spacing: 0) {
             if session.mode.isEditable {
                 FormatBar(session: session, toolbar: session.toolbar)
+                Divider()
+            }
+            if session.resume != nil {
+                ResumeBar(session: session)
                 Divider()
             }
             if session.hasConflict { ConflictBar(session: session) }

@@ -1,6 +1,7 @@
 import AppKit
 import ImageIO
 import MarkPeakStyle
+import PDFKit
 import SwiftUI
 import UniformTypeIdentifiers
 import WebKit
@@ -56,6 +57,9 @@ final class DocumentSession: NSObject, ObservableObject {
     @Published private(set) var hasConflict = false
     let counter = CountState()
     @Published private(set) var quickOpenVisible = false
+    /// 简历的样式设置和页数，普通文稿为 nil
+    @Published private(set) var resume: ResumeState?
+    @Published var resumeSheet: ResumeSheet?
     let search = SearchState()
     let toolbar = ToolbarState()
     let notice = ToastState()
@@ -200,22 +204,26 @@ final class DocumentSession: NSObject, ObservableObject {
             return
         }
         do {
-            guard data.count <= 25 * 1024 * 1024,
-                  let image = CGImageSourceCreateWithData(data as CFData, nil),
-                  let type = CGImageSourceGetType(image) as String?,
-                  let ext = UTType(type)?.preferredFilenameExtension,
-                  ["png","jpg","jpeg","gif","webp","heic","tiff","tif"].contains(ext)
-            else { flash("不支持此图片或文件超过 25 MB"); return }
-            let folder = dir.appendingPathComponent("assets", isDirectory: true)
-            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-            guard folder.resolvingSymlinksInPath().deletingLastPathComponent().standardizedFileURL.path ==
-                    dir.resolvingSymlinksInPath().standardizedFileURL.path else { throw CocoaError(.fileWriteNoPermission) }
-            let name = UUID().uuidString + "." + ext
-            try data.write(to: folder.appendingPathComponent(name), options: .withoutOverwriting)
-            let value = SourceFormatter.imageMarkdown(path: "assets/" + name, alt: "图片")
+            guard let path = try storeImage(data, in: dir, name: UUID().uuidString) else { flash("不支持此图片或文件超过 25 MB"); return }
+            let value = SourceFormatter.imageMarkdown(path: path, alt: "图片")
             if toSource, let editor { SourceFormatter.insertImages(value, in: editor) }
             else { webView.callAsyncJavaScript("MarkPeak.insertImages(md)", arguments: ["md": value], in: nil, in: .page, completionHandler: nil) }
         } catch { flash("无法保存图片：" + error.localizedDescription) }
+    }
+
+    /// 存进同级 assets 目录，返回相对路径。不是图片或太大时返回 nil
+    private func storeImage(_ data: Data, in dir: URL, name: String) throws -> String? {
+        guard data.count <= 25 * 1024 * 1024,
+              let image = CGImageSourceCreateWithData(data as CFData, nil),
+              let type = CGImageSourceGetType(image) as String?,
+              let ext = UTType(type)?.preferredFilenameExtension,
+              ["png","jpg","jpeg","gif","webp","heic","tiff","tif"].contains(ext) else { return nil }
+        let folder = dir.appendingPathComponent("assets", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        guard folder.resolvingSymlinksInPath().deletingLastPathComponent().standardizedFileURL.path ==
+                dir.resolvingSymlinksInPath().standardizedFileURL.path else { throw CocoaError(.fileWriteNoPermission) }
+        try data.write(to: folder.appendingPathComponent(name + "." + ext), options: .withoutOverwriting)
+        return "assets/" + name + "." + ext
     }
 
     init(templateURL: URL? = Bundle.main.url(forResource: "index", withExtension: "html", subdirectory: "web")) {
@@ -1071,7 +1079,7 @@ final class DocumentSession: NSObject, ObservableObject {
     private static let htmlExportQueue = DispatchQueue(label: "MarkPeak.htmlExport", qos: .userInitiated)
 
     private var exportBaseName: String {
-        fileURL?.deletingPathExtension().lastPathComponent ?? "未命名"
+        resume?.fileName ?? fileURL?.deletingPathExtension().lastPathComponent ?? "未命名"
     }
 
     func exportHTML() {
@@ -1084,6 +1092,11 @@ final class DocumentSession: NSObject, ObservableObject {
     }
 
     func exportPDF() {
+        if resume != nil {
+            // 简历固定 A4，不带页码，没有需要选择的选项
+            export(type: .pdf, ext: "pdf", name: "PDF") { [weak self] url in try await self?.writePDF(to: url) }
+            return
+        }
         let options = ExportChoices()
         export(type: .pdf, ext: "pdf", name: "PDF", accessory: PDFOptionsView(choices: options)) { [weak self] url in
             options.pdf.save(to: .standard)
@@ -1098,6 +1111,10 @@ final class DocumentSession: NSObject, ObservableObject {
     }
 
     func exportImage() {
+        if resume != nil {
+            export(type: .png, ext: "png", name: "图片") { [weak self] url in try await self?.writeImages(to: url) }
+            return
+        }
         let options = ExportChoices()
         export(type: .png, ext: "png", name: "长图", accessory: ImageOptionsView(choices: options)) { [weak self] url in
             options.image.save(to: .standard)
@@ -1136,29 +1153,46 @@ final class DocumentSession: NSObject, ObservableObject {
     }
 
     func writePDF(to url: URL, options: PDFOptions = PDFOptions()) async throws {
+        if resume != nil {
+            try await resumePDF().write(to: url, options: .atomic)
+            return
+        }
         let page = try await exportPage(width: options.paper.size.width, style: ReadingSettings.shared.style)
         try await page.pdf(options, title: exportBaseName).write(to: url, options: .atomic)
+    }
+
+    private func resumePage() async throws -> ExportPage {
+        try await exportPage(width: 794, height: 1123, style: ReadingSettings.shared.style)
+    }
+
+    func resumePDF() async throws -> Data {
+        try await resumePage().resumePDF(title: exportBaseName)
     }
 
     func writeWord(to url: URL) async throws {
         var style = ReadingStyle()
         style.theme = .plain
-        let page = try await exportPage(width: 712, style: style)
-        try await page.word(title: exportBaseName).write(to: url, options: .atomic)
+        let page = try await exportPage(width: resume == nil ? 712 : 794, style: style)
+        try await page.word(title: exportBaseName, resume: resume).write(to: url, options: .atomic)
     }
 
     /// 太长时分成「名称-1.png」「名称-2.png」…
     func writeImages(to url: URL, options: ImageOptions = ImageOptions()) async throws {
-        var style = ReadingSettings.shared.style
-        style.width = Double(options.width.points)
-        let page = try await exportPage(width: options.width.points, style: style, dark: options.dark)
-        try await page.call("document.documentElement.classList.add('mp-image'); await new Promise(done => setTimeout(done, 0))")
-        try await page.images(scale: options.width.scale, limit: 30_000 / options.width.scale) { image, index, count in
-            if count > 1 { flash("正在导出长图 \(index + 1) / \(count)…", keep: true) }
+        let write: (CGImage, Int, Int) async throws -> Void = { [weak self] image, index, count in
+            if count > 1 { self?.flash("正在导出长图 \(index + 1) / \(count)…", keep: true) }
             let base = url.deletingPathExtension()
             let target = count == 1 ? url : base.deletingLastPathComponent().appendingPathComponent("\(base.lastPathComponent)-\(index + 1).png")
             try await Task.detached(priority: .userInitiated) { try ExportPage.png(image).write(to: target, options: .atomic) }.value
         }
+        if resume != nil {
+            try await resumePage().resumeImages(scale: 2.5, write: write)
+            return
+        }
+        var style = ReadingSettings.shared.style
+        style.width = Double(options.width.points)
+        let page = try await exportPage(width: options.width.points, style: style, dark: options.dark)
+        try await page.call("document.documentElement.classList.add('mp-image'); await new Promise(done => setTimeout(done, 0))")
+        try await page.images(scale: options.width.scale, limit: 30_000 / options.width.scale, write: write)
     }
 
     /// 生成自包含的 HTML：内联样式表，本地图片转 data URI；深浅色跟随阅读者系统
@@ -1173,6 +1207,13 @@ final class DocumentSession: NSObject, ObservableObject {
             }
             let body = dict["body"] as? String ?? ""
             let images = dict["images"] as? [String: String] ?? [:]
+            // 简历的版面写在正文容器上
+            var article = "class=\"markpeak\""
+            var page = ""
+            if let cv = dict["cv"] as? [String: Any], let style = cv["style"] as? String, let vars = cv["vars"] as? String {
+                article = "class=\"markpeak mp-cv\" data-cv=\"\(Self.escapeHTML(style))\"\(cv["photo"] as? Bool == true ? " data-cv-photo" : "") style=\"\(Self.escapeHTML(vars))\""
+                page = "\n@page { size: A4; margin: 0; }"
+            }
             let title = (dict["title"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? self.exportBaseName
             let escapedTitle = Self.escapeHTML(title)
             let theme = ReadingSettings.shared.style.htmlAttributes
@@ -1188,11 +1229,11 @@ final class DocumentSession: NSObject, ObservableObject {
                 <meta name="generator" content="MarkPeak">
                 <title>\(escapedTitle)</title>
                 <style>
-                \(css)
+                \(css)\(page)
                 </style>
                 </head>
                 <body>
-                <article class="markpeak">
+                <article \(article)>
 
                 """
                 let footer = "\n</article>\n</body>\n</html>\n"
@@ -1209,6 +1250,18 @@ final class DocumentSession: NSObject, ObservableObject {
     func printDocument() {
         guard isLoaded else { return }
         guard let window = webView.window else { return }
+        if resume != nil {
+            Task {
+                do {
+                    guard let pdf = PDFDocument(data: try await resumePDF()) else { throw ExportPage.Failure(message: "无法生成打印内容。") }
+                    let info = PDFOptions().printInfo
+                    (info.topMargin, info.bottomMargin, info.leftMargin, info.rightMargin) = (0, 0, 0, 0)
+                    pdf.printOperation(for: info, scalingMode: .pageScaleToFit, autoRotate: false)?
+                        .runModal(for: window, delegate: nil, didRun: nil, contextInfo: nil)
+                } catch { presentError(error) }
+            }
+            return
+        }
         let info = PDFOptions().printInfo
         let operation = webView.printOperation(with: info)
         operation.jobTitle = exportBaseName
@@ -1268,6 +1321,9 @@ final class DocumentSession: NSObject, ObservableObject {
         case "position":
             guard ReadingSettings.shared.restoresPosition, let fileURL, let line = (dict["line"] as? NSNumber)?.doubleValue, line.isFinite else { return }
             ReadingPositions.save(line, for: fileURL)
+        case "resume":
+            let state = ResumeState(dict["state"])
+            if resume != state { resume = state }
         case "selection": select(dict["text"] as? String ?? "")
         case "composition": webComposing = dict["active"] as? Bool == true
         case "imageTooLarge": flash("图片超过 25 MB")
@@ -1377,7 +1433,7 @@ final class DocumentSession: NSObject, ObservableObject {
             return
         }
         // 直接比较内容。NSDocument 的已修改标记要等下一个事件才更新，会漏掉刚输入的文字
-        guard diskText.utf8.elementsEqual(markdown.utf8), editor?.hasMarkedText() != true, !webComposing else {
+        guard diskText.utf8.elementsEqual(markdown.utf8) || OwnWrites.contains(text: markdown), editor?.hasMarkedText() != true, !webComposing else {
             hasConflict = true
             return
         }
@@ -1415,6 +1471,115 @@ final class DocumentSession: NSObject, ObservableObject {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(markdown, forType: .string)
         flash("已拷贝这里的全文")
+    }
+
+    // MARK: 简历
+
+    /// 先收下右侧还没写回的输入，再在最新的源码上修改。修改走可视化编辑的写回通道，可以撤销
+    func rewrite(_ change: @escaping (String) -> String, completion: (@MainActor () -> Void)? = nil) {
+        flushSource { session in
+            let next = change(session.markdown)
+            guard !next.utf8.elementsEqual(session.markdown.utf8) else { completion?(); return }
+            session.webView.callAsyncJavaScript("MarkPeak.rewrite(next)", arguments: ["next": next], in: nil, in: .page) { _ in completion?() }
+        }
+    }
+
+    private func flushSource(then body: @escaping @MainActor (DocumentSession) -> Void) {
+        guard isLoaded else { return }
+        let revision = renderRevision
+        webView.callAsyncJavaScript("return MarkPeak.finishVisualEdit(revision, sequence)", arguments: ["revision": revision, "sequence": editSequence],
+                                    in: nil, in: .page) { [weak self] result in
+            guard let self, self.renderRevision == revision else { return }
+            if case .success(let value) = result { self.applySnapshot(value, revision: revision) }
+            body(self)
+        }
+    }
+
+    /// 检查源码，再把简历导出一遍，看关键信息能不能从 PDF 里读出来
+    func checkResume() async -> ResumeReport {
+        let state = resume ?? ResumeState()
+        var missing = false
+        if !state.photo.isEmpty, !state.photo.contains("://"), let dir = fileURL?.deletingLastPathComponent() {
+            missing = !FileManager.default.fileExists(atPath: dir.appendingPathComponent(state.photo).path)
+        }
+        var report = ResumeReport()
+        do {
+            let pdf = try await resumePDF()
+            // 排版顺序和招聘系统常用的提取方式一致：按页面从上到下
+            report.text = PDFDocument(data: pdf)?.string ?? ""
+            report.issues = ResumeCheck.run(markdown, pages: state.pages, photoMissing: missing) + ResumeCheck.scanned(report.text, state: state)
+        } catch {
+            report.issues = ResumeCheck.run(markdown, pages: state.pages, photoMissing: missing)
+            report.issues.append(ResumeIssue(level: .problem, line: nil, message: "没有生成 PDF：\(error.localizedDescription)"))
+        }
+        if state.overflow > 0 { report.issues.insert(ResumeIssue(level: .problem, line: nil, message: "智能一页已经压到最紧，仍超出约 \(state.overflow) 行"), at: 0) }
+        return report
+    }
+
+    func reveal(line: Int) {
+        webView.callAsyncJavaScript("MarkPeak.reveal(line)", arguments: ["line": line], in: nil, in: .page, completionHandler: nil)
+        if sourceVisible { editorScrollToLine?(Double(line)) }
+    }
+
+    /// 为某个岗位复制一份，在旁边的标签页打开
+    func createVersion() {
+        guard fileURL != nil else { flash("请先保存简历，再按岗位另存"); return }
+        prompt(title: "为岗位另存一份", message: "从当前内容复制，之后各改各的。岗位名称会用在文件名里", value: "", placeholder: "例如：前端工程师-某公司", removeTitle: nil) { [weak self] job in
+            self?.createVersion(job: job)
+        }
+    }
+
+    func createVersion(job: String) {
+        flushSource { session in
+            guard let fileURL = session.fileURL else { return }
+            do {
+                let created = try ResumeVersions.create(from: session.markdown, file: fileURL, base: session.resume?.base ?? "", job: job)
+                Self.open(created, beside: session.webView.window)
+            } catch { session.presentError(error) }
+        }
+    }
+
+    /// 与主简历的差异，读不到主简历时返回 nil
+    func compareWithMain() -> [ResumeVersions.Change]? {
+        guard let fileURL, let base = resume?.base, !base.isEmpty,
+              let main = try? MarkdownDocument(data: Data(contentsOf: ResumeVersions.main(for: fileURL, base: base))).text else { return nil }
+        return ResumeVersions.compare(main, markdown)
+    }
+
+    func setResume(_ values: [(key: String, value: String?)]) {
+        rewrite { FrontMatter.setting(values, in: $0) }
+    }
+
+    /// 普通文稿改用简历排版，或恢复成普通文稿
+    func toggleResume() {
+        setResume(resume == nil ? [("resume", ResumeState.Style.classic.rawValue), ("one-page", "true")] : [("resume", nil), ("one-page", nil)])
+    }
+
+    func choosePhoto() {
+        guard let dir = fileURL?.deletingLastPathComponent() else { flash("请先保存简历，再选择证件照"); return }
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.image]
+        panel.prompt = "用作证件照"
+        panel.directoryURL = dir
+        let done: (NSApplication.ModalResponse) -> Void = { [weak self] response in
+            guard response == .OK, let url = panel.url else { return }
+            self?.usePhoto(url, in: dir)
+        }
+        if let window = webView.window { panel.beginSheetModal(for: window, completionHandler: done) } else { done(panel.runModal()) }
+    }
+
+    /// 已经在文稿文件夹里的照片直接引用，其他位置的复制一份，换电脑或移动文件夹后仍能显示
+    func usePhoto(_ url: URL, in dir: URL) {
+        do {
+            let relative = Self.relativePath(of: url, from: dir)
+            if !relative.hasPrefix("..") {
+                setResume([("photo", relative)])
+            } else if let path = try storeImage(Data(contentsOf: url), in: dir, name: "证件照-" + UUID().uuidString.prefix(6)) {
+                setResume([("photo", path)])
+            } else {
+                flash("不支持此图片或文件超过 25 MB")
+            }
+        } catch { flash("无法保存照片：" + error.localizedDescription) }
     }
 
     // MARK: 打开其他文稿

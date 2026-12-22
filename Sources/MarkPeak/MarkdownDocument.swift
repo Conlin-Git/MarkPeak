@@ -56,6 +56,16 @@ struct MarkdownDocument: FileDocument {
         self.text = text
     }
 
+    /// 从模板新建时先放在这里，由下一篇新文稿取走
+    private static let template = OSAllocatedUnfairLock<String?>(initialState: nil)
+    static func useTemplate(_ text: String) { template.withLock { $0 = text } }
+    static func blank() -> MarkdownDocument {
+        MarkdownDocument(text: template.withLock { value in
+            defer { value = nil }
+            return value ?? ""
+        })
+    }
+
     init(configuration: ReadConfiguration) throws {
         guard let data = configuration.file.regularFileContents else {
             throw CocoaError(.fileReadCorruptFile)

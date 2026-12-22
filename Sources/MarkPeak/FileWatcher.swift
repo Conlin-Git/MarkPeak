@@ -80,4 +80,10 @@ enum OwnWrites {
     static func contains(_ data: Data) -> Bool {
         lock.withLock { recent.contains { $0.time.timeIntervalSinceNow >= -5 && $0.data == data } }
     }
+
+    /// 这份内容刚存过盘。保存后立刻又被外部改写时，监听只看得到后一次
+    static func contains(text: String) -> Bool {
+        let items = lock.withLock { recent.filter { $0.time.timeIntervalSinceNow >= -5 }.map(\.data) }
+        return items.contains { (try? MarkdownDocument(data: $0))?.text.utf8.elementsEqual(text.utf8) == true }
+    }
 }

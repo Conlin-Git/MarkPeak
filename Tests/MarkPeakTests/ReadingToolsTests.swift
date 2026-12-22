@@ -116,5 +116,7 @@ final class ReadingToolsTests: XCTestCase {
         XCTAssertFalse(OwnWrites.contains(data))
         OwnWrites.note(data)
         XCTAssertTrue(OwnWrites.contains(data))
+        XCTAssertTrue(OwnWrites.contains(text: document.text))
+        XCTAssertFalse(OwnWrites.contains(text: document.text + "改"))
     }
 }

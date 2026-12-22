@@ -1,5 +1,6 @@
 import AppKit
 import MarkPeakStyle
+import PDFKit
 import WebKit
 
 /// 离屏导出页：用独立的网页把文稿排成预览的样子，不影响正在编辑的窗口。
@@ -141,6 +142,63 @@ final class ExportPage: NSObject, WKNavigationDelegate {
         }.value
     }
 
+    // MARK: 简历
+
+    struct Sheets {
+        let count: Int
+        let size: CGSize
+        let step: CGFloat
+    }
+
+    /// 切换到原始大小的 A4 纸面。不是简历时返回 nil
+    func sheets() async throws -> Sheets? {
+        guard let info = try await call("return MarkPeak.sheets()") as? [String: Any] else { return nil }
+        func number(_ key: String) -> CGFloat { CGFloat((info[key] as? NSNumber)?.doubleValue ?? 0) }
+        guard number("count") >= 1, number("width") > 0, number("height") > 0 else { throw Failure(message: "没有可以导出的内容。") }
+        return Sheets(count: Int(number("count")), size: CGSize(width: number("width"), height: number("height")), step: number("step"))
+    }
+
+    /// 屏幕上的每张纸直接成为 PDF 的一页，换行、分页和预览完全一致
+    func resumePDF(title: String) async throws -> Data {
+        guard let sheets = try await sheets() else { throw Failure(message: "这篇文稿不是简历。") }
+        let data = NSMutableData()
+        var box = CGRect(origin: .zero, size: PDFOptions.Paper.a4.size)
+        guard let consumer = CGDataConsumer(data: data),
+              let context = CGContext(consumer: consumer, mediaBox: &box, [kCGPDFContextTitle: title, kCGPDFContextCreator: "MarkPeak"] as CFDictionary)
+        else { throw Failure(message: "无法生成 PDF。") }
+        let scale = box.width / sheets.size.width
+        for index in 0..<sheets.count {
+            let config = WKPDFConfiguration()
+            config.rect = CGRect(x: 0, y: CGFloat(index) * sheets.step, width: sheets.size.width, height: sheets.size.height)
+            guard let page = PDFDocument(data: try await webView.pdf(configuration: config))?.page(at: 0), let source = page.pageRef else {
+                throw Failure(message: "系统没有生成 PDF。")
+            }
+            context.beginPDFPage(nil)
+            context.saveGState()
+            context.scaleBy(x: scale, y: scale)
+            context.drawPDFPage(source)
+            context.restoreGState()
+            for note in page.annotations {
+                guard let url = (note.action as? PDFActionURL)?.url ?? note.url, !url.isFileURL else { continue }
+                context.setURL(url as CFURL, for: note.bounds.applying(CGAffineTransform(scaleX: scale, y: scale)))
+            }
+            context.endPDFPage()
+        }
+        context.closePDF()
+        return PDFTextRepair.repair(data as Data)
+    }
+
+    /// 每张纸一张图片
+    func resumeImages(scale: CGFloat, write: (_ image: CGImage, _ index: Int, _ count: Int) async throws -> Void) async throws {
+        guard let sheets = try await sheets() else { throw Failure(message: "这篇文稿不是简历。") }
+        webView.setFrameSize(sheets.size)
+        for index in 0..<sheets.count {
+            let y = CGFloat(index) * sheets.step
+            let scrolled = (try await call("window.scrollTo(0, y); return window.scrollY", ["y": Double(y)]) as? NSNumber)?.doubleValue ?? 0
+            try await write(try await snapshot(CGRect(origin: CGPoint(x: 0, y: y - scrolled), size: sheets.size), scale: scale), index, sheets.count)
+        }
+    }
+
     @objc private func printed(_ operation: NSPrintOperation, success: Bool, contextInfo: UnsafeMutableRawPointer?) {
         printing?.resume(returning: success)
         printing = nil
@@ -148,10 +206,17 @@ final class ExportPage: NSObject, WKNavigationDelegate {
 
     // MARK: Word
 
-    func word(title: String) async throws -> Data {
+    func word(title: String, resume: ResumeState? = nil) async throws -> Data {
+        var photo: Data?
+        if resume != nil {
+            _ = try await sheets()
+            if let src = try await call("return document.querySelector('.mp-photo')?.src || ''") as? String, let url = URL(string: src), url.isFileURL {
+                photo = DocxWriter.portrait(url)
+            }
+        }
         guard let json = try await call("return JSON.stringify(MarkPeak.wordModel())") as? String else { throw Failure(message: "没有可以导出的内容。") }
         let blocks = try JSONDecoder().decode([WordBlock].self, from: Data(json.utf8))
-        var writer = DocxWriter(title: title)
+        var writer = DocxWriter(title: title, resume: resume, photo: photo)
         for run in blocks.flatMap(\.allRuns) {
             guard let shot = run.shot else { continue }
             // 本地位图直接放原图，其余（公式、图表、网络图片、SVG）截图

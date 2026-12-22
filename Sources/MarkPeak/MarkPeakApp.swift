@@ -6,7 +6,7 @@ struct MarkPeakApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
 
     var body: some Scene {
-        DocumentGroup(newDocument: MarkdownDocument()) { file in
+        DocumentGroup(newDocument: MarkdownDocument.blank()) { file in
             ContentView(document: file.$document, fileURL: file.fileURL)
         }
         .defaultSize(width: 1040, height: 780)
@@ -187,6 +187,8 @@ struct MarkPeakCommands: Commands {
             }
             .disabled(!enabled)
         }
+
+        CommandMenu("简历") { ResumeCommands(session: session) }
 
         CommandGroup(before: .toolbar) {
             ForEach(DocumentSession.Mode.allCases) { mode in

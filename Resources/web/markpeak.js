@@ -113,6 +113,23 @@
     }
   });
 
+  // 简历中「### 公司 · 职位 | 2022.03 - 至今」竖线后的内容靠右。编辑时同样是一个片段，写回时补上竖线
+  md.core.ruler.push('markpeak_entry_date', (state) => {
+    if (!resume) return;
+    state.tokens.forEach((token, i) => {
+      if (token.type !== 'heading_open' || !/^h[2-4]$/.test(token.tag)) return;
+      const children = state.tokens[i + 1].children;
+      const last = children[children.length - 1];
+      const found = last?.type === 'text' && /^([\s\S]*?)(\s*[|｜]\s*)([^|｜]*\S)\s*$/.exec(last.content);
+      if (!found) return;
+      last.content = found[1];
+      const date = new state.Token('mp_raw', '', 0);
+      date.content = found[3];
+      date.meta = { kind: 'date', bar: found[2] };
+      children.push(date);
+    });
+  });
+
   // GFM 任务列表：- [ ] / - [x]
   md.core.ruler.after('inline', 'markpeak_task_lists', (state) => {
     const tokens = state.tokens;
@@ -332,8 +349,9 @@
     }
   });
   md.renderer.rules.mp_raw = (tokens, idx) => {
-    const { content, markup, meta: { kind } } = tokens[idx];
+    const { content, markup, meta: { kind, bar } } = tokens[idx];
     const shown = escapeHtml(content);
+    if (kind === 'date') return `<span class="mp-date" data-mp-raw="${escapeHtml(bar + content)}" data-mp-bar="${escapeHtml(bar)}">${shown}</span>`;
     if (kind === 'char') return `<span data-mp-raw="${escapeHtml(markup)}" data-mp-text="${shown}">${shown}</span>`;
     return `<span class="mp-${kind}" data-mp-raw="${shown}">${shown}</span>`;
   };
@@ -631,6 +649,7 @@
     document.body.append(outline);
     outline.hidden = !outline.hidden;
     document.body.classList.toggle('with-outline', !outline.hidden);
+    layoutResume();
     updateOutline();
   }
   let syncScroll = false, syncTimer = 0;
@@ -675,6 +694,187 @@
       document.head.appendChild(script);
     }));
     return scripts.get(name);
+  }
+
+  // ---------- 简历：文首信息里写了 resume 的文稿按 A4 纸排版 ----------
+  const SHEET = { width: 794, height: 1123, gap: 24 }; // 96 dpi 下的 A4
+  const CV_MARGINS = { classic: [48, 62, 44], modern: [50, 58, 44], serif: [54, 68, 48] }; // 上、左右、下
+  let resume = null;
+  let exactSheets = false; // 导出页：不缩放、不留边
+  let sheetCount = 0;
+  let layoutTimer = 0;
+  let resumeSent = '';
+  function readResume(src) {
+    const text = /^---[ \t]*\r?\n([\s\S]*?)\r?\n(?:---|\.\.\.)[ \t]*(?:\r?\n|$)/.exec(src)?.[1];
+    if (!text) return null;
+    const get = (key) => (new RegExp(`^${key}:[ \\t]*(.*)$`, 'mi').exec(text)?.[1] || '').replace(/\s+#.*$/, '').trim().replace(/^(["'])(.*)\1$/, '$2');
+    const style = get('resume').toLowerCase();
+    if (!style || /^(false|no|off)$/.test(style)) return null;
+    const color = get('color');
+    return {
+      style: CV_MARGINS[style] ? style : 'classic',
+      color: /^#[0-9a-f]{6}$/i.test(color) ? color : '#1F4E8C',
+      photo: get('photo'),
+      photoWidth: Math.min(40, Math.max(18, parseFloat(get('photo-width')) || 26)),
+      onePage: /^(true|yes|on)$/i.test(get('one-page')),
+      job: get('job'),
+      base: get('base'),
+    };
+  }
+
+  function applyResume() {
+    const root = $content();
+    document.body.classList.toggle('mp-resume', !!resume);
+    root.classList.toggle('mp-cv', !!resume);
+    if (resume) {
+      const [top, side, bottom] = CV_MARGINS[resume.style];
+      root.dataset.cv = resume.style;
+      const vars = { accent: resume.color, top: `${top}px`, side: `${side}px`, bottom: `${bottom}px`, photo: `${(resume.photoWidth * 96 / 25.4).toFixed(1)}px` };
+      for (const [name, value] of Object.entries(vars)) root.style.setProperty(`--cv-${name}`, value);
+      root.toggleAttribute('data-cv-photo', !!resume.photo);
+      return;
+    }
+    clearTimeout(layoutTimer);
+    root.removeAttribute('style');
+    root.removeAttribute('data-cv');
+    root.removeAttribute('data-cv-photo');
+    document.getElementById('cv-layer')?.remove();
+    sheetCount = 0;
+    if (resumeSent) { resumeSent = ''; post({ type: 'resume', state: null }); }
+  }
+
+  function photoImage() {
+    const img = make('img', 'mp-photo');
+    img.alt = '证件照';
+    img.setAttribute('src', /^[a-z][a-z0-9+.-]*:/i.test(resume.photo) ? resume.photo : resume.photo.split('/').map(encodeURIComponent).join('/'));
+    return img;
+  }
+
+  function scheduleLayout() {
+    if (!resume) return;
+    clearTimeout(layoutTimer);
+    layoutTimer = setTimeout(layoutResume, 160);
+  }
+
+  // 依次确定疏密、分页和缩放。屏幕上的每张纸就是 PDF 里的一页
+  function layoutResume() {
+    clearTimeout(layoutTimer);
+    if (!resume) return;
+    const root = $content();
+    const scroll = window.scrollY;
+    const [top, , bottom] = CV_MARGINS[resume.style];
+    const limit = SHEET.height - top - bottom;
+    root.querySelectorAll('.mp-gap').forEach((el) => el.remove());
+    root.querySelectorAll('[data-mp-break]').forEach((el) => el.removeAttribute('data-mp-break'));
+    const section = root.querySelector(':scope > h2');
+    for (const el of root.children) el.toggleAttribute('data-mp-head', !!section && !el.classList.contains('mp-photo') && !!(el.compareDocumentPosition(section) & Node.DOCUMENT_POSITION_FOLLOWING));
+
+    const width = document.body.clientWidth;
+    const scale = exactSheets ? 1 : Math.min(1, Math.max(0.3, (width - 40) / SHEET.width));
+    const left = exactSheets ? 0 : Math.max(20, (width - SHEET.width * scale) / 2);
+    const offset = exactSheets ? 0 : 20;
+    root.style.transform = `translate(${left}px, ${offset}px) scale(${scale})`;
+    root.style.minHeight = '0';
+    const origin = () => root.getBoundingClientRect().top;
+    const topOf = (el) => (el.getBoundingClientRect().top - origin()) / scale;
+    const bottomOf = (el) => (el.getBoundingClientRect().bottom - origin()) / scale;
+    const last = Array.from(root.children).findLast((el) => !el.classList.contains('mp-photo') && (el.textContent.trim() || el.querySelector('img, svg, input') || el.tagName === 'HR'));
+    const photoBottom = resume.photo ? top + resume.photoWidth * 96 / 25.4 * 7 / 5 + 8 : 0;
+
+    // t 从 -1（最紧凑，正文 9 磅）到 0（默认 10.5 磅）再到 1（最宽松）
+    const density = (t) => {
+      const mix = (tight, normal, loose) => (t < 0 ? normal + (normal - tight) * t : normal + (loose - normal) * t);
+      root.style.setProperty('--cv-size', `${mix(12, 14, 14.8).toFixed(3)}px`);
+      root.style.setProperty('--cv-line', mix(1.42, 1.62, 1.78).toFixed(4));
+      root.style.setProperty('--cv-gap', mix(0.5, 1, 1.5).toFixed(4));
+      root.style.setProperty('--cv-clear', '0px');
+      if (photoBottom && section) root.style.setProperty('--cv-clear', `${Math.max(0, photoBottom - topOf(section)).toFixed(1)}px`);
+      return last ? Math.max(bottomOf(last), section ? 0 : photoBottom) - top : 0;
+    };
+    let used = density(0);
+    let overflow = 0;
+    if (resume.onePage && last) {
+      const room = limit - 1;
+      if (density(1) > room) {
+        used = density(-1);
+        if (used > room) {
+          overflow = Math.max(1, Math.ceil((used - room) / (12 * 1.42)));
+        } else {
+          let fits = -1;
+          let over = 1;
+          for (let i = 0; i < 9; i++) {
+            const t = (fits + over) / 2;
+            if (density(t) <= room) fits = t; else over = t;
+          }
+          used = density(fits);
+        }
+      }
+    }
+
+    // 不拆开列表项，标题不留在页尾
+    const breaks = [];
+    if (used > limit) {
+      const atoms = Array.from(root.querySelectorAll('h1, h2, h3, h4, h5, h6, p, li, pre, table, hr, blockquote'))
+        .filter((el) => !el.parentElement.closest('li p, blockquote, table, pre') && !(el.tagName === 'P' && el.closest('li, blockquote')) && el !== editTail);
+      const end = (el) => (el.tagName === 'LI' && el.querySelector('ul, ol') ? topOf(el.querySelector('ul, ol')) : bottomOf(el));
+      let start = top;
+      for (let i = 0; i < atoms.length; i++) {
+        if (end(atoms[i]) - start <= limit || topOf(atoms[i]) <= start + 1) continue;
+        while (i > 0 && /^H[1-6]$/.test(atoms[i - 1].tagName) && topOf(atoms[i - 1]) > start + 1) i--;
+        breaks.push(atoms[i]);
+        start = topOf(atoms[i]);
+      }
+    }
+    sheetCount = breaks.length + 1;
+
+    let layer = document.getElementById('cv-layer');
+    if (!layer) {
+      layer = make('div');
+      layer.id = 'cv-layer';
+      layer.setAttribute('aria-hidden', 'true');
+      document.body.prepend(layer);
+    }
+    layer.style.transform = root.style.transform;
+    const box = (className, y, height) => {
+      const el = make('div', className);
+      el.style.top = `${y}px`;
+      if (height) el.style.height = `${height}px`;
+      return el;
+    };
+    if (editable) {
+      // 可编辑内容里不能插入空隙：一张长纸，在换页处画线
+      const height = Math.max(SHEET.height, (last ? bottomOf(last) : 0) + bottom);
+      root.style.minHeight = `${height}px`;
+      const lines = breaks.map((el, i) => {
+        const line = box('mp-page-line', topOf(el) - 5);
+        line.dataset.page = `第 ${i + 2} 页`;
+        return line;
+      });
+      layer.replaceChildren(box('mp-sheet', 0, height), ...lines);
+      if (resume.photo) {
+        const img = photoImage();
+        layer.append(img);
+        layer.style.cssText += root.style.cssText.match(/--cv-[^;]+;/g).join('');
+        resolveURLs(layer);
+      }
+    } else {
+      breaks.forEach((el, i) => {
+        el.setAttribute('data-mp-break', '');
+        const gap = make('div', 'mp-gap');
+        gap.style.height = '1px';
+        el.before(gap);
+        gap.style.height = `${1 + (i + 1) * (SHEET.height + SHEET.gap) + top - topOf(el)}px`;
+      });
+      root.style.minHeight = `${sheetCount * (SHEET.height + SHEET.gap) - SHEET.gap}px`;
+      layer.replaceChildren(...Array.from({ length: sheetCount }, (_, i) => box('mp-sheet', i * (SHEET.height + SHEET.gap), SHEET.height)));
+    }
+    root.style.marginBottom = exactSheets ? '0' : `${(offset * 2 - root.offsetHeight * (1 - scale)).toFixed(1)}px`;
+    if (window.scrollY !== scroll) window.scrollTo(0, scroll);
+    scheduleThumb();
+
+    const state = { ...resume, pages: sheetCount, overflow, name: root.querySelector('h1')?.textContent.trim() || '' };
+    const key = JSON.stringify(state);
+    if (key !== resumeSent) { resumeSent = key; post({ type: 'resume', state }); }
   }
 
   const CALLOUTS = { note: '说明', tip: '提示', important: '重要', warning: '注意', caution: '警告' };
@@ -783,7 +983,21 @@
       root.append(make('section', 'mp-footnotes', list));
       changed = true;
     }
-    if (front) {
+    if (resume) {
+      for (const date of root.querySelectorAll('h2 > .mp-date, h3 > .mp-date, h4 > .mp-date')) {
+        const title = make('span', 'mp-entry-title');
+        while (date.previousSibling) title.prepend(date.previousSibling);
+        date.before(title);
+        date.parentElement.classList.add('mp-entry');
+      }
+      if (resume.photo) {
+        const img = photoImage();
+        root.prepend(img);
+        resolveURLs(root);
+      }
+      changed = true;
+    }
+    if (front && !resume) {
       const box = make('div', 'mp-front');
       if (front.rows) {
         for (const { key, values } of front.rows) box.append(make('span', 'mp-front-key', key), make('span', 'mp-front-value', values.join('、')));
@@ -814,7 +1028,10 @@
     }
     const plain = !enhanced;
     await enhance($content(), stale, () => { enhanced = true; });
-    if (!stale() && enhanced && (plain || $content().querySelector('.mp-math, .mp-diagram'))) settle();
+    if (!stale() && enhanced && (plain || $content().querySelector('.mp-math, .mp-diagram'))) {
+      layoutResume();
+      settle();
+    }
     if (!stale() && enhanced) {
       find.index = null;
       if (find.q) runFind(find.q, true, false);
@@ -893,7 +1110,9 @@
   }
 
   function render(src, base, edit, revision) {
-    const canReuse = !enhanced && !editedSinceRender && !observer?.takeRecords().length && baseHref === (base || '');
+    const wasResume = !!resume;
+    resume = readResume(String(src || ''));
+    const canReuse = !enhanced && !editedSinceRender && !observer?.takeRecords().length && baseHref === (base || '') && wasResume === !!resume;
     stopObserving();
     baseHref = base || '';
     anchor = shiftLine(anchor, markdown, String(src || ''));
@@ -922,6 +1141,8 @@
     enhanced = !edit && extended;
     applyMode(!!edit);
     enhancing = enhancePreview().catch(() => {});
+    applyResume();
+    layoutResume();
     updateOutline();
     restoreAnchor();
     if (find.q) runFind(find.q, true, false);
@@ -941,6 +1162,7 @@
     } else {
       applyMode(edit);
       enhancing = enhancePreview().catch(() => {});
+      layoutResume();
     }
     return { rebuilt, ...findInfo() };
   }
@@ -1487,6 +1709,7 @@
     updateEditingHint();
     editedSinceRender = true;
     scheduleEmit();
+    scheduleLayout();
   }
 
   function scheduleEmit() {
@@ -1975,6 +2198,12 @@
   // 按源码显示的片段：没改过就写回原文，紧挨着输入的文字照常处理
   function rawText(el, raw) {
     const text = lineText(el);
+    // 日期改过也保留前面的竖线。在标题末尾回车时 WebKit 会把这个片段带进新段落，那里按普通文字处理
+    const bar = el.getAttribute('data-mp-bar');
+    if (bar !== null) {
+      if (!el.closest('h2, h3, h4') || !text.trim()) return inlineMd(el);
+      return literal(bar) + (bar + text === raw ? literal(text) : escapeText(text));
+    }
     const shown = el.getAttribute('data-mp-text') ?? raw;
     // 紧挨着数字或 $ 的公式不再是公式，按普通文字处理
     const isolated = raw[0] !== '$' || (!/[\d$]/.test(outerChar(el, true)) && outerChar(el, false) !== '$');
@@ -2309,6 +2538,23 @@
   }
 
   // 单独一行 ```lang 回车 → 代码块；--- 回车 → 分割线
+  // 日期靠右浮动，WebKit 会把它当成独立的块来拆分。在标题末尾或日期里回车，直接在标题下方另起一段
+  function leaveEntryTitle() {
+    const date = selClosest('h2, h3, h4')?.querySelector(':scope > .mp-date');
+    const sel = getSelection();
+    if (!date || !sel.isCollapsed) return false;
+    if (!date.contains(sel.anchorNode)) {
+      const rest = document.createRange();
+      rest.setStart(sel.anchorNode, sel.anchorOffset);
+      rest.setEndBefore(date);
+      if (rest.toString().trim()) return false;
+    }
+    const paragraph = emptyP();
+    date.parentElement.after(paragraph);
+    caretAt(paragraph);
+    return true;
+  }
+
   function shortcutOnEnter() {
     const block = selClosest('p');
     if (!block || block.closest('li, blockquote, td, th')) return false;
@@ -2995,6 +3241,8 @@
         exec('insertLineBreak');
       } else if (selClosest('td, th')) {
         e.preventDefault();
+      } else if (!e.shiftKey && leaveEntryTitle()) {
+        e.preventDefault();
       } else if (!e.shiftKey && (shortcutOnEnter() || continueTask())) {
         e.preventDefault();
       }
@@ -3267,7 +3515,7 @@
 
   // 去掉界面元素与内部属性
   function clean(root) {
-    root.querySelectorAll('.code-copy, .code-lang, .mp-front').forEach((el) => el.remove());
+    root.querySelectorAll('.code-copy, .code-lang, .mp-front, .mp-gap').forEach((el) => el.remove());
     root.querySelectorAll('mark.mp-find, .mp-raw').forEach((el) => el.replaceWith(...el.childNodes));
     // 公式只留 MathML：不依赖 KaTeX 样式，也不会把两种排版都显示出来
     root.querySelectorAll('.katex').forEach((el) => el.replaceWith(el.querySelector('math') || el.textContent));
@@ -3324,6 +3572,8 @@
     for (const el of root.querySelectorAll('blockquote > p:last-child')) {
       special.set(el, `${special.get(el) ?? styles.p}margin-bottom:0;`);
     }
+    for (const el of root.querySelectorAll('.mp-date')) special.set(el, 'float:right;font-weight:400;font-size:.88em;color:#6B6F7B;');
+    for (const el of root.querySelectorAll('.mp-photo')) special.set(el, 'float:right;width:98px;height:137px;object-fit:cover;margin:0 0 8px 16px;');
     for (const el of root.querySelectorAll('.mp-footnotes')) {
       special.set(el, 'margin-top:2.4em;padding-top:1em;border-top:1px solid #E7E4DC;font-size:.88em;color:#5F6370;');
     }
@@ -3464,7 +3714,9 @@
     if (!editable && !moved && anchor > 0) restoreAnchor();
   }
   document.addEventListener('load', (event) => {
-    if (event.target instanceof HTMLImageElement && $content()?.contains(event.target)) settle();
+    if (!(event.target instanceof HTMLImageElement) || !$content()?.contains(event.target)) return;
+    scheduleLayout();
+    settle();
   }, true);
   // 源码在阅读位置之前增删了几行，位置跟着平移
   function shiftLine(line, before, after) {
@@ -3502,7 +3754,9 @@
     });
   }, { passive: true });
   window.addEventListener('resize', () => {
-    if (window.innerWidth !== anchorWidth) restoreAnchor();
+    if (window.innerWidth === anchorWidth) return;
+    layoutResume();
+    restoreAnchor();
   });
 
   // 排好版的正文。编辑时公式、图表和脚注显示为源码，另外渲染一份
@@ -3531,6 +3785,16 @@
       img.addEventListener('error', done, { once: true });
     })));
     await Promise.race([loaded, new Promise((done) => setTimeout(done, 10000))]);
+    layoutResume();
+  }
+
+  // 简历导出：按原始大小排版，返回页数和每张纸的位置
+  function sheets() {
+    if (!resume) return null;
+    exactSheets = true;
+    document.body.classList.add('mp-exact');
+    layoutResume();
+    return { count: sheetCount, width: SHEET.width, height: SHEET.height, step: SHEET.height + SHEET.gap };
   }
 
   // 打印时 WebKit 会把链接的位置写进 PDF。在标题和脚注前放看不见的链接，导出后据此生成书签和页内跳转
@@ -3589,8 +3853,13 @@
         if (node.nodeType !== 1 || SKIP_TAGS.has(node.tagName) || node.hidden) continue;
         if (node.classList.contains('mp-math')) into.push({ ...formula(node), ...format });
         else if (node.classList.contains('mp-note-back')) continue;
+        else if (node.classList.contains('mp-date')) {
+          into.push({ tab: 1 });
+          runs(node.childNodes, { ...format, muted: 1 }, into);
+        }
         else if (node.tagName === 'BR') into.push({ br: 1 });
         else if (node.tagName === 'INPUT') into.push({ text: node.checked ? '☑ ' : '☐ ' });
+        else if (node.classList.contains('mp-photo')) continue;
         else if (node.tagName === 'IMG') {
           const alt = node.getAttribute('alt') || '';
           into.push(node.naturalWidth && shot(node, { alt, src: node.src }) || { text: alt || '图片' });
@@ -3628,11 +3897,12 @@
         if (!unit.el) { text(unit.inline, place); continue; }
         const el = unit.el;
         const tag = el.tagName;
-        if (/^H[1-6]$/.test(tag)) text(el.childNodes, place, { heading: Number(tag[1]), id: el.id });
+        const head = resume && el.hasAttribute('data-mp-head') ? 1 : undefined;
+        if (/^H[1-6]$/.test(tag)) text(el.childNodes, place, { heading: Number(tag[1]), id: el.id, head });
         else if (tag === 'P') {
           if (el.classList.contains('mp-math-block') || (el.children.length === 1 && el.querySelector(':scope > .mp-math .katex-display') && el.textContent.trim() === el.firstElementChild.textContent.trim())) text(el.childNodes, place, { align: 'center' });
           else if (blockUnits(el).some((u) => u.el)) walk(el, place);
-          else text(el.childNodes, place, el.classList.contains('mp-callout-title') ? { title: 1 } : { align: { center: 'center', right: 'right' }[el.style.textAlign || el.getAttribute('align')] });
+          else text(el.childNodes, place, el.classList.contains('mp-callout-title') ? { title: 1 } : { head, align: { center: 'center', right: 'right' }[el.style.textAlign || el.getAttribute('align')] });
         } else if (tag === 'HR') out.push({ kind: 'rule' });
         else if (tag === 'UL' || tag === 'OL') {
           const list = { id: ++lists, ordered: tag === 'OL', level: place.list ? place.list.level + 1 : 0, start: Number(el.getAttribute('start') || 1),
@@ -3676,7 +3946,19 @@
   }
 
   window.MarkPeak = {
-    toggleOutline, refreshImages, ready, markTargets, pageBreaks, wordModel, shotRect,
+    toggleOutline, refreshImages, ready, markTargets, pageBreaks, wordModel, shotRect, sheets,
+    // 修改文首信息、修正文字：和可视化编辑走同一条写回通道，可以撤销
+    rewrite(next) {
+      flushEdits();
+      if (rejected || next === markdown) return;
+      const change = textChange(markdown, next);
+      const baseLength = markdown.length;
+      undoStack.push({ offset: change.offset, removed: markdown.slice(change.offset, change.offset + change.length), inserted: change.replacement, time: -Infinity });
+      redoStack.length = 0;
+      render(next, baseHref, editable, renderRevision);
+      post({ type: 'edited', revision: renderRevision, sequence: ++editSequence, baseLength, ...change });
+      reportState();
+    },
     openAt(line) { anchor = line; },
     reveal(line) { scrollToLine(line, false); anchor = line; },
     restyled() { restoreAnchor(); scheduleThumb(); },
@@ -3741,7 +4023,9 @@
       for (const img of root.querySelectorAll('img[data-mp-src]')) images[img.getAttribute('src')] = img.getAttribute('data-mp-src');
       const copy = document.createElement('div');
       if (editable || !blank) copy.innerHTML = root.innerHTML;
-      return { body: clean(copy).innerHTML, title, images };
+      // 简历的样式、疏密写在正文容器上，导出后保持同样的版面
+      const cv = resume && { style: resume.style, photo: !!resume.photo, vars: ($content().style.cssText.match(/--cv-[^;]+/g) || []).join('; ') };
+      return { body: clean(copy).innerHTML, title, images, cv };
     },
   };
 })();
