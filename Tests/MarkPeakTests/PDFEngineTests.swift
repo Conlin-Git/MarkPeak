@@ -377,6 +377,64 @@ final class PDFEngineTests: XCTestCase {
         XCTAssertTrue(session.canEdit)
     }
 
+    /// 只设了权限密码的文件不输密码也能打开。解除限制后，固化要真的生效，重新读取后也不能退回只读
+    func testOwnerPasswordSurvivesFlattenAndDiscard() async throws {
+        let few = NSNumber(value: PDFAccessPermissions.allowsLowQualityPrinting.rawValue), sign = try signature()
+        for user in [nil, "open"] {
+            var options: [PDFDocumentWriteOption: Any] = [.ownerPasswordOption: "own", .accessPermissionsOption: few]
+            options[.userPasswordOption] = user
+            let file = try locked(options), session = await opened(file, password: user)
+            XCTAssertTrue(session.isRestricted)
+            XCTAssertTrue(session.unlockEditing("own"))
+            for index in 0..<4 {
+                let page = session.document!.page(at: index)!, crop = page.bounds(for: .cropBox)
+                session.place(sign, on: page, at: CGPoint(x: crop.midX, y: crop.midY))
+            }
+            let shown = (0..<4).map { region(session.document!.page(at: $0)!, isRed) }
+            try await session.save(flattens: true)
+            XCTAssertTrue(session.canEdit, "固化后仍可编辑")
+            session.rotate([session.document!.page(at: 0)!], by: 90)
+            session.discardChanges()
+            for _ in 0..<100 where session.document?.page(at: 0)?.rotation != 0 { try await Task.sleep(for: .milliseconds(20)) }
+            XCTAssertEqual(session.document?.page(at: 0)?.rotation, 0)
+            XCTAssertTrue(session.canEdit, "放弃修改后仍可编辑")
+            let plain = folder.appendingPathComponent("无密码-\(user ?? "").pdf")
+            try await session.write(to: plain, removesPassword: true)
+            XCTAssertEqual(PDFDocument(url: plain)?.isEncrypted, false)
+
+            // 别人打开时限制还在，签名已经画进页面
+            let saved = try XCTUnwrap(PDFDocument(url: file))
+            XCTAssertEqual(saved.isLocked, user != nil)
+            if let user { saved.unlock(withPassword: user) }
+            XCTAssertNotEqual(saved.permissionsStatus, .owner)
+            XCTAssertFalse(saved.allowsDocumentChanges)
+            for index in 0..<4 {
+                XCTAssertEqual(saved.page(at: index)?.annotations.compactMap(\.type), ["Link"], "第 \(index + 1) 页签名不再是批注")
+                XCTAssertEqual(saved.page(at: index)?.rotation, index * 90)
+                assertClose(region(saved.page(at: index)!, isRed), shown[index], "第 \(index + 1) 页签名位置")
+            }
+        }
+    }
+
+    /// 没有输过权限密码的，重新读取后限制照旧；打开密码就是权限密码的，一直可以编辑
+    func testReloadDoesNotLiftRestrictions() async throws {
+        let few = NSNumber(value: PDFAccessPermissions.allowsLowQualityPrinting.rawValue)
+        let cases: [(options: [PDFDocumentWriteOption: Any], password: String?, edits: Bool)] = [
+            ([:], nil, true),
+            ([.userPasswordOption: "open", .ownerPasswordOption: "open"], "open", true),
+            ([.ownerPasswordOption: "own", .accessPermissionsOption: few], nil, false),
+            ([.userPasswordOption: "open", .ownerPasswordOption: "own", .accessPermissionsOption: few], "open", false),
+        ]
+        for (index, item) in cases.enumerated() {
+            let session = await opened(try locked(item.options), password: item.password)
+            XCTAssertEqual(session.canEdit, item.edits, "第 \(index) 种")
+            if !item.edits { XCTAssertFalse(session.unlockEditing("nope")) }
+            await session.load()
+            guard case .ready = session.stage else { XCTFail("第 \(index) 种不应再问密码"); continue }
+            XCTAssertEqual(session.canEdit, item.edits, "重新读取后，第 \(index) 种")
+        }
+    }
+
     // MARK: 保存
 
     /// 后台写盘时窗口还在读同一份文档，这期间后台不能改动它的批注

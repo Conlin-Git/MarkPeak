@@ -59,7 +59,9 @@ enum PDFFiles {
 
     private static func reopen(_ url: URL, password: String?) throws -> PDFDocument {
         guard let document = PDFDocument(url: url) else { throw Failure.write }
-        if document.isLocked { guard document.unlock(withPassword: password ?? "") else { throw Failure.write } }
+        // 只设了权限密码的文件不解锁也能打开，但改不了，固化会悄悄失效
+        if document.isEncrypted, let password { document.unlock(withPassword: password) }
+        guard !document.isLocked else { throw Failure.write }
         return document
     }
 

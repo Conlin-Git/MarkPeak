@@ -96,7 +96,8 @@ final class PDFSession: SavableSession {
         selected = nil
         stampCount = 0
         guard let opened = loaded.document else { stage = .failed; return }
-        if opened.isLocked, let password { opened.unlock(withPassword: password) }
+        // 只设了权限密码的文件不锁，也要解锁，否则会退回只读
+        if opened.isEncrypted, let password { opened.unlock(withPassword: password) }
         document = opened
         opened.isLocked ? (stage = .locked) : show()
         changed()
