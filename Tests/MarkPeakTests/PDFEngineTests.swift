@@ -357,6 +357,109 @@ final class PDFEngineTests: XCTestCase {
         session.delete((0..<2).map { session.document!.page(at: $0)! })
         XCTAssertEqual(session.document?.pageCount, 2)
         XCTAssertFalse(session.hasUnsavedChanges)
+        // 同一页重复给几次，或者混进已经不在文档里的页，都只删真正选中的
+        let page = session.document!.page(at: 0)!, stray = PDFDocument(url: try raw())!.page(at: 0)!
+        session.delete([stray])
+        XCTAssertFalse(session.hasUnsavedChanges)
+        session.delete([page, page, stray])
+        XCTAssertEqual(titles(session.document!), [1])
+        session.undo()
+        XCTAssertEqual(titles(session.document!), [0, 1])
+    }
+
+    /// 选文件的面板开着时页数可能变少，原来算好的位置会越界
+    func testInsertPositionIsClamped() async throws {
+        let session = await opened(try raw(rotates: [0, 0, 0])), document = session.document!, other = try raw(rotates: [0])
+        session.merge([other], at: 9)
+        XCTAssertEqual(titles(document), [0, 1, 2, 0])
+        session.undo()
+        session.merge([other], at: -3)
+        XCTAssertEqual(titles(document), [0, 0, 1, 2])
+        session.undo()
+        session.move([document.page(at: 0)!], to: 99)
+        XCTAssertEqual(titles(document), [1, 2, 0])
+        session.move([document.page(at: 2)!, PDFPage()], to: -1)
+        XCTAssertEqual(titles(document), [0, 1, 2])
+        while session.hasUnsavedChanges { session.undo() }
+        XCTAssertEqual(titles(document), [0, 1, 2])
+    }
+
+    /// 插入一页的代价随文件变大，千页文件里把第一页拖到最后，逐页重排会卡几十秒
+    func testMovingPagesInsertsAsFewAsPossible() async throws {
+        let method = try XCTUnwrap(class_getInstanceMethod(PDFDocument.self, #selector(PDFDocument.insert(_:at:))))
+        typealias Original = @convention(c) (PDFDocument, Selector, PDFPage, Int) -> Void
+        let original = method_getImplementation(method), call = unsafeBitCast(original, to: Original.self)
+        var inserted = 0
+        let spy: @convention(block) (PDFDocument, PDFPage, Int) -> Void = { document, page, index in
+            inserted += 1
+            call(document, #selector(PDFDocument.insert(_:at:)), page, index)
+        }
+        let session = await opened(try raw(rotates: Array(repeating: 0, count: 40))), document = session.document!
+        method_setImplementation(method, imp_implementationWithBlock(spy))
+        defer { method_setImplementation(method, original) }
+        let pages = (0..<40).map { document.page(at: $0)! }
+        for (moved, index, expected) in [([0], 40, 1), ([39], 0, 1), (Array(0..<30), 31, 1), (Array(10..<40), 9, 1), ([3, 20], 10, 2), (Array(0..<15) + [39], 16, 2), (Array(0..<10) + [30], 11, 2)] {
+            inserted = 0
+            session.move(moved.map { pages[$0] }, to: index)
+            XCTAssertEqual(inserted, expected, "\(moved.count) 页移到 \(index)")
+            session.undo()
+            XCTAssertEqual(inserted, expected * 2, "撤销也一样")
+            XCTAssertTrue((0..<40).allSatisfy { document.page(at: $0) === pages[$0] })
+        }
+    }
+
+    /// 随机移动、删除、插入、签名、撤销和重做，页序、签名数和链接去处每一步都和按数组推算的一致
+    func testRandomPageOperationsMatchModel() async throws {
+        let file = try raw(rotates: Array(repeating: 0, count: 12)), other = try raw(rotates: [90, 0]), sign = try signature()
+        let session = await opened(file), document = session.document!
+        var random = Seeded(state: 20261223), states = [(0..<12).map { document.page(at: $0)! }], at = 0
+        func pick(_ limit: Int) -> [PDFPage] { (0..<Int.random(in: 1...limit, using: &random)).map { _ in states[at].randomElement(using: &random)! } }
+        for step in 0..<400 {
+            let now = states[at]
+            var next: [PDFPage]?
+            switch Int.random(in: 0..<10, using: &random) {
+            case 0...3:
+                let pages = Set(pick(6).map(ObjectIdentifier.init)), index = Int.random(in: 0...now.count, using: &random), isPicked = { (page: PDFPage) in pages.contains(ObjectIdentifier(page)) }
+                next = now[..<index].filter { !isPicked($0) } + now.filter(isPicked) + now[index...].filter { !isPicked($0) }
+                if zip(now, next!).allSatisfy({ $0 === $1 }) { next = nil }
+                session.move(now.filter(isPicked), to: index)
+            case 4 where now.count > 6:
+                let pages = pick(3)
+                next = now.filter { page in !pages.contains { $0 === page } }
+                session.delete(pages)
+            case 5 where now.count < 20:
+                let index = Int.random(in: 0...now.count, using: &random)
+                session.merge([other], at: index)
+                next = now[..<index] + [document.page(at: index)!, document.page(at: index + 1)!] + now[index...]
+            case 6:
+                session.place(sign, on: pick(1)[0], at: CGPoint(x: 100, y: 400))
+                next = now
+            case 7, 8: if at > 0 { at -= 1 }; session.undo()
+            default: if at < states.count - 1 { at += 1 }; session.redo()
+            }
+            if let next {
+                states.removeSubrange((at + 1)...)
+                states.append(next)
+                at += 1
+            }
+            guard document.pageCount == states[at].count, zip(0..., states[at]).allSatisfy({ document.page(at: $0) === $1 }) else { return XCTFail("第 \(step) 步页序不对") }
+            XCTAssertEqual(session.stampCount, states[at].reduce(0) { $0 + $1.annotations.filter(\.isSignature).count }, "第 \(step) 步签名数")
+        }
+        XCTAssertGreaterThan(states.count, 30)
+        let shown = titles(document), links = (0..<document.pageCount).map { index in document.page(at: index)!.annotations.compactMap { $0.jump?.page.map(document.index(for:)) } }
+        try await session.save()
+        let saved = PDFDocument(url: file)!
+        XCTAssertEqual(titles(saved), shown)
+        XCTAssertEqual((0..<saved.pageCount).map { index in saved.page(at: index)!.annotations.compactMap { $0.jump?.page.map(saved.index(for:)) } }, links)
+    }
+    private struct Seeded: RandomNumberGenerator {
+        var state: UInt64
+        mutating func next() -> UInt64 {
+            state ^= state << 13
+            state ^= state >> 7
+            state ^= state << 17
+            return state
+        }
     }
 
     func testExportSelectedPages() async throws {

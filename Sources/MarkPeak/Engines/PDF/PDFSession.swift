@@ -153,7 +153,7 @@ final class PDFSession: SavableSession {
         for index in 0..<document.pageCount where !scanned {
             guard document === self.document else { return }
             document.page(at: index)?.annotations.forEach { _ = $0.jump }
-            if index % 100 == 99 { await Task.yield() }
+            if index % 20 == 19 { await Task.yield() }
         }
         guard document === self.document else { return }
         scanned = true
@@ -349,12 +349,14 @@ final class PDFSession: SavableSession {
     }
 
     func delete(_ pages: [PDFPage]) {
-        guard canEdit, let document, !pages.isEmpty else { return }
-        guard pages.count < document.pageCount else { flash("至少要保留一页"); return }
+        guard canEdit, let document else { return }
+        // 同一页只算一次，已经不在文档里的不算
+        let places = Set(pages.map(document.index(for:))).filter { $0 != NSNotFound }.sorted().compactMap { index in document.page(at: index).map { (page: $0, index: index) } }
+        guard !places.isEmpty else { return }
+        guard places.count < document.pageCount else { flash("至少要保留一页"); return }
         resolveLinks()
-        let places = pages.map { (page: $0, index: document.index(for: $0)) }.filter { $0.index != NSNotFound }.sorted { $0.index < $1.index }
         // 指向这些页的目录和链接要一起失效，否则保存后会跳到第一页
-        let gone = Set(pages.map(ObjectIdentifier.init))
+        let gone = Set(places.map { ObjectIdentifier($0.page) })
         func leads(_ destination: PDFDestination?) -> Bool { destination?.page.map { gone.contains(ObjectIdentifier($0)) } ?? false }
         var orphans: [(PDFOutline, PDFDestination)] = []
         document.outlineRoot?.forEachDescendant { node in
@@ -382,23 +384,46 @@ final class PDFSession: SavableSession {
 
     /// index 是移动前的插入位置
     func move(_ pages: [PDFPage], to index: Int) {
-        guard canEdit, let document, !pages.isEmpty else { return }
-        let old = (0..<document.pageCount).compactMap(document.page(at:))
-        let rest = { (range: ArraySlice<PDFPage>) in range.filter { page in !pages.contains { $0 === page } } }
-        let new = rest(old[..<index]) + pages + rest(old[index...])
+        guard canEdit, let document else { return }
+        let old = (0..<document.pageCount).compactMap(document.page(at:)), index = min(max(0, index), old.count)
+        let picked = Set(pages.map(ObjectIdentifier.init)), isPicked = { (page: PDFPage) in picked.contains(ObjectIdentifier(page)) }
+        let new = old[..<index].filter { !isPicked($0) } + old.filter(isPicked) + old[index...].filter { !isPicked($0) }
         guard !zip(old, new).allSatisfy({ $0 === $1 }) else { return }
         resolveLinks()
+        let lifted = Self.displaced(from: old, to: new), ids = Set(lifted.map(ObjectIdentifier.init))
         func arrange(_ order: [PDFPage]) -> () -> Void {
             { [weak self] in
                 self?.rearrange {
-                    for (index, page) in order.enumerated() where document.page(at: index) !== page {
-                        document.removePage(at: document.index(for: page))
-                        document.insert(page, at: index)
-                    }
+                    for page in lifted { document.removePage(at: document.index(for: page)) }
+                    for (index, page) in order.enumerated() where ids.contains(ObjectIdentifier(page)) { document.insert(page, at: index) }
                 }
             }
         }
         perform(redo: arrange(new), undo: arrange(old))
+    }
+
+    /// 重排时要取出来再插回去的页，越少越好：插入一页的代价随文件变大，链接多的千页文件要几十毫秒。
+    /// 先后次序没变的最长一串留在原处，其余的才搬
+    private static func displaced(from old: [PDFPage], to new: [PDFPage]) -> [PDFPage] {
+        let places = Dictionary(uniqueKeysWithValues: zip(old.map(ObjectIdentifier.init), old.indices))
+        let steps = new.map { places[ObjectIdentifier($0)]! }
+        // ends[n] 是长度为 n + 1 的递增串里，末尾最小的那一串的末尾
+        var ends: [Int] = [], previous = [Int?](repeating: nil, count: steps.count)
+        for index in steps.indices {
+            var low = 0, high = ends.count
+            while low < high {
+                let middle = (low + high) / 2
+                if steps[ends[middle]] < steps[index] { low = middle + 1 } else { high = middle }
+            }
+            if low > 0 { previous[index] = ends[low - 1] }
+            if low == ends.count { ends.append(index) } else { ends[low] = index }
+        }
+        var kept = Set<Int>(), next = ends.last
+        while let index = next {
+            kept.insert(index)
+            next = previous[index]
+        }
+        return new.indices.filter { !kept.contains($0) }.map { new[$0] }
     }
 
     /// 把其他 PDF 的全部页面插到 index 处
@@ -413,6 +438,8 @@ final class PDFSession: SavableSession {
         }
         guard !pages.isEmpty else { return }
         resolveLinks()
+        // 选文件期间页数可能变少
+        let index = min(max(0, index), document.pageCount)
         perform(redo: { [weak self] in
             self?.rearrange { for (offset, page) in pages.enumerated() { document.insert(page, at: index + offset) } }
         }, undo: { [weak self] in
