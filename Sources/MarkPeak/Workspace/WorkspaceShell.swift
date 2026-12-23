@@ -164,6 +164,8 @@ private struct DropChoice: View {
 @MainActor
 enum DocumentTabs {
     private static weak var last: NSWindow?
+    /// 合并过的窗口。内容重建时会再走到这里，用户拖出去的窗口不能又被并回来
+    private static let adopted = NSHashTable<NSWindow>.weakObjects()
     private static var observer: NSObjectProtocol?
 
     static func adopt(_ window: NSWindow) {
@@ -172,6 +174,8 @@ enum DocumentTabs {
                 MainActor.assumeIsolated { if let window = note.object as? NSWindow, window.tabbingIdentifier == "AnyPeakDocument" { last = window } }
             }
         }
+        guard !adopted.contains(window) else { return }
+        adopted.add(window)
         defer { last = window }
         guard NSWindow.userTabbingPreference != .manual, (window.tabGroup?.windows.count ?? 1) == 1, let host = host(for: window) else { return }
         host.addTabbedWindow(window, ordered: .above)

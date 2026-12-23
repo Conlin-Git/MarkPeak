@@ -1,10 +1,12 @@
 import AppKit
+import MarkPeakStyle
 import SwiftUI
 
 /// 两个文件并排对比：文本、代码、合同和 PDF 比文字，照片同步缩放
 @MainActor
 enum CompareWindows {
     private static var windows: [NSWindow] = []
+    static var isOpen: Bool { !windows.isEmpty }
 
     @discardableResult
     static func open(_ left: URL, _ right: URL, beside parent: NSWindow? = nil) -> NSWindow {
@@ -16,8 +18,13 @@ enum CompareWindows {
         window.setContentSize(NSSize(width: 1160, height: 760))
         if let parent { window.setFrameTopLeftPoint(NSPoint(x: parent.frame.minX + 30, y: parent.frame.maxY - 30)) } else { window.center() }
         windows.append(window)
-        NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: window, queue: .main) { note in
-            MainActor.assumeIsolated { windows.removeAll { $0 === note.object as? NSWindow } }
+        var token: NSObjectProtocol?
+        token = NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: window, queue: .main) { note in
+            MainActor.assumeIsolated {
+                windows.removeAll { $0 === note.object as? NSWindow }
+                token.map(NotificationCenter.default.removeObserver)
+                token = nil
+            }
         }
         window.makeKeyAndOrderFront(nil)
         return window
@@ -35,6 +42,10 @@ enum CompareWindows {
 }
 
 enum CompareSource {
+    struct TooLarge: Error {}
+    /// 两边都要整个读进来逐行比，再大会占满内存
+    static let sizeLimit = 50 * 1024 * 1024
+
     /// 取出能对比的文字。JSON 先统一排版，只剩内容上的差别
     static func text(_ url: URL, normalizesJSON: Bool = true) throws -> String? {
         let kind = FileKindRouter.kind(of: url)
@@ -43,6 +54,7 @@ enum CompareSource {
             guard SearchableText.canSearch(kind, url) else { return nil }
             return SearchableText.parts(url, kind: kind).map(\.text).joined(separator: "\n")
         case .markdown, .plainText, .spreadsheet, .webDocument, .structuredData:
+            if let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize, size > sizeLimit { throw TooLarge() }
             if url.pathExtension.lowercased() == "plist" {
                 let value = try PropertyListSerialization.propertyList(from: Data(contentsOf: url), format: nil)
                 return String(decoding: try PropertyListSerialization.data(fromPropertyList: value, format: .xml, options: 0), as: UTF8.self)
@@ -62,6 +74,9 @@ struct CompareView: View {
     @State private var onlyChanges = false
     @State private var normalizesJSON = true
     @State private var current = 0
+    /// 只有一处差别时序号不变，靠它再次滚回去
+    @State private var jumps = 0
+    @ObservedObject private var settings = ReadingSettings.shared // 换主题后重新取色
 
     private var images: Bool { FileKindRouter.kind(of: left) == .image && FileKindRouter.kind(of: right) == .image }
     private var json: Bool { left.pathExtension.lowercased() == "json" && right.pathExtension.lowercased() == "json" }
@@ -75,7 +90,7 @@ struct CompareView: View {
             Divider()
             if images { ImageCompareView(left: left, right: right).id([left, right]) } else if let failure {
                 ContentUnavailableView(failure, systemImage: "doc.on.doc")
-            } else if let rows { DiffTable(rows: onlyChanges ? Self.focused(rows) : rows, target: Self.starts(rows).indices.contains(current) ? Self.starts(rows)[current] : nil) } else {
+            } else if let rows { DiffTable(rows: onlyChanges ? Self.focused(rows) : rows, target: Self.starts(rows).indices.contains(current) ? Self.starts(rows)[current] : nil, jumps: jumps, theme: settings.style.theme) } else {
                 ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
@@ -91,8 +106,8 @@ struct CompareView: View {
                 ViewerTool("line.3.horizontal.decrease", onlyChanges ? "显示全部内容" : "只看有差别的部分", active: onlyChanges) { onlyChanges.toggle() }
                 if json { ViewerTool("curlybraces", normalizesJSON ? "按原文对比" : "统一排版后对比", active: normalizesJSON) { normalizesJSON.toggle() } }
                 ViewerSeparator()
-                ViewerTool("chevron.up", "上一处差别", disabled: starts.isEmpty) { current = (current - 1 + starts.count) % starts.count }
-                ViewerTool("chevron.down", "下一处差别", disabled: starts.isEmpty) { current = (current + 1) % starts.count }
+                ViewerTool("chevron.up", "上一处差别", disabled: starts.isEmpty) { current = (current - 1 + starts.count) % starts.count; jumps += 1 }
+                ViewerTool("chevron.down", "下一处差别", disabled: starts.isEmpty) { current = (current + 1) % starts.count; jumps += 1 }
                 Text(starts.isEmpty ? "内容相同" : "\(starts.count) 处差别").font(.system(size: 12)).foregroundStyle(.secondary).padding(.leading, 8)
             }
         }
@@ -116,7 +131,7 @@ struct CompareView: View {
         current = 0
         switch result {
         case .success(let value): (rows, failure) = (value, nil)
-        case .failure: failure = "这两个文件不能对比。支持文本、代码、PDF、Word、PPT 和图片"
+        case .failure(let error): failure = error is CompareSource.TooLarge ? "文件超过 50 MB，太大了不能对比" : "这两个文件不能对比。支持文本、代码、PDF、Word、PPT 和图片"
         }
     }
 
@@ -137,6 +152,8 @@ struct CompareView: View {
 struct DiffTable: NSViewRepresentable {
     let rows: [TextDiff.Row]
     let target: Int?
+    var jumps = 0
+    var theme = ReadingTheme.paper
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
@@ -164,18 +181,26 @@ struct DiffTable: NSViewRepresentable {
     func updateNSView(_ scroll: NSScrollView, context: Context) {
         let coordinator = context.coordinator
         if coordinator.rows != rows { coordinator.rows = rows; coordinator.table?.reloadData() }
-        guard let target, coordinator.target != target, let index = rows.firstIndex(where: { $0.id == target }), let table = coordinator.table else { return }
+        if coordinator.theme != theme {
+            coordinator.theme = theme
+            coordinator.table?.backgroundColor = .markpeakPaper
+            coordinator.table?.reloadData()
+        }
+        guard let target, coordinator.target != target || coordinator.jumps != jumps, let index = rows.firstIndex(where: { $0.id == target }), let table = coordinator.table else { return }
         if coordinator.target != nil || index > 0 {
             table.scrollRowToVisible(min(rows.count - 1, index + 8))
             table.scrollRowToVisible(max(0, index - 3))
         }
         coordinator.target = target
+        coordinator.jumps = jumps
     }
 
     @MainActor
     final class Coordinator: NSObject, NSTableViewDataSource, NSTableViewDelegate {
         var rows: [TextDiff.Row] = []
         var target: Int?
+        var jumps = 0
+        var theme = ReadingTheme.paper
         weak var table: NSTableView?
         private var width: CGFloat = 0
 

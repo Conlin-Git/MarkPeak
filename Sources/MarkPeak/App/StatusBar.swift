@@ -31,7 +31,7 @@ enum DockPolicy {
     private static var hasDocumentWindow: Bool {
         NSDocumentController.shared.documents
             .flatMap { $0.windowControllers.compactMap(\.window) }
-            .contains { $0.isVisible || $0.isMiniaturized }
+            .contains { $0.isVisible || $0.isMiniaturized } || CompareWindows.isOpen
     }
 
     static func update() {

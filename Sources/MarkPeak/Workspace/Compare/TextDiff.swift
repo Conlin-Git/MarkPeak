@@ -105,7 +105,8 @@ enum TextDiff {
         let difference = y.map(\.text).difference(from: x.map(\.text))
         let removed = difference.removals.compactMap { change -> Int? in if case .remove(let offset, _, _) = change { return offset }; return nil }
         let inserted = difference.insertions.compactMap { change -> Int? in if case .insert(let offset, _, _) = change { return offset }; return nil }
-        let kept = x.enumerated().filter { !removed.contains($0.offset) && !$0.element.text.allSatisfy(\.isWhitespace) }.count
+        let gone = Set(removed)
+        let kept = x.enumerated().filter { !gone.contains($0.offset) && !$0.element.text.allSatisfy(\.isWhitespace) }.count
         guard kept > 0 else { return ([], []) }
         func merge(_ indexes: [Int], _ tokens: [(text: String, range: Range<Int>)]) -> [Range<Int>] {
             indexes.sorted().reduce(into: []) { ranges, index in

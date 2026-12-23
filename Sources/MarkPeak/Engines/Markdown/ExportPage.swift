@@ -164,7 +164,7 @@ final class ExportPage: NSObject, WKNavigationDelegate {
         let data = NSMutableData()
         var box = CGRect(origin: .zero, size: PDFOptions.Paper.a4.size)
         guard let consumer = CGDataConsumer(data: data),
-              let context = CGContext(consumer: consumer, mediaBox: &box, [kCGPDFContextTitle: title, kCGPDFContextCreator: "MarkPeak"] as CFDictionary)
+              let context = CGContext(consumer: consumer, mediaBox: &box, [kCGPDFContextTitle: title, kCGPDFContextCreator: AppBrand.displayName] as CFDictionary)
         else { throw Failure(message: "无法生成 PDF。") }
         let scale = box.width / sheets.size.width
         for index in 0..<sheets.count {

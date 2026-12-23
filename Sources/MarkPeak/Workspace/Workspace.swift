@@ -10,6 +10,7 @@ enum Workspace {
         NSDocumentController.shared.openDocument(withContentsOf: openable(url), display: true) { document, already, error in
             if let error {
                 MarkdownSession.jump(to: nil, in: target)
+                _ = OpenTarget.take(for: target)
                 if let window { NSAlert(error: error).beginSheetModal(for: window) } else { NSAlert(error: error).runModal() }
                 return
             }

@@ -56,7 +56,9 @@ done
 # SwiftPM 把 SDK 版本记成最低系统版本，macOS 26 会按旧界面显示。改成实际使用的 SDK，最低系统版本不变
 SDK=$(xcrun --sdk macosx --show-sdk-version)
 MIN=$(plutil -extract LSMinimumSystemVersion raw Resources/Info.plist)
-xcrun vtool -set-build-version macos "$MIN" "$SDK" -replace -output "$APP/Contents/MacOS/MarkPeak" "$APP/Contents/MacOS/MarkPeak" 2>/dev/null
+for binary in "$APP/Contents/MacOS/MarkPeak" "$EXT/Contents/MacOS/MarkPeakQuickLook"; do
+    xcrun vtool -set-build-version macos "$MIN" "$SDK" -replace -output "$binary" "$binary" 2>/dev/null
+done
 # 去掉 SwiftPM 调试映射中的绝对路径，保留 .build 下的原始二进制。
 /usr/bin/strip -S "$APP/Contents/MacOS/MarkPeak" "$EXT/Contents/MacOS/MarkPeakQuickLook"
 # 固定品牌证书的公开指纹。缺少对应私钥时停止构建。

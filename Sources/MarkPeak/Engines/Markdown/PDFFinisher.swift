@@ -96,7 +96,7 @@ enum PDFFinisher {
 
         let data = NSMutableData()
         guard let consumer = CGDataConsumer(data: data),
-              let context = CGContext(consumer: consumer, mediaBox: nil, [kCGPDFContextTitle: title, kCGPDFContextCreator: "MarkPeak"] as CFDictionary)
+              let context = CGContext(consumer: consumer, mediaBox: nil, [kCGPDFContextTitle: title, kCGPDFContextCreator: AppBrand.displayName] as CFDictionary)
         else { throw Failure() }
         for number in 0..<source.pageCount {
             guard let page = source.page(at: number)?.pageRef else { throw Failure() }

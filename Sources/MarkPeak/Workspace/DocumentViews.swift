@@ -32,7 +32,7 @@ struct ViewerContent: View {
 
     var body: some View {
         switch FileKindRouter.kind(of: url) {
-        case .plainText, .markdown: ReadOnlyText(url: url)
+        case .plainText, .markdown: ReadOnlyText(url: url).id(url)
         case .pdf: PDFViewer(url: url)
         case .image: ImageViewer(url: url)
         case .spreadsheet: SheetViewer(url: url)

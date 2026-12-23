@@ -35,7 +35,12 @@ enum ClipboardPreview {
         case .text(let text, let type):
             EditableTextDocument.useTemplate(text, type: type)
             let controller = NSDocumentController.shared
-            let document = try controller.makeUntitledDocument(ofType: type.identifier)
+            let document: NSDocument
+            do { document = try controller.makeUntitledDocument(ofType: type.identifier) } catch {
+                // 没有被取走的内容会跑到下一篇新文稿里
+                _ = EditableTextDocument.blank()
+                throw error
+            }
             controller.addDocument(document)
             document.makeWindowControllers()
             document.showWindows()
@@ -71,15 +76,16 @@ enum ClipboardPreview {
         var body = text
         var hinted: String?
         if let range = text.range(of: #"^data:([\w.+/-]+)?(;[\w=-]+)*;base64,"#, options: .regularExpression) {
-            let mime = text[range].dropFirst(5).split(separator: ";").first.map(String.init) ?? ""
-            hinted = UTType(mimeType: mime)?.preferredFilenameExtension ?? "bin"
+            // data:;base64, 没写类型时按内容判断
+            let mime = text[range].dropFirst(5).split(separator: ";", omittingEmptySubsequences: false).first.map(String.init) ?? ""
+            hinted = mime.isEmpty ? "" : UTType(mimeType: mime)?.preferredFilenameExtension ?? "bin"
             body = String(text[range.upperBound...])
         }
         let compact = body.filter { !$0.isWhitespace }
         guard compact.count >= (hinted == nil ? 24 : 4), compact.count % 4 != 1, compact.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || "+/=-_".contains($0)) }) else { return nil }
         let standard = compact.replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
         guard let data = Data(base64Encoded: standard.padding(toLength: (standard.count + 3) / 4 * 4, withPad: "=", startingAt: 0)), !data.isEmpty else { return nil }
-        if let hinted { return (data, hinted) }
+        if let hinted, !hinted.isEmpty { return (data, hinted) }
         let head = [UInt8](data.prefix(512))
         switch FileKindRouter.sniff(head) {
         case .pdf: return (data, "pdf")

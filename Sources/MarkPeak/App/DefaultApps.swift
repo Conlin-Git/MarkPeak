@@ -36,8 +36,10 @@ final class DefaultApps: ObservableObject {
     }
     /// 这一组的第一个类型现在由谁打开
     func current(_ group: Group) -> URL? { group.types.first.flatMap { NSWorkspace.shared.urlForApplication(toOpen: $0) } }
-    func owns(_ group: Group) -> Bool { group.types.allSatisfy { Self.isOwn(NSWorkspace.shared.urlForApplication(toOpen: $0)) } }
-    func canRestore(_ group: Group) -> Bool { owns(group) && group.types.contains { Self.previous[$0.identifier] != nil } }
+    func owns(_ group: Group) -> Bool { !group.types.isEmpty && group.types.allSatisfy { Self.isOwn(NSWorkspace.shared.urlForApplication(toOpen: $0)) } }
+    func canRestore(_ group: Group) -> Bool { owns(group) && group.types.contains { Self.previousApp($0) != nil } }
+    /// 原来的应用已经删掉就不再提供改回
+    private static func previousApp(_ type: UTType) -> String? { previous[type.identifier].flatMap { FileManager.default.fileExists(atPath: $0) ? $0 : nil } }
 
     private static var previous: [String: String] {
         get { UserDefaults.standard.dictionary(forKey: previousKey) as? [String: String] ?? [:] }
@@ -59,7 +61,7 @@ final class DefaultApps: ObservableObject {
         busy = group.id
         defer { busy = nil }
         for type in group.types {
-            guard let path = Self.previous[type.identifier], FileManager.default.fileExists(atPath: path) else { continue }
+            guard let path = Self.previousApp(type) else { continue }
             try await NSWorkspace.shared.setDefaultApplication(at: URL(fileURLWithPath: path), toOpen: type)
             Self.previous[type.identifier] = nil
         }

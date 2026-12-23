@@ -306,7 +306,7 @@ enum FolderSearch {
         let query = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !query.isEmpty else { return Result() }
         let workers = max(2, ProcessInfo.processInfo.activeProcessorCount - 2)
-        let parts = await withTaskGroup(of: (Int, Hit?).self) { group in
+        let found = await withTaskGroup(of: (Int, Hit?).self) { group in
             var next = 0
             func add() {
                 guard next < files.count, !Task.isCancelled else { return }
@@ -315,21 +315,23 @@ enum FolderSearch {
                 group.addTask { (index, Task.isCancelled ? nil : hit(query, files[index])) }
             }
             for _ in 0..<workers { add() }
-            var found: [(Int, Hit)] = []
+            // 按文件顺序收结果。够数并且后面还有，就不用再读剩下的文件
+            var waiting: [Int: Hit?] = [:], ready = 0, total = 0
+            var result = Result()
             while let (index, hit) = await group.next() {
-                if let hit { found.append((index, hit)) }
+                waiting[index] = .some(hit)
+                while let hit = waiting.removeValue(forKey: ready) {
+                    ready += 1
+                    guard let hit else { continue }
+                    guard total < totalLines else { result.truncated = true; group.cancelAll(); return result }
+                    total += max(1, hit.lines.count)
+                    result.hits.append(hit)
+                }
                 add()
             }
-            return found.sorted { $0.0 < $1.0 }.map(\.1)
+            return result
         }
-        var result = Result()
-        var total = 0
-        for hit in parts {
-            if total >= totalLines { result.truncated = true; break }
-            total += max(1, hit.lines.count)
-            result.hits.append(hit)
-        }
-        return result
+        return found
     }
 
     private static func hit(_ query: String, _ file: FolderFile) -> Hit? {

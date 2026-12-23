@@ -36,7 +36,7 @@ enum SearchableText {
     }
 
     private static func pdf(_ url: URL) -> [Part] {
-        guard let document = PDFDocument(url: url), !document.isLocked else { return [] }
+        guard let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize, size <= documentLimit, let document = PDFDocument(url: url), !document.isLocked else { return [] }
         return (0..<document.pageCount).compactMap { index in
             guard !Task.isCancelled else { return nil }
             return autoreleasepool { // 系统生成的 PDF 常把「工」记成同形的部首「⼯」，还原后才搜得到
@@ -108,6 +108,8 @@ final class TextCache: @unchecked Sendable {
         guard !Task.isCancelled else { return }
         let (date, size) = Self.stamp(url)
         let bytes = parts.reduce(64) { $0 + $1.text.utf8.count + 48 }
+        // 单独一份就超过上限，存进去会把其他的都挤掉，自己也留不住
+        guard bytes <= Self.limit else { return }
         lock.withLock {
             clock += 1
             total += bytes - (entries[url.path]?.bytes ?? 0)
