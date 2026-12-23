@@ -83,6 +83,48 @@ final class VisualEditingTests: WebScriptTestCase {
           """#)
     }
 
+    func testListsKeepTheirShapeAfterReopening() async throws {
+        try await check(#"""
+          const select = (needle) => { const n = textNode(needle); const r = document.createRange(); r.setStart(n, n.data.indexOf(needle)); r.setEnd(n, n.data.indexOf(needle) + needle.length); getSelection().removeAllRanges(); getSelection().addRange(r); };
+          const clear = (needle) => { select(needle); document.execCommand('delete'); };
+          const shape = () => { const f = (el) => Array.from(el.children, (n) => (/^(?:UL|OL|LI|HR|INPUT|H\d)$/.test(n.tagName) ? `${n.tagName}(${f(n)})` : f(n))).join(''); return f(root); };
+          const reopen = (name, text, wanted) => { MarkPeak.render(text, '', true, ++revision); expect(name + '：重开', shape(), wanted); };
+          // 清空带子列表的任务
+          let text = edit('- [ ] 乙\n  - x\n- 丙\n', () => clear('乙'));
+          expect('空任务', text, '- [ ]\n  - x\n- 丙\n');
+          reopen('空任务', text, 'UL(LI(INPUT()UL(LI()))LI())');
+          text = edit('- [x] 乙\n  - x\n', () => { clear('x'); clear('乙'); });
+          reopen('空任务和空子项', text, 'UL(LI(INPUT()UL(LI())))');
+          // 取消缩进后列表项直接留在外层
+          text = edit('- [x] 乙\n  - x\n  - 丁\n- 丙\n', () => { select('x'); document.execCommand('outdent'); clear('乙'); });
+          expect('外层的列表项', String(/\[x\] -/.test(text)), 'false');
+          // 三层空项不能连成分割线
+          text = edit('- 甲\n  - 乙\n    - 丙\n', () => { clear('丙'); clear('乙'); clear('甲'); });
+          expect('三层空项', text, '-\n  - -\n');
+          reopen('三层空项', text, 'UL(LI(UL(LI(UL(LI())))))');
+          // 删掉中间的段落后仍是两个列表，编号不接到一起
+          const drop = (needle) => () => textNode(needle).parentElement.remove();
+          for (const [name, source, wanted] of [
+            ['有序', '1. 甲\n2. 乙\n\n中\n\n1. 丙\n   1. 丁\n2. 戊\n', '1. 甲\n2. 乙\n\n1) 丙\n   1. 丁\n2) 戊\n'],
+            ['无序', '* 甲\n\n中\n\n* 丙\n  * 丁\n', '* 甲\n\n- 丙\n  * 丁\n'],
+            ['标记本来不同', '- 甲\n\n中\n\n* 丙\n', '- 甲\n\n* 丙\n'],
+          ]) {
+            text = edit(source, drop('中'));
+            expect(name, text, wanted);
+            const live = shape();
+            reopen(name, text, live);
+          }
+          // 换过标记之后继续编辑，不会改回去
+          text = edit('- 甲\n\n中\n\n- 丙\n- 丁\n', drop('中'));
+          caret('丙'); type('一'); written(); type('二');
+          expect('继续编辑', written(), '- 甲\n\n* 丙一二\n* 丁\n');
+          MarkPeak.undo(); MarkPeak.undo();
+          expect('撤销', written(), '- 甲\n\n中\n\n- 丙\n- 丁\n');
+          // 原本就由引用定义隔开的列表不改动
+          keeps('原本相邻', '- 甲\n\n[r]: https://a.com\n\n- 丙\n', '丙');
+          """#)
+    }
+
     func testCommandKeyWritesPendingInputAtOnce() async throws {
         try await check(#"""
           const press = (key) => root.dispatchEvent(new KeyboardEvent('keydown', { key, metaKey: true, bubbles: true, cancelable: true }));

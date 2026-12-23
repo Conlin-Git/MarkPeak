@@ -1896,7 +1896,7 @@
     const baseLength = markdown.length;
     let after;
     // 连续编辑同一个非空块时，外围空行和相邻原始块的拼接方式已经确定。
-    if (block && lastEditedBlock?.el === block && block.parentNode === $content() && !originalImageBlocks.has(block)) {
+    if (block && lastEditedBlock?.el === block && block.parentNode === $content() && !originalImageBlocks.has(block) && !besideList(block)) {
       const lines = blockSource(block).split('\n');
       while (lines.length && !lines[lines.length - 1].trim()) lines.pop();
       if (lines.length) {
@@ -1977,6 +1977,32 @@
   // CR 后面新出现的空行也用 CR，否则两者会连成一个 CRLF
   const restoreCR = (text) => (source.loneCR ? text.replace(/\r\v\n?(\n*)/g, (_, blank) => '\r'.repeat(1 + blank.length)) : text);
 
+  // 取消缩进后 WebKit 会把列表项直接留在外层，写回时按无序列表处理
+  const listKind = (el) => ({ UL: 'UL', LI: 'UL', OL: 'OL' }[el?.tagName]);
+  // 写回时不产生内容的空块
+  const isHollow = (el) => !el.textContent.trim() && !/^(?:HR|PRE|TABLE|IMG)$/.test(el.tagName) && !el.matches('.mp-raw, .code-block, .table-wrap')
+    && !el.querySelector('li, input, hr, img, pre, table, .mp-raw');
+  function besideList(el) {
+    if (!listKind(el)) return false;
+    return ['previousElementSibling', 'nextElementSibling'].some((side) => {
+      let near = el[side];
+      while (near && isHollow(near)) near = near[side];
+      return listKind(near) === listKind(el);
+    });
+  }
+  // 编辑后两个同类列表挨在一起，标记也一样时重新解析会合并成一个：后一个换用另一种标记
+  function splitLists(above, piece) {
+    const items = (body) => md.parse(body.join('\n'), { edit: true }).filter((t) => t.type === 'list_item_open' && t.level === 1);
+    const last = items(above).pop();
+    const own = items(piece.body);
+    if (!last || !own.length || last.markup !== own[0].markup) return;
+    const swap = { '-': '*', '*': '-', '+': '-', '.': ')', ')': '.' }[own[0].markup];
+    piece.body = [...piece.body];
+    for (const { map: [row] } of own) piece.body[row] = piece.body[row].replace(/^(\s*\d*)[-*+.)]/, (_, lead) => lead + swap);
+    dirty.add(piece.el);
+    if (piece.block) drafts.set(piece.el, { text: piece.body.join('\n'), plain: blockMd(piece.el) });
+  }
+
   function serializeDoc(track) {
     const { lines, blocks, gaps } = source;
     const first = blocks.length ? blocks[0].start : lines.length;
@@ -1988,7 +2014,16 @@
       if (originalImageBlocks.has(unit.el) && dirty.has(unit.el) && blockMd(unit.el) === originalImageBlocks.get(unit.el)) dirty.delete(unit.el);
       const body = trimBlank(block && !dirty.has(unit.el) ? lines.slice(block.start, block.end)
         : (block ? blockSource(unit.el) : unitMd(unit)).split('\n'));
-      if (body.length) pieces.push({ el: unit.el, block, body });
+      if (!body.length) continue;
+      const above = pieces[pieces.length - 1];
+      const piece = { el: unit.el, block, body };
+      if (listKind(unit.el) && listKind(above?.el) === listKind(unit.el)) {
+        // 原本就相邻的两个列表，没有改过或由引用定义隔开时不动
+        const adjoined = block && above.block?.next === block.start;
+        const apart = adjoined && ((!dirty.has(unit.el) && !dirty.has(above.el)) || lines.slice(above.block.end, block.start).some((l) => l.trim()));
+        if (!apart) splitLists(above.body, piece);
+      }
+      pieces.push(piece);
     }
     const out = [];
     const append = (rows) => { for (const row of rows) out.push(row); };
@@ -2531,7 +2566,12 @@
     // 紧挨着的同类列表换用另一种标记，否则重新解析时会合并成一个列表
     let alt = false;
     const place = ctx.place && list.parentNode?.nodeType === 11 ? ctx.place : list;
-    for (let p = place.previousElementSibling; p && p.tagName === list.tagName; p = p.previousElementSibling) alt = !alt;
+    for (let p = place.previousElementSibling; p; p = p.previousElementSibling) {
+      if (isHollow(p)) continue;
+      // 列表里直接套着的列表，前面的列表项是它的上一项，不是另一个列表
+      if ((listKind(place.parentElement) ? p.tagName : listKind(p)) !== list.tagName) break;
+      alt = !alt;
+    }
     const entries = listEntries(list);
     const loose = entries.some((li) => li.tagName === 'LI' && li.querySelector(':scope > p:not(.mp-math-block)'));
     const items = [];
@@ -2556,12 +2596,17 @@
   function liMd(li, marker, loose) {
     const box = li.querySelector(':scope > input[type="checkbox"], :scope > p:first-child > input[type="checkbox"]');
     const task = box ? (box.checked ? '[x] ' : '[ ] ') : '';
-    const body = loose ? blocksMd(li) : blockUnits(li).map(unitMd).filter((s) => s.trim())
-      .reduce((text, part) => (text ? text + afterText(part) + part : part), '');
-    const lines = body.split('\n');
+    const units = blockUnits(li).map((unit) => ({ text: unitMd(unit), list: !!listKind(unit.el) })).filter(({ text }) => text.trim());
     const pad = ' '.repeat(marker.length);
-    const first = `${marker}${task}${lines[0] || ''}`.trimEnd();
-    return { text: [first, ...lines.slice(1).map((l) => (l ? pad + l : l))].join('\n'), indent: marker.length };
+    const indented = (text) => text.split('\n').map((l) => (l ? pad + l : l)).join('\n');
+    let text = `${marker}${task}`.trimEnd();
+    units.forEach((unit, i) => {
+      if (i) text += (loose ? '\n\n' : afterText(unit.text)) + indented(unit.text);
+      // 没有文字、直接是子列表：和任务框写在一行会变成文字，三个空项连成一行是分割线
+      else if (unit.list && (task || /^(?:(?:-\s*){3,}|(?:\*\s*){3,})$/.test(marker + unit.text.split('\n')[0]))) text += (task ? afterText(unit.text) : '\n') + indented(unit.text);
+      else text = `${marker}${task}${indented(unit.text).slice(pad.length)}`;
+    });
+    return { text, indent: marker.length };
   }
 
   function tableMd(table) {
