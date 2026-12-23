@@ -68,6 +68,20 @@ final class DelimitedTextTests: XCTestCase {
         XCTAssertEqual(table.text, "a\nb\n\n")
     }
 
+    /// 末尾没有换行时删掉最后一行，前面的空行要留下
+    func testDeletingLastRowKeepsBlankRowBefore() {
+        for (source, rows, expected) in [
+            ("a\n\nb", 2..<3, "a\n\n"), ("\nb", 1..<2, "\n"), ("a\n\n\nb", 3..<4, "a\n\n\n"), ("a\n\nb\nc", 2..<4, "a\n\n"), ("a,b\n\nc,d", 2..<3, "a,b\n\n"), ("a\r\n\r\nb", 2..<3, "a\r\n\r\n"),
+            ("a\nb", 1..<2, "a"), ("a,b\nc,d", 1..<2, "a,b"), ("a,b\n,\nc,d", 2..<3, "a,b\n,"), ("a\n\nb\n", 2..<3, "a\n\n"), ("a\n\nb", 1..<2, "a\nb"), ("a\n\nb", 1..<3, "a"), ("a", 0..<1, ""), ("\"\"\nb", 1..<2, "\"\""),
+        ] {
+            var table = DelimitedText(source)
+            let before = table.count
+            table.deleteRows(rows)
+            XCTAssertEqual(table.text, expected, source.debugDescription)
+            XCTAssertEqual(table.count, before - rows.count, source.debugDescription)
+        }
+    }
+
     /// 只有一列时，末尾的空行要有自己的换行符才算一行
     func testAppendingBlankRowsToSingleColumn() {
         for (source, row, count, expected) in [

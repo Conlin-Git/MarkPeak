@@ -229,8 +229,11 @@ struct DelimitedText: Sendable {
         let rows = rows.clamped(to: 0..<count)
         guard !rows.isEmpty else { return }
         var lower = starts[rows.lowerBound]
-        // 末尾本来没有换行，删掉最后一行后也不留
-        if rows.upperBound == count, rows.lowerBound > 0, !endsWithNewline { lower = Self.ranges(bytes, starts[rows.lowerBound - 1], separator).ending.lowerBound }
+        // 末尾本来没有换行，删掉最后一行后也不留。前一行是空行时要留着，空行只有这个换行符
+        if rows.upperBound == count, rows.lowerBound > 0, !endsWithNewline {
+            let previous = starts[rows.lowerBound - 1], end = Self.ranges(bytes, previous, separator).ending.lowerBound
+            if end > previous { lower = end }
+        }
         bytes.removeSubrange(lower..<starts[rows.upperBound])
         replace(bytes)
     }
