@@ -55,14 +55,30 @@ final class PlainTextSession: ViewerSession {
     // MARK: 光标与校验
 
     func moved(to location: Int, in text: NSString) {
-        let head = text.substring(to: min(location, text.length)) as NSString
-        var count = 1
-        head.enumerateSubstrings(in: NSRange(location: 0, length: head.length), options: [.byLines, .substringNotRequired]) { _, _, _, _ in count += 1 }
-        let start = head.range(of: "\n", options: .backwards)
-        let newLine = head.length == 0 ? 1 : head.hasSuffix("\n") ? count : count - 1
+        let end = min(location, text.length)
+        let (newLine, start) = Self.line(at: end, in: text)
         if line != newLine { line = newLine }
-        let newColumn = head.length - (start.location == NSNotFound ? 0 : start.location + 1) + 1
+        let newColumn = end - start + 1
         if column != newColumn { column = newColumn }
+    }
+
+    /// 光标所在的行号，和最近一个换行符之后的位置。行尾的写法与系统按行遍历时相同，\r\n 算一个
+    nonisolated static func line(at end: Int, in text: NSString) -> (line: Int, start: Int) {
+        var breaks = 0, start = 0, last: unichar = 0
+        text.eachBlock(upTo: end) { offset, block in
+            for (index, unit) in block.enumerated() {
+                switch unit {
+                case 10:
+                    if last != 13 { breaks += 1 }
+                    start = offset + index + 1
+                case 13, 0x85, 0x2028, 0x2029: breaks += 1
+                default: break
+                }
+                last = unit
+            }
+        }
+        // 光标紧跟在 \n 以外的行尾后面时，还算在这一行
+        return ([13, 0x85, 0x2028, 0x2029].contains(last) ? breaks : breaks + 1, start)
     }
 
     func validate(_ text: String) {
@@ -159,6 +175,21 @@ final class PlainTextSession: ViewerSession {
         let text = TextSearch.replacement(search.replacement, query: search.query, for: range, in: textView.string, matchCase: search.matchCase, regex: search.regex)
         textView.insertText(text, replacementRange: range)
         find(from: range.location + (text as NSString).length)
+    }
+}
+
+extension NSString {
+    /// 分块取出字符，比逐行查找快得多
+    func eachBlock(upTo end: Int, _ use: (Int, UnsafeBufferPointer<unichar>) -> Void) {
+        withUnsafeTemporaryAllocation(of: unichar.self, capacity: 16_384) { buffer in
+            var at = 0
+            while at < end {
+                let count = min(buffer.count, end - at)
+                getCharacters(buffer.baseAddress!, range: NSRange(location: at, length: count))
+                use(at, UnsafeBufferPointer(rebasing: buffer[..<count]))
+                at += count
+            }
+        }
     }
 }
 
