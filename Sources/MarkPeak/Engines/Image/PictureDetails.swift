@@ -44,8 +44,10 @@ enum PictureDetails {
         ])
 
         let pixels = info.size.width * info.size.height / 10_000
+        // 横着存的竖拍照片：按看到的方向写宽高
+        let turned = ((values[kCGImagePropertyOrientation] as? NSNumber)?.intValue ?? 1) >= 5
         let picture = rows([
-            ("尺寸", "\(Int(info.size.width)) × \(Int(info.size.height))"),
+            ("尺寸", "\(Int(turned ? info.size.height : info.size.width)) × \(Int(turned ? info.size.width : info.size.height))"),
             ("像素", pixels >= 100 ? "\(Int(pixels.rounded())) 万" : nil),
             ("格式", info.type.map { ($0.preferredFilenameExtension ?? $0.identifier).uppercased() }),
             ("色彩", text(values[kCGImagePropertyProfileName]) ?? text(values[kCGImagePropertyColorModel])),
