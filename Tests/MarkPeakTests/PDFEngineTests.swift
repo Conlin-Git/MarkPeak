@@ -379,6 +379,100 @@ final class PDFEngineTests: XCTestCase {
 
     // MARK: 保存
 
+    /// 后台写盘时窗口还在读同一份文档，这期间后台不能改动它的批注
+    func testSavingNeverChangesLiveAnnotationsInBackground() async throws {
+        let name = NSSelectorFromString("_setVarious:forAnnotationKey:")
+        guard let method = class_getInstanceMethod(PDFAnnotation.self, name) else { throw XCTSkip("这个系统版本的 PDFKit 没有这个方法") }
+        typealias Original = @convention(c) (PDFAnnotation, Selector, AnyObject?, AnyObject) -> Bool
+        let original = method_getImplementation(method), call = unsafeBitCast(original, to: Original.self), log = ChangeLog()
+        let spy: @convention(block) (PDFAnnotation, AnyObject?, AnyObject) -> Bool = { annotation, value, key in
+            if !Thread.isMainThread { log.add(annotation.page?.document, "\(annotation.type ?? "") \(key)") }
+            return call(annotation, name, value, key)
+        }
+        method_setImplementation(method, imp_implementationWithBlock(spy))
+        defer { method_setImplementation(method, original) }
+
+        // 刚打开、链接还没读完就保存
+        let quick = PDFSession(url: try raw())
+        await quick.load()
+        XCTAssertFalse(quick.scanned)
+        quick.rotate([quick.document!.page(at: 0)!], by: 90)
+        var ready: Bool?
+        let watch = quick.$isBusy.dropFirst().sink { if $0 { ready = quick.scanned } }
+        try await quick.save()
+        watch.cancel()
+        XCTAssertEqual(ready, true, "写盘前要先读完链接")
+        XCTAssertEqual(log.changes(in: quick.document), [])
+        let links = PDFDocument(url: quick.fileURL!)!
+        XCTAssertEqual((0..<4).map { links.page(at: $0)!.annotations.first?.jump?.page.map(links.index(for:)) }, [1, 2, 3, 0])
+
+        // 带勾选框的表单
+        let draft = PDFDocument(url: try raw(rotates: [0, 0]))!, form = folder.appendingPathComponent("form.pdf")
+        for index in 0..<2 {
+            let box = PDFAnnotation(bounds: CGRect(x: 0, y: 200, width: 30, height: 30), forType: .widget, withProperties: nil)
+            box.widgetFieldType = .button
+            box.widgetControlType = .checkBoxControl
+            box.fieldName = "同意\(index)"
+            box.buttonWidgetStateString = "Yes"
+            box.buttonWidgetState = index == 0 ? .onState : .offState
+            draft.page(at: index)!.addAnnotation(box)
+        }
+        XCTAssertTrue(draft.write(to: form))
+        let session = await opened(form)
+        session.merge([try raw()], at: 2)
+        session.addNote(at: CGPoint(x: 100, y: 300), on: session.document!.page(at: 1)!)
+        for flattens in [false, true] {
+            let document = session.document
+            if flattens { session.place(try signature(), on: document!.page(at: 0)!, at: CGPoint(x: 200, y: 500)) }
+            try await session.save(flattens: flattens)
+            XCTAssertEqual(log.changes(in: document), [])
+            let saved = try XCTUnwrap(PDFDocument(url: form))
+            XCTAssertEqual(saved.pageCount, 6)
+            XCTAssertEqual((0..<2).map { index in saved.page(at: index)!.annotations.first { $0.type == "Widget" }?.buttonWidgetState }, [.onState, .offState], "勾选状态不变")
+            XCTAssertTrue(saved.page(at: 1)!.annotations.contains(where: \.isNote))
+        }
+    }
+    private final class ChangeLog: @unchecked Sendable {
+        private let lock = NSLock()
+        private var items: [(PDFDocument?, String)] = []
+        func add(_ document: PDFDocument?, _ text: String) { lock.withLock { items.append((document, text)) } }
+        func changes(in document: PDFDocument?) -> [String] { lock.withLock { items.filter { $0.0 === document }.map(\.1) } }
+    }
+
+    /// 正拖着签名时按 ⌘S：保存开始时停在哪里就存哪里，不能丢了位置还标成已保存
+    func testDraggingSignatureAcrossSave() async throws {
+        let file = try raw(rotates: Array(repeating: 0, count: 400), media: CGRect(x: 0, y: 0, width: 600, height: 800), crop: CGRect(x: 0, y: 0, width: 600, height: 800)), session = await opened(file)
+        let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 700, height: 900), styleMask: .borderless, backing: .buffered, defer: true)
+        window.isReleasedWhenClosed = false
+        let canvas = PDFCanvasView(session)
+        session.canvas = canvas
+        window.contentView = canvas
+        canvas.show(session.document, layout: .continuous, night: false)
+        canvas.layoutSubtreeIfNeeded()
+        let page = session.document!.page(at: 0)!, crop = page.bounds(for: .cropBox)
+        let stamp = try XCTUnwrap(session.place(try signature(), on: page, at: CGPoint(x: crop.midX, y: crop.midY)))
+        let overlay = try XCTUnwrap(canvas.subviews.compactMap { $0 as? PDFOverlay }.first), start = stamp.bounds
+        func event(_ type: NSEvent.EventType, _ offset: CGFloat) -> NSEvent {
+            let place = canvas.pdf.convert(canvas.pdf.convert(CGPoint(x: start.midX + offset, y: start.midY), from: page), to: nil)
+            return NSEvent.mouseEvent(with: type, location: place, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!
+        }
+        overlay.mouseDown(with: event(.leftMouseDown, 0))
+        overlay.mouseDragged(with: event(.leftMouseDragged, 30))
+        XCTAssertEqual(stamp.bounds.minX, start.minX + 30, accuracy: 0.5)
+        let saving = Task { try await session.save() }
+        while !session.isBusy { await Task.yield() }
+        try await Task.sleep(for: .milliseconds(25))
+        overlay.mouseDragged(with: event(.leftMouseDragged, 90))
+        overlay.mouseUp(with: event(.leftMouseUp, 90))
+        try await saving.value
+        let saved = try XCTUnwrap(PDFDocument(url: file)?.page(at: 0)?.annotations.first(where: \.isStamp))
+        XCTAssertTrue(session.hasUnsavedChanges || abs(saved.bounds.minX - stamp.bounds.minX) < 1, "文件里在 \(saved.bounds.minX)，窗口里在 \(stamp.bounds.minX)，却标成已保存")
+        XCTAssertEqual(saved.bounds.minX, start.minX + 30, accuracy: 1)
+        session.undo()
+        XCTAssertEqual(stamp.bounds.minX, start.minX, accuracy: 0.5, "这次拖动可以撤销")
+        XCTAssertTrue(session.hasUnsavedChanges)
+    }
+
     func testPendingChangesAndDiscard() async throws {
         let file = try raw(rotates: [0, 0]), original = try Data(contentsOf: file)
         let session = await opened(file)

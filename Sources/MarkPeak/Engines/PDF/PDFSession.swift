@@ -480,11 +480,16 @@ final class PDFSession: SavableSession {
 
     private func write(to url: URL, _ options: PDFFiles.Options) async throws {
         guard let document, !isBusy else { throw CancellationError() }
-        canvas?.finishEditing()
+        canvas?.commitChanges()
+        // 链接第一次读取时会改动批注，和后台写盘同时进行会冲突，先读完
+        resolveLinks()
         isBusy = true // 写盘期间不能改
         defer { isBusy = false }
+        // 写盘和显示可以同时进行，一千页要写两秒多，放在后台才能继续翻页。
+        // 只有勾选框例外：系统写它们时会临时改动状态，窗口同时在读，这样的文件在主线程写
         let source = Loaded(document: document)
-        try await Task.detached { try PDFFiles.save(source.document!, to: url, options: options) }.value
+        let draft = document.hasButtons ? try PDFFiles.draft(document, for: url) : try await Task.detached { try PDFFiles.draft(source.document!, for: url) }.value
+        try await Task.detached { try PDFFiles.finish(draft, to: url, options: options) }.value
     }
 
     func discardChanges() {
