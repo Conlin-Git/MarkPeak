@@ -449,7 +449,9 @@ window.Sheet = (() => {
       return numbers.get(style);
     };
     const at = new Map(columns.map((c, i) => [c, i])), line = new Map(rows.map((r, i) => [r, i]));
-    const merges = (grid.view ? [] : data.merges).map(({ s, e }) => [line.get(s.r), at.get(s.c), Math.min(e.r, rows.at(-1)) - s.r + 1, columns.filter((c) => s.c <= c && c <= e.c).length]).filter(([r, c, h, w]) => r !== undefined && c !== undefined && h > 0 && w > 0);
+    // 隐藏的行不画，合并区域的高度只算看得见的行
+    const tall = (from, to) => { let count = 0; for (let r = from; r <= Math.min(to, rows.at(-1)); r++) if (line.has(r)) count++; return count; };
+    const merges = (grid.view ? [] : data.merges).map(({ s, e }) => [line.get(s.r), at.get(s.c), tall(s.r, e.r), columns.filter((c) => s.c <= c && c <= e.c).length]).filter(([r, c, h, w]) => r !== undefined && c !== undefined && h > 0 && w > 0);
     const looks = rows.map((r) => columns.map((c) => look(data.style(r, c))).join(',')).join(';');
     return {
       looks, widths: columns.map((c) => grid.cols.size(c)), head: Math.min(rows.length - 1, Math.max(1, grid.data.freeze[0])), styles: JSON.stringify(styles), merges,

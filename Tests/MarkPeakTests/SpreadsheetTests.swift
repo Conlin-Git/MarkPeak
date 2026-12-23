@@ -161,6 +161,21 @@ final class WorkbookTests: XCTestCase {
         XCTAssertTrue(blue)
     }
 
+    /// 列比左右留白还窄时，数字也要缩小到完整显示，不能只露出几位
+    func testPDFShrinksNumbersInNarrowColumns() throws {
+        for width in [1, 8, 10, 11, 40] {
+            let info: [String: Any] = [
+                "widths": [width, 100], "heights": [20, 20], "head": 1, "merges": [[Int]](), "looks": "0,;0,", "styles": #"[{"number":true,"align":"right"}]"#,
+                "text": "12345678\u{1f}甲\u{1e}87654321\u{1f}乙",
+            ]
+            let page = try XCTUnwrap(PDFDocument(data: XCTUnwrap(SheetPDF(info)).draw(title: "窄"))?.page(at: 0)), string = page.string ?? ""
+            let found = (string as NSString).range(of: "87654321")
+            XCTAssertNotEqual(found.location, NSNotFound, "\(width)：\(string)")
+            guard found.location != NSNotFound, let box = page.selection(for: found)?.bounds(for: page) else { continue }
+            XCTAssertLessThanOrEqual(box.width, CGFloat(width) * 0.75 + 0.5, "\(width)")
+        }
+    }
+
     private static let ns = "xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\""
     private static let rels = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
     private nonisolated static let rows = """
@@ -605,6 +620,19 @@ final class WorkbookTests: XCTestCase {
         try await session.writePDF(to: pdf)
         let printed = PDFTextRepair.plain(PDFDocument(url: pdf)?.string ?? "")
         for part in ["记录", "单元", "末行"] { XCTAssertTrue(printed.contains(part), printed) }
+    }
+
+    /// 合并区域里有隐藏的行时，下面的行照常画出来
+    func testMergesSkipHiddenRowsInPDF() async throws {
+        let rows = (1...6).map { "<row r=\"\($0)\"\($0 == 3 || $0 == 4 ? " hidden=\"1\"" : "")><c r=\"A\($0)\"><v>\($0)00\($0)</v></c><c r=\"B\($0)\"><v>\($0)11\($0)</v></c></row>" }.joined()
+        let session = try await open(try await workbook("m.xlsx", rows: rows, tail: "<mergeCells count=\"1\"><mergeCell ref=\"A2:A4\"/></mergeCells>"))
+        let merges = try await run(session, "return Sheet.pages().merges") as? [[Int]]
+        XCTAssertEqual(merges, [[1, 0, 1, 1]])
+        let pdf = folder.appendingPathComponent("m.pdf")
+        try await session.writePDF(to: pdf)
+        let printed = PDFDocument(url: pdf)?.string ?? ""
+        for part in ["2002", "5005", "6006", "5115"] { XCTAssertTrue(printed.contains(part), "\(part)：\(printed)") }
+        XCTAssertFalse(printed.contains("3113"))
     }
 
     func testFilterFindAndExport() async throws {
