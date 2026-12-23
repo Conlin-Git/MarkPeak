@@ -332,18 +332,20 @@ window.Sheet = (() => {
   let saving = null;
   async function save() {
     grid.commit();
+    // 生成要一会儿，期间还可能继续编辑，所以按这一刻的修改写，写了什么才对得上
     const taken = book.sheets.map((sheet) => new Map([...sheet.edits].map(([r, row]) => [r, new Map(row)])));
-    const bytes = await Workbook.save(book);
+    const bytes = await Workbook.save({ ...book, sheets: book.sheets.map((sheet, index) => ({ ...sheet, edits: taken[index] })) });
     saving = { taken, bytes };
     return latin(bytes);
   }
-  /** 写盘成功后，以新文件为准；保存期间的新改动继续保留 */
+  /** 写盘成功后，以新文件为准；保存期间又改过或撤销过的格子和文件不一样，仍算未保存 */
   function saved() {
     book.base = saving.bytes;
-    book.sheets.forEach((sheet, index) => {
+    sheets.forEach(({ sheet, source: data }, index) => {
       for (const [r, row] of saving.taken[index]) for (const [c, cell] of row) {
-        const id = `${sheets.findIndex((s) => s.sheet === sheet)},${r},${c}`, now = sheet.edits.get(r);
-        if (now?.get(c) === cell) { now.delete(c); if (!now.size) sheet.edits.delete(r); book.original.delete(id); } else book.original.set(id, cell);
+        const id = `${index},${r},${c}`, written = cell.gone ? undefined : cell, now = data.cell(r, c), edits = sheet.edits.get(r) ?? new Map();
+        if (now === written) { edits.delete(c); book.original.delete(id); } else { edits.set(c, now ?? { t: 'z', gone: true }); book.original.set(id, written); }
+        if (edits.size) sheet.edits.set(r, edits); else sheet.edits.delete(r);
       }
     });
     saving = null;

@@ -219,6 +219,167 @@ final class WorkbookTests: XCTestCase {
         try await wait { session.hasUnsavedChanges }
     }
 
+    /// 页面里的检查工具：没有标记为未保存的格子，文件里必须和界面上一样；标记了的，文件里必须是记下的原值
+    private static let ledger = """
+    const book = Sheet.grid.source.book, look = (cell) => (Workbook.display(cell) === '' ? '' : `${cell.t}:${Workbook.display(cell)}`);
+    const dirty = () => book.sheets.some((sheet) => sheet.edits.size);
+    const check = async (step) => {
+      const disk = await Workbook.open(book.base);
+      book.sheets.forEach((sheet, index) => { for (let r = 0; r < 12; r++) for (let c = 0; c < 6; c++) {
+        const edited = sheet.edits.get(r)?.has(c), found = look(disk.sheets[index].data[r]?.[c]), wanted = look(edited ? book.original.get(`${index},${r},${c}`) : sheet.data[r]?.[c]);
+        if (found !== wanted) throw new Error(`${step}：第 ${index} 张表 ${r},${c} ${edited ? '记下的原值' : '界面上'}是 ${wanted}，文件里是 ${found}`);
+      } });
+    };
+    const store = async () => { await Sheet.save(); Sheet.saved(); };
+
+    """
+    /// 返回空字符串表示没有问题
+    private func audit(_ session: SheetSession, _ script: String) async throws -> String? {
+        try await run(session, "try {\n" + Self.ledger + script + "\nreturn ''; } catch (error) { return error.message; }") as? String
+    }
+
+    func testUndoWhileSavingStaysUnsaved() async throws {
+        let session = try await open(try await workbook("w.xlsx"))
+        let problem = try await audit(session, """
+        const steps = [], type = (text) => Sheet.grid.events.edit([[1, 0, text]]), note = async (step) => { await check(step); steps.push(`${dirty()}`); };
+        type('一'); await Sheet.save(); Sheet.undo(); Sheet.saved(); await note('写盘时撤销');
+        await store(); await note('再存一次'); steps.push(Sheet.grid.source.text(1, 0));
+        type('二'); await Sheet.save(); type('三'); Sheet.saved(); await note('写盘时继续改');
+        Sheet.undo(); await note('撤销到刚存的内容'); Sheet.undo(); await note('撤销到更早'); await store(); await note('再存');
+        type('四'); await Sheet.save(); Sheet.undo(); Sheet.redo(); Sheet.saved(); await note('撤销又重做');
+        type('五'); const work = Sheet.save(); type('六'); await work; Sheet.saved(); await note('生成时继续改'); Sheet.undo(); await note('撤销生成时的修改');
+        type('七'); await Sheet.save(); type('八'); await store(); await note('写盘失败后再存');
+        Sheet.grid.events.edit([[8, 2, '新格']]); await Sheet.save(); Sheet.undo(); Sheet.saved(); await note('撤销新增的格子'); await store(); await note('新格不留在文件里');
+        if (steps.join() !== 'true,false,张三,true,false,true,false,false,true,false,false,true,false') throw new Error(steps.join());
+        """)
+        XCTAssertEqual(problem, "")
+    }
+
+    /// 随机穿插编辑、撤销、重做和保存，任何时候都不能把没写进文件的内容当成已保存
+    func testRandomEditsAroundSavingNeverLoseData() async throws {
+        let error = Self.rows.replacingOccurrences(of: "<row r=\"4\">", with: "<row r=\"3\"><c r=\"A3\" t=\"e\"><v>#N/A</v></c><c r=\"B3\" t=\"b\"><v>1</v></c></row><row r=\"4\">")
+        let made = try await OfficePage.open("sheet.html").call("""
+        const wb = XLSX.utils.book_new(); XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([['甲', 1, true], ['乙', 2.5], [{ t: 'e', v: 42 }, '丙']]), '数据'); XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([['二']]), '第二张');
+        return XLSX.write(wb, { type: 'binary', bookType: 'biff8', bookSST: true });
+        """) as? String
+        let old = folder.appendingPathComponent("random.xls")
+        try XCTUnwrap(made?.data(using: .isoLatin1)).write(to: old)
+        for url in [try await workbook("random.xlsx", rows: error), old] {
+            let session = try await open(url)
+            XCTAssertFalse(session.readonly, session.reason)
+            let problem = try await audit(session, """
+            Sheet.grid.events.edit([[2, 0, '盖住错误值']]); await store(); Sheet.undo(); await store(); await check('撤销回错误值'); Sheet.redo(); Sheet.undo();
+            let seed = 11, saving = false, trail = [];
+            const random = (n) => (seed = seed * 48271 % 2147483647) % n;
+            for (let i = 0; i < 260; i++) {
+              const kind = random(10);
+              if (kind < 4) { if (random(5) === 0) Sheet.show(random(2)); Sheet.grid.events.edit([[random(4), random(3), ['', '7', '文' + i, 'TRUE'][random(4)]]]); trail.push('改'); }
+              else if (kind < 7) { Sheet.undo(); trail.push('撤销'); } else if (kind < 8) { Sheet.redo(); trail.push('重做'); }
+              else if (!saving) { const work = Sheet.save(); if (random(2)) Sheet.undo(); await work; saving = true; trail.push('写'); }
+              else { if (random(4)) Sheet.saved(); saving = false; trail.push('写完'); }
+              if (!saving || random(3) === 0) await check(`${i} ${trail.slice(-8)}`);
+            }
+            await store(); await check('最后');
+            if (dirty()) throw new Error('还有没保存的');
+            """)
+            XCTAssertEqual(problem, "", url.lastPathComponent)
+        }
+    }
+
+    /// 在页面里把一次保存停在写盘之前，做完 during 再继续
+    private func save(_ session: SheetSession, during: () async throws -> Void) async throws {
+        _ = try await run(session, "const real = Sheet.save; Sheet.save = async () => { Sheet.save = real; const text = await real(); await new Promise((go) => { window.go = go; }); return text; }")
+        let work = Task { try await session.save() }
+        try await wait { try await self.run(session, "return !!window.go") as? Bool == true }
+        try await during()
+        _ = try await run(session, "window.go(); delete window.go")
+        try await work.value
+    }
+
+    func testClosingStateWhileSaving() async throws {
+        let url = try await workbook("g.xlsx"), session = try await open(url)
+        _ = try await run(session, "Sheet.grid.events.edit([[1, 0, '甲']])")
+        try await wait { session.hasUnsavedChanges }
+        try await save(session) {
+            session.canvas.undo(nil)
+            try await self.wait { !session.dirty }
+            XCTAssertTrue(session.hasUnsavedChanges, "写完之前不能直接关掉窗口")
+            XCTAssertFalse(session.canSuspend)
+        }
+        XCTAssertTrue(session.hasUnsavedChanges, "文件里是甲，界面上已经撤销")
+        try await session.save()
+        XCTAssertFalse(session.hasUnsavedChanges)
+        let again = try await open(url), shown = try await run(again, "return Sheet.grid.source.text(1, 0)") as? String
+        XCTAssertEqual(shown, "张三")
+
+        // 写盘时开始在另一格输入，还没回车
+        _ = try await run(session, "Sheet.grid.events.edit([[1, 0, '乙']])")
+        try await wait { session.hasUnsavedChanges }
+        try await save(session) { _ = try await self.run(session, "Sheet.grid.select(5, 0); Sheet.grid.begin('type'); Sheet.grid.editor.value = '输入中'; Sheet.grid.changed(true)") }
+        XCTAssertFalse(session.dirty)
+        XCTAssertTrue(session.hasUnsavedChanges, "正在输入的内容还没保存")
+        try await session.save()
+        XCTAssertFalse(session.hasUnsavedChanges)
+        let last = try await open(url), typed = try await run(last, "return [Sheet.grid.source.text(1, 0), Sheet.grid.source.text(5, 0)]") as? [String]
+        XCTAssertEqual(typed, ["乙", "输入中"])
+    }
+
+    func testSavingTwiceAtOnce() async throws {
+        let url = try await workbook("twice.xlsx"), session = try await open(url)
+        for round in 0..<5 {
+            _ = try await run(session, "Sheet.grid.events.edit([[1, 0, '第 \(round) 次']])")
+            try await wait { session.hasUnsavedChanges }
+            async let first: Void = session.save()
+            async let second: Void = session.save()
+            async let third: Void = session.save()
+            _ = try await (first, second, third)
+            XCTAssertFalse(session.hasUnsavedChanges)
+        }
+        try await Task.sleep(for: .milliseconds(400))
+        XCTAssertFalse(session.conflict, "自己写盘不算外部修改")
+        XCTAssertEqual(session.phase, .ready)
+        let again = try await open(url), shown = try await run(again, "return Sheet.grid.source.text(1, 0)") as? String
+        XCTAssertEqual(shown, "第 4 次")
+    }
+
+    func testFailedSaveCanBeRetried() async throws {
+        let url = try await workbook("f.xlsx"), session = try await open(url), original = try Data(contentsOf: url)
+        _ = try await run(session, "Sheet.grid.events.edit([[1, 0, '甲']])")
+        try await wait { session.hasUnsavedChanges }
+        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: folder.path)
+        do { try await session.save(); XCTFail("目录不能写时应该失败") } catch {}
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: folder.path)
+        XCTAssertEqual(try Data(contentsOf: url), original)
+        XCTAssertTrue(session.hasUnsavedChanges)
+        XCTAssertFalse(session.conflict)
+        try await session.save()
+        XCTAssertFalse(session.hasUnsavedChanges)
+        let again = try await open(url), shown = try await run(again, "return Sheet.grid.source.text(1, 0)") as? String
+        XCTAssertEqual(shown, "甲")
+    }
+
+    func testExternalChangeWhileGeneratingIsNotOverwritten() async throws {
+        let url = try await workbook("e.xlsx"), session = try await open(url)
+        let other = try await workbook("other.xlsx", rows: "<row r=\"1\"><c r=\"A1\"><v>9</v></c></row>"), theirs = try Data(contentsOf: other)
+        _ = try await run(session, "Sheet.grid.events.edit([[1, 0, '我的']])")
+        try await wait { session.hasUnsavedChanges }
+        do {
+            try await save(session) { try theirs.write(to: url, options: .atomic) }
+            XCTFail("不应该覆盖")
+        } catch { XCTAssertTrue(session.conflict) }
+        XCTAssertEqual(try Data(contentsOf: url), theirs)
+        XCTAssertTrue(session.hasUnsavedChanges)
+        // 写完之后的外部修改照常发现
+        session.useDisk()
+        try await wait { session.phase == .ready }
+        _ = try await run(session, "Sheet.grid.events.edit([[1, 0, '再改']])")
+        try await wait { session.hasUnsavedChanges }
+        try await session.save()
+        try theirs.write(to: url, options: .atomic)
+        try await wait { guard session.phase == .ready, session.canvas.web != nil else { return false }; return try await self.run(session, "return Sheet.grid.source.text(1, 0)") as? String == "" }
+        XCTAssertFalse(session.conflict)
+    }
+
     func testContentThatCannotSurviveIsReadonly() async throws {
         let formula = Self.rows.replacingOccurrences(of: "<v>12.5</v>", with: "<f>A1+1</f><v>12.5</v>")
         let cases: [(String, String, String, [String: String])] = [
@@ -328,6 +489,45 @@ final class WorkbookTests: XCTestCase {
         XCTAssertEqual(text, "名称,数量\n甲,1\n乙,2\n")
         try await wait { try await self.run(session, "return Sheet.grid.source.text(1, 1)") as? String == "1" }
         XCTAssertFalse(session.hasUnsavedChanges, "文本表格由系统文稿保存")
+    }
+
+    private func lines(_ session: SheetSession) async throws -> [String] {
+        try await run(session, "const s = Sheet.grid.source; return s.lines.map((_, r) => Array.from({ length: s.usedCols }, (_, c) => s.text(r, c)).join('|'))") as? [String] ?? []
+    }
+
+    /// 连续撤销、撤销后马上再改：表格、界面和文稿始终是同一份内容
+    func testSyncingInQuickSuccession() async throws {
+        let url = folder.appendingPathComponent("sync.csv"), rows = (0..<3000).map { "\($0),值 \($0)" }, source = rows.joined(separator: "\n") + "\n"
+        try Data(source.utf8).write(to: url)
+        var text = source
+        let session = try await open(url, text: source) { text = $0 }
+        func changed(_ change: (inout [String]) -> Void) -> String { var next = rows; change(&next); return next.joined(separator: "\n") + "\n" }
+        let first = changed { $0.removeSubrange(10..<20) }, second = changed { $0.removeSubrange(2000..<2005); $0.removeSubrange(10..<20) }
+        session.sync(first)
+        session.sync(second)
+        try await wait { session.table?.text == second }
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertEqual(session.table?.text, second)
+        var shown = try await lines(session)
+        XCTAssertEqual(shown, second.split(separator: "\n").map { $0.replacingOccurrences(of: ",", with: "|") })
+
+        // 同步还没算完，用户又插了一行：以用户的操作为准，不能被旧结果盖掉
+        session.sync(source)
+        session.restructure(.rowAbove)
+        let mine = text
+        try await Task.sleep(for: .milliseconds(400))
+        XCTAssertEqual(session.table?.text, mine)
+        shown = try await lines(session)
+        XCTAssertEqual(shown, mine.split(separator: "\n").map { $0.replacingOccurrences(of: ",", with: "|") })
+        session.sync(source)
+        try await wait { session.table?.text == source }
+        // 撤销后马上重做，内容又回到现在这样
+        session.sync(first)
+        session.sync(source)
+        try await Task.sleep(for: .milliseconds(400))
+        XCTAssertEqual(session.table?.text, source)
+        shown = try await lines(session)
+        XCTAssertEqual(shown.count, rows.count)
     }
 
     func testFilterFindAndExport() async throws {
