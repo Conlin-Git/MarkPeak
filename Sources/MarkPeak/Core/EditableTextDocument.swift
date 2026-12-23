@@ -62,14 +62,19 @@ struct EditableTextDocument: FileDocument {
     }
 
     /// 从模板新建时先放在这里，由下一篇新文稿取走
-    private static let template = OSAllocatedUnfairLock<String?>(initialState: nil)
-    static func useTemplate(_ text: String) { template.withLock { $0 = text } }
+    private static let template = OSAllocatedUnfairLock<(text: String, type: UTType)?>(initialState: nil)
+    static func useTemplate(_ text: String, type: UTType = .markdownText) { template.withLock { $0 = (text, type) } }
     static func blank() -> EditableTextDocument {
-        EditableTextDocument(text: template.withLock { value in
+        let found = template.withLock { value in
             defer { value = nil }
-            return value ?? ""
-        })
+            return value
+        }
+        var document = EditableTextDocument(text: found?.text ?? "")
+        if let type = found?.type, type != .markdownText { document.untitledType = type }
+        return document
     }
+    /// 还没保存的非 Markdown 文稿（剪贴板里的 JSON、代码等），决定用哪个引擎打开
+    private(set) var untitledType: UTType?
 
     init(configuration: ReadConfiguration) throws {
         let kind = FileKindRouter.kind(named: configuration.file.filename ?? "")

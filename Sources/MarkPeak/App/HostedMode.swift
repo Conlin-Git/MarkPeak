@@ -55,7 +55,7 @@ final class HostedMode: NSObject {
         used()
         if window == nil {
             let created = NSWindow(contentViewController: NSHostingController(rootView: SettingsView()))
-            created.title = "MarkPeak 设置"
+            created.title = "\(AppBrand.displayName) 设置"
             created.styleMask = [.titled, .closable, .miniaturizable]
             created.isReleasedWhenClosed = false
             created.center()
@@ -111,6 +111,7 @@ final class HostedMode: NSObject {
             let list = submenu("最近打开")
             for url in recent { _ = add(url.lastPathComponent, #selector(openRecent(_:)), url, to: list) }
         }
+        _ = add("预览剪贴板", #selector(previewClipboard), to: menu)
         _ = add("新建", #selector(newFile), to: menu)
         let resumes = submenu("新建简历")
         for template in ResumeTemplate.allCases { _ = add(template.title, #selector(newResume(_:)), template.rawValue, to: resumes) }
@@ -122,12 +123,13 @@ final class HostedMode: NSObject {
         _ = add("设为 Markdown 默认打开方式", #selector(makeDefault), to: menu)
         _ = add("设置…", #selector(openSettings), to: menu)
         menu.addItem(.separator())
-        _ = add("关于 MarkPeak", #selector(about), to: menu)
-        _ = add("退出 MarkPeak", #selector(quit), to: menu)
+        _ = add("关于 \(AppBrand.displayName)", #selector(about), to: menu)
+        _ = add("退出 \(AppBrand.displayName)", #selector(quit), to: menu)
         return menu
     }
 
     @objc private func openFile() { NSApp.activate(); NSDocumentController.shared.openDocument(nil) }
+    @objc private func previewClipboard() { ClipboardPreview.open() }
     @objc private func newFile() { NSApp.activate(); NSDocumentController.shared.newDocument(nil) }
     @objc private func makeDefault() { perform("makeDefault") }
     @objc private func openSettings() { showSettings() }

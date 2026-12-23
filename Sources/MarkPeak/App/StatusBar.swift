@@ -62,6 +62,7 @@ struct StatusMenu: View {
                 }
             }
         }
+        Button("预览剪贴板") { ClipboardPreview.open() }
         Button("新建") {
             NSApp.activate()
             NSDocumentController.shared.newDocument(nil)
@@ -80,11 +81,11 @@ struct StatusMenu: View {
         SettingsLink { Text("设置…") }
         Button("检查更新…") { Task { await Updater.shared.check(userInitiated: true) } }
         Divider()
-        Button("关于 MarkPeak") {
+        Button("关于 \(AppBrand.displayName)") {
             NSApp.activate()
             NSApp.orderFrontStandardAboutPanel(nil)
         }
-        Button("退出 MarkPeak") { NSApp.terminate(nil) }
+        Button("退出 \(AppBrand.displayName)") { NSApp.terminate(nil) }
             .keyboardShortcut("q")
     }
 
@@ -108,7 +109,7 @@ struct StatusMenu: View {
             return true
         }
         image.isTemplate = true
-        image.accessibilityDescription = "MarkPeak"
+        image.accessibilityDescription = AppBrand.displayName
         return image
     }()
 }

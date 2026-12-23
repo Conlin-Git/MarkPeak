@@ -63,7 +63,7 @@
           "title": "打开",
           "rows": [
             { "type": "slider", "key": "zoom", "label": "新文稿缩放", "default": 1, "min": 0.75, "max": 2, "step": 0.05, "scale": 100, "unit": "%" },
-            { "type": "action", "id": "makeDefault", "label": "用 MarkPeak 打开 Markdown 文件", "note": "双击 .md 文件时直接打开", "button": "设为默认" }
+            { "type": "action", "id": "makeDefault", "label": "用 AnyPeak 打开 Markdown 文件", "note": "双击 .md 文件时直接打开", "button": "设为默认" }
           ]
         },
         {

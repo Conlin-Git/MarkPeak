@@ -6,11 +6,11 @@ struct PlainTextView: View {
     var editable = true
     @StateObject private var session: PlainTextSession
 
-    init(document: Binding<EditableTextDocument>, fileURL: URL?, editable: Bool = true) {
+    init(document: Binding<EditableTextDocument>, fileURL: URL?, editable: Bool = true, untitledExtension: String? = nil) {
         _document = document
         self.fileURL = fileURL
         self.editable = editable
-        _session = StateObject(wrappedValue: PlainTextSession(url: fileURL))
+        _session = StateObject(wrappedValue: PlainTextSession(url: fileURL, untitledExtension: untitledExtension))
     }
 
     var body: some View {

@@ -16,10 +16,15 @@ final class PlainTextSession: ViewerSession {
     let search = TextFindState()
     weak var textView: PlainTextEditor?
 
-    var language: String? { SyntaxHighlighter.language(for: fileURL) }
-    var isJSON: Bool { language == "json" && !["json5", "jsonc"].contains(fileURL?.pathExtension.lowercased() ?? "") }
+    private let untitledExtension: String?
+    private var ext: String { (fileURL?.pathExtension ?? untitledExtension ?? "").lowercased() }
+    var language: String? { SyntaxHighlighter.language(for: fileURL ?? untitledExtension.map { URL(fileURLWithPath: "/未命名.\($0)") }) }
+    var isJSON: Bool { language == "json" && !["json5", "jsonc"].contains(ext) }
 
-    init(url: URL?) { fileURL = url }
+    init(url: URL?, untitledExtension: String? = nil) {
+        fileURL = url
+        self.untitledExtension = untitledExtension
+    }
 
     // MARK: 缩放和打印
 

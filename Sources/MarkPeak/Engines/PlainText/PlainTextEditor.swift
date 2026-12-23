@@ -67,6 +67,9 @@ final class PlainTextEditor: NSTextView {
         if let current { layoutManager.addTemporaryAttribute(.backgroundColor, value: NSColor.systemOrange.withAlphaComponent(0.75), forCharacterRange: current) }
     }
 
+    /// 拖进来的文件交给窗口处理，不把路径当文字插入
+    override var acceptableDragTypes: [NSPasteboard.PasteboardType] { super.acceptableDragTypes.filter { $0 != .fileURL && $0.rawValue != "NSFilenamesPboardType" } }
+
     /// 回车时沿用上一行的缩进
     override func insertNewline(_ sender: Any?) {
         let text = string as NSString

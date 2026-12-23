@@ -6,13 +6,13 @@ struct TextDocumentView: View {
     let fileURL: URL?
 
     var body: some View {
-        switch fileURL.map(FileKindRouter.kind) ?? .markdown {
+        switch fileURL.map(FileKindRouter.kind) ?? (document.untitledType == nil ? .markdown : .plainText) {
         case .markdown: MarkdownView(document: $document, fileURL: fileURL)
         case _ where document.refusal != nil: ViewerContent(url: fileURL!)
         case .spreadsheet: SheetViewer(url: fileURL!, document: $document)
         case .webDocument: WebDocViewer(url: fileURL!, document: $document)
         case .structuredData: DataViewer(url: fileURL!, document: $document)
-        default: PlainTextView(document: $document, fileURL: fileURL)
+        default: PlainTextView(document: $document, fileURL: fileURL, untitledExtension: document.untitledType?.preferredFilenameExtension)
         }
     }
 }

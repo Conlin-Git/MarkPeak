@@ -81,6 +81,8 @@ struct FolderSidebar: View {
     @State private var result: FolderSearch.Result?
     @State private var searching = false
     @FocusState private var searchFocused: Bool
+    /// 按住 ⌘ 点选的文件，选中两个可以对比
+    @State private var marked: [URL] = []
 
     var body: some View {
         VStack(spacing: 0) {
@@ -92,6 +94,14 @@ struct FolderSidebar: View {
                 .padding(.horizontal, 10)
                 .padding(.bottom, 6)
             CategoryBar(category: $category)
+            if !marked.isEmpty {
+                HStack(spacing: 6) {
+                    Text(marked.count == 2 ? "已选两个文件" : "按住 ⌘ 再选一个").font(.system(size: 11.5)).foregroundStyle(.secondary)
+                    Spacer(minLength: 0)
+                    if marked.count == 2 { Button("对比") { CompareWindows.open(marked[0], marked[1], beside: shell.window); marked = [] }.controlSize(.small) }
+                    Button("取消") { marked = [] }.controlSize(.small)
+                }.padding(.horizontal, 12).padding(.bottom, 7)
+            }
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 1) {
@@ -158,12 +168,27 @@ struct FolderSidebar: View {
             let current = row.node.children == nil && isCurrent(row.node.url)
             SidebarRow(title: row.node.name,
                        symbol: row.node.children == nil ? row.node.kind.symbol : store.expanded.contains(row.node.id) ? "chevron.down" : "chevron.right",
-                       depth: row.depth, current: current, help: row.node.url.path) {
-                if row.node.children == nil { open(row.node.url) } else { store.toggle(row.node) }
+                       depth: row.depth, current: current, marked: marked.contains(row.node.url), help: row.node.url.path) {
+                if row.node.children != nil { store.toggle(row.node) } else if NSEvent.modifierFlags.contains(.command) { mark(row.node.url) } else { marked = []; open(row.node.url) }
             }
-            .contextMenu { Button("在访达中显示") { NSWorkspace.shared.activateFileViewerSelecting([row.node.url]) } }
+            .contextMenu {
+                if row.node.children == nil { compareItems(row.node.url) }
+                Button("在访达中显示") { NSWorkspace.shared.activateFileViewerSelecting([row.node.url]) }
+            }
         }
         if store.content.truncated { note("文件太多，只列出前 \(FolderScanner.fileLimit.formatted()) 篇") }
+    }
+
+    private func mark(_ url: URL) {
+        if let index = marked.firstIndex(of: url) { marked.remove(at: index) } else { marked = Array((marked + [url]).suffix(2)) }
+    }
+
+    @ViewBuilder private func compareItems(_ url: URL) -> some View {
+        if marked.count == 2, marked.contains(url) {
+            Button("对比选中的两个文件") { CompareWindows.open(marked[0], marked[1], beside: shell.window); marked = [] }
+        } else if let fileURL, !isCurrent(url) {
+            Button("与当前文件对比") { CompareWindows.open(fileURL, url, beside: shell.window) }
+        }
     }
 
     @ViewBuilder private var results: some View {
@@ -241,6 +266,7 @@ private struct SidebarRow: View {
     let symbol: String?
     let depth: Int
     let current: Bool
+    var marked = false
     let help: String
     let action: () -> Void
     @State private var hovering = false
@@ -256,7 +282,7 @@ private struct SidebarRow: View {
             .padding(.leading, CGFloat(depth) * 14 + (symbol == nil ? 12 : 6))
             .padding(.trailing, 6)
             .padding(.vertical, 4)
-            .background(RoundedRectangle(cornerRadius: 6).fill(current ? Color.accentColor.opacity(0.18) : hovering ? Color.primary.opacity(0.06) : .clear))
+            .background(RoundedRectangle(cornerRadius: 6).fill(marked ? Color.accentColor.opacity(0.32) : current ? Color.accentColor.opacity(0.18) : hovering ? Color.primary.opacity(0.06) : .clear))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)

@@ -50,7 +50,7 @@ final class Updater {
             schedule.complete(success: true)
             guard release.isNewer(than: currentVersion) else {
                 if userInitiated {
-                    alert("已是最新版本", "MarkPeak \(currentVersion) 是目前的最新版本。")
+                    alert("已是最新版本", "\(AppBrand.displayName) \(currentVersion) 是目前的最新版本。")
                 }
                 return
             }
@@ -79,7 +79,7 @@ final class Updater {
 
     private func offer(_ release: ReleaseInfo, version: String) {
         let alert = NSAlert()
-        alert.messageText = "MarkPeak \(version) 已发布"
+        alert.messageText = "\(AppBrand.displayName) \(version) 已发布"
         var notes = (release.body ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         if notes.count > 1200 { notes = String(notes.prefix(1200)) + "…" }
         alert.informativeText = "当前版本 \(currentVersion)。" + (notes.isEmpty ? "" : "\n\n" + notes)
@@ -108,7 +108,7 @@ final class Updater {
     // MARK: - 安装
 
     private func install(_ archive: URL, version: String, page: URL) async {
-        let progress = ProgressPanel(title: "正在下载 MarkPeak \(version)…")
+        let progress = ProgressPanel(title: "正在下载 \(AppBrand.displayName) \(version)…")
         progress.show()
         let work = FileManager.default.temporaryDirectory.appendingPathComponent("MarkPeakUpdate-\(UUID().uuidString)", isDirectory: true)
         do {
@@ -134,7 +134,7 @@ final class Updater {
         request.setValue("MarkPeak/\(currentVersion)", forHTTPHeaderField: "User-Agent")
         let (file, response) = try await URLSession.shared.download(for: request)
         guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw UpdateError("下载失败。") }
-        let zip = work.appendingPathComponent("MarkPeak.zip")
+        let zip = work.appendingPathComponent(AppBrand.packageName + ".zip")
         try FileManager.default.moveItem(at: file, to: zip)
         try await UpdateSignature.verify(zip, from: url)
         return try await Task.detached(priority: .userInitiated) { [currentVersion] in
@@ -147,8 +147,8 @@ final class Updater {
         try run("/usr/bin/ditto", ["-x", "-k", zip.path, unpacked.path])
         guard let app = try FileManager.default.contentsOfDirectory(at: unpacked, includingPropertiesForKeys: nil)
             .first(where: { $0.pathExtension == "app" }),
-              let bundle = Bundle(url: app) else { throw UpdateError("下载的安装包里没有 MarkPeak.app。") }
-        guard bundle.object(forInfoDictionaryKey: "OtohaHostProtocol") == nil, bundle.bundleIdentifier == Bundle.main.bundleIdentifier else { throw UpdateError("下载的应用不是 MarkPeak。") }
+              let bundle = Bundle(url: app) else { throw UpdateError("下载的安装包里没有应用。") }
+        guard bundle.object(forInfoDictionaryKey: "OtohaHostProtocol") == nil, bundle.bundleIdentifier == Bundle.main.bundleIdentifier else { throw UpdateError("下载的应用不是 \(AppBrand.displayName)。") }
         let downloaded = bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0"
         guard downloaded == expectedVersion else { throw UpdateError("安装包版本与发布版本不一致。") }
         guard let new = AppVersion(downloaded), let old = AppVersion(currentVersion), new > old else {
@@ -181,7 +181,7 @@ final class Updater {
     private func relaunchDidNotHappen(work: URL) {
         relauncher = nil
         try? FileManager.default.removeItem(at: work)
-        alert("更新没有完成", "MarkPeak 没有退出，已保留当前版本 \(currentVersion)。处理好未保存的文稿后，可以重新检查更新。")
+        alert("更新没有完成", "\(AppBrand.displayName) 没有退出，已保留当前版本 \(currentVersion)。处理好未保存的文稿后，可以重新检查更新。")
     }
 
     nonisolated static func relaunchScript(pid: Int32, target: URL, newApp: URL, work: URL, attempts: Int = 300) -> String {

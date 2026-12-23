@@ -10,6 +10,8 @@ struct WorkspaceShell<Content: View>: View {
     @ObservedObject private var browser = FolderBrowser.shared
     @AppStorage("folderSidebarWidth") private var sidebarWidth = 230.0
     @State private var width: CGFloat = 1000
+    @State private var dropping = false
+    @State private var zone = FileDrop.Zone.open
 
     /// 窗口很窄时先保证正文宽度，侧栏自动收起，拉宽后恢复
     static func sidebarFits(window: CGFloat, sidebar: CGFloat) -> Bool { window - sidebar >= 420 }
@@ -23,6 +25,8 @@ struct WorkspaceShell<Content: View>: View {
         }
         .background(GeometryReader { geometry in Color.clear.onChange(of: geometry.size.width, initial: true) { width = $1 } })
         .background(WindowReader(shell: shell))
+        .overlay { if dropping { DropChoice(name: fileURL?.lastPathComponent, zone: zone) } }
+        .onDrop(of: [.fileURL], delegate: FileDrop(fileURL: fileURL, shell: shell, width: width, dropping: $dropping, zone: $zone))
         .overlay(alignment: .top) {
             if shell.quickOpenVisible, let root = browser.root(for: fileURL) {
                 QuickOpen(store: FolderStore.store(for: root), shell: shell) { shell.quickOpenVisible = false }
@@ -54,6 +58,63 @@ struct WorkspaceShell<Content: View>: View {
         .frame(width: sidebarWidth)
         .background(Color(nsColor: .markpeakEditorBackground))
         SidebarDivider(width: $sidebarWidth)
+    }
+}
+
+/// 把文件拖进窗口：左半边打开，右半边与当前文件对比
+struct FileDrop: DropDelegate {
+    enum Zone { case open, compare }
+    let fileURL: URL?
+    let shell: ShellState
+    let width: CGFloat
+    @Binding var dropping: Bool
+    @Binding var zone: Zone
+
+    static func zone(x: CGFloat, width: CGFloat, canCompare: Bool) -> Zone { canCompare && x > width / 2 ? .compare : .open }
+
+    func validateDrop(info: DropInfo) -> Bool { info.hasItemsConforming(to: [.fileURL]) }
+    func dropEntered(info: DropInfo) { dropping = true }
+    func dropExited(info: DropInfo) { dropping = false }
+    func dropUpdated(info: DropInfo) -> DropProposal? {
+        let next = Self.zone(x: info.location.x, width: width, canCompare: fileURL != nil)
+        if zone != next { zone = next }
+        return DropProposal(operation: .copy)
+    }
+    func performDrop(info: DropInfo) -> Bool {
+        dropping = false
+        let zone = Self.zone(x: info.location.x, width: width, canCompare: fileURL != nil)
+        for provider in info.itemProviders(for: [.fileURL]).prefix(zone == .compare ? 1 : 20) {
+            _ = provider.loadObject(ofClass: URL.self) { url, _ in
+                guard let url else { return }
+                Task { @MainActor in
+                    if zone == .compare, let fileURL { CompareWindows.open(fileURL, url, beside: shell.window) } else { Workspace.open(url, beside: shell.window) }
+                }
+            }
+        }
+        return true
+    }
+}
+
+private struct DropChoice: View {
+    let name: String?
+    let zone: FileDrop.Zone
+    var body: some View {
+        HStack(spacing: 14) {
+            tile("在新标签页打开", "plus.rectangle.on.rectangle", zone == .open)
+            if let name { tile("与「\(name)」对比", "rectangle.split.2x1", zone == .compare) }
+        }
+        .padding(24)
+        .background(.regularMaterial)
+        .allowsHitTesting(false)
+    }
+    private func tile(_ title: String, _ symbol: String, _ active: Bool) -> some View {
+        VStack(spacing: 12) {
+            Image(systemName: symbol).font(.system(size: 34, weight: .light))
+            Text(title).font(.system(size: 14, weight: .medium)).lineLimit(2).multilineTextAlignment(.center)
+        }
+        .foregroundStyle(active ? Color.accentColor : Color.secondary)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(RoundedRectangle(cornerRadius: 14).strokeBorder(active ? Color.accentColor : Color.secondary.opacity(0.4), style: StrokeStyle(lineWidth: active ? 2 : 1, dash: [7])))
     }
 }
 

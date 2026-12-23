@@ -47,6 +47,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         if OtohaBridge.hosted { HostedMode.shared.start() }
+        DispatchQueue.global(qos: .utility).async { ClipboardPreview.clean() }
         openingDocument = openingDocument || NSAppleEventManager.shared().currentAppleEvent?.eventID == kAEOpenDocuments
         let initial = NSDocumentController.shared.documents.first { $0.fileURL == nil && !$0.isDocumentEdited }
         DispatchQueue.main.async {
@@ -117,9 +118,13 @@ struct MarkPeakCommands: Commands {
         CommandGroup(after: .saveItem) {
             Button("打开文件夹…") { FolderBrowser.shared.chooseFolder(beside: viewer?.session.shell.window) }
                 .keyboardShortcut("o", modifiers: [.command, .control])
+            Button("预览剪贴板") { ClipboardPreview.open() }
+                .keyboardShortcut("v", modifiers: [.command, .shift])
             Button("快速打开…") { viewer.map { $0.session.shell.toggleQuickOpen(for: $0.session.fileURL) } }
                 .keyboardShortcut("o", modifiers: [.command, .option])
                 .disabled(viewer == nil)
+            Button("与其他文件对比…") { viewer.map { viewer in viewer.session.fileURL.map { CompareWindows.choose(against: $0, beside: viewer.session.shell.window) } } }
+                .disabled(viewer?.session.fileURL == nil)
             Button("转为 Markdown 编辑") { viewer?.session.convertToMarkdown() }
                 .disabled(!can(.convertToMD))
             Divider()

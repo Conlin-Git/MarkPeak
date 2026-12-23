@@ -1,7 +1,35 @@
 import MarkPeakStyle
 import SwiftUI
 
+/// 一种格式现在由谁打开
+private struct DefaultAppRow: View {
+    let group: DefaultApps.Group
+    @ObservedObject var apps: DefaultApps
+    @State private var failure: String?
+
+    var body: some View {
+        LabeledContent {
+            HStack(spacing: 8) {
+                if let failure { Text(failure).font(.system(size: 11)).foregroundStyle(.orange).lineLimit(1) } else {
+                    Text(apps.owns(group) ? AppBrand.displayName : apps.current(group).map { FileManager.default.displayName(atPath: $0.path) } ?? "未设置").foregroundStyle(.secondary).lineLimit(1)
+                }
+                if apps.busy == group.id { ProgressView().controlSize(.small) } else if apps.canRestore(group) { Button("改回原应用") { run { try await apps.restore(group) } } } else {
+                    Button("设为默认") { run { try await apps.take(group) } }.disabled(apps.owns(group))
+                }
+            }
+        } label: {
+            Text(group.title)
+            Text(group.types.compactMap(\.preferredFilenameExtension).joined(separator: "、")).font(.system(size: 11)).foregroundStyle(.secondary)
+        }
+    }
+
+    private func run(_ work: @escaping () async throws -> Void) {
+        Task { do { try await work(); failure = nil } catch { failure = "没有改成" } }
+    }
+}
+
 struct SettingsView: View {
+    @StateObject private var apps = DefaultApps()
     @ObservedObject private var settings = ReadingSettings.shared
     @AppStorage(AppearanceMode.storageKey) private var appearance = AppearanceMode.system.rawValue
     @AppStorage(MarkdownSession.zoomKey) private var zoom = 1.0
@@ -57,9 +85,14 @@ struct SettingsView: View {
             }
             Section("文稿") {
                 slider("新文稿缩放", $zoom, 0.75...2, step: 0.05) { "\(Int(($0 * 100).rounded()))%" }
-                LabeledContent("用 MarkPeak 打开 Markdown 文件") {
+                LabeledContent("用 \(AppBrand.displayName) 打开 Markdown 文件") {
                     Button("设为默认") { DefaultHandler.makeDefault(showResult: true) }
                 }
+            }
+            Section {
+                ForEach(DefaultApps.groups.dropFirst()) { group in DefaultAppRow(group: group, apps: apps) }
+            } header: { Text("默认打开方式") } footer: {
+                Text("只影响双击文件时用哪个应用打开，随时可以改回原来的应用。").font(.system(size: 11)).foregroundStyle(.secondary)
             }
             Section("复制") {
                 Picker("复制为富文本的样式", selection: $settings.copyTheme) {
