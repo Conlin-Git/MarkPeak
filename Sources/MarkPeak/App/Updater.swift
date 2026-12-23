@@ -27,7 +27,7 @@ final class Updater {
     }
 
     func check(userInitiated: Bool) async {
-        guard !UpdateSchedule.hosted, !checking else { return }
+        guard !checking else { return }
         guard !installing, relauncher == nil else {
             if !userInitiated { schedule.reschedule(minimum: 60) }
             return

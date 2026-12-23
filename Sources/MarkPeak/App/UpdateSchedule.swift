@@ -4,11 +4,6 @@ import Foundation
 @MainActor
 final class UpdateSchedule {
     static let enabledKey = "ConlinAutomaticUpdateChecks"
-    static var hosted: Bool {
-        Bundle.main.object(forInfoDictionaryKey: "OtohaHostProtocol") != nil
-            || CommandLine.arguments.contains("--otoha-host")
-            || Bundle.main.bundleURL.deletingLastPathComponent().lastPathComponent == "Tools.noindex"
-    }
     private let defaults: UserDefaults
     private let lastKey: String
     private let skipKey: String
@@ -35,7 +30,6 @@ final class UpdateSchedule {
         return min(86400, max(0, 86400 - now.timeIntervalSince(last)))
     }
     func start(_ action: @escaping () -> Void) {
-        guard !Self.hosted else { return }
         self.action = action
         reschedule()
     }

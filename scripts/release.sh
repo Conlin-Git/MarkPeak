@@ -90,7 +90,7 @@ if [[ -n "$dmg" ]]; then
         ditto "$app" "$work/root/${app##*/}"
         verify_app "$work/root/${app##*/}"
         ln -s /Applications "$work/root/Applications"
-        hdiutil create -quiet -volname "$name $version" -srcfolder "$work/root" -format UDZO "$work/$file"
+        hdiutil create -quiet -volname "${title:-$name} $version" -srcfolder "$work/root" -format UDZO "$work/$file"
         codesign --force --sign "$identity" --identifier "$bundle_id.dmg" "$work/$file"
     fi
     finish_archive "$file"
@@ -111,6 +111,6 @@ if [[ "$action" == publish ]]; then
     else
         notes=(--generate-notes)
         if [[ -n "${2:-}" ]]; then notes=(--notes-file "$2"); fi
-        gh release create "$tag" "${assets[@]}" --repo "$repo" --target "$head" --title "$name $version" "${notes[@]}"
+        gh release create "$tag" "${assets[@]}" --repo "$repo" --target "$head" --title "${title:-$name} $version" "${notes[@]}"
     fi
 fi

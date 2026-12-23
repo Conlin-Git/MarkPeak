@@ -9,7 +9,7 @@ final class ReadingSettings: ObservableObject {
     @Published var style: ReadingStyle {
         didSet {
             guard style != oldValue else { return }
-            if !loading { style.save(to: defaults) }
+            style.save(to: defaults)
             Self.theme = style.theme
             MarkdownSession.applySettings()
         }
@@ -18,13 +18,12 @@ final class ReadingSettings: ObservableObject {
     @Published var typewriterMode: Bool { didSet { store(typewriterMode, "typewriterMode", oldValue) } }
     @Published var showsWordCount: Bool { didSet { store(showsWordCount, "showsWordCount", oldValue) } }
     @Published var restoresPosition: Bool { didSet { store(restoresPosition, "restoresPosition", oldValue) } }
-    @Published var copyTheme: CopyTheme { didSet { if !loading { defaults.set(copyTheme.rawValue, forKey: "copyTheme") } } }
+    @Published var copyTheme: CopyTheme { didSet { defaults.set(copyTheme.rawValue, forKey: "copyTheme") } }
 
     /// 动态颜色在绘制时取当前主题，不能要求在主线程上
     nonisolated(unsafe) static var theme = ReadingTheme.paper
 
     private let defaults: UserDefaults
-    private var loading = false
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
@@ -38,22 +37,9 @@ final class ReadingSettings: ObservableObject {
         Self.theme = style.theme
     }
 
-    /// 音羽直接改了偏好设置：重新读取并作用于打开的文稿。没存过的项不写回，仍跟随默认值。
-    func reload() {
-        let fresh = ReadingSettings(defaults: defaults)
-        loading = true
-        defer { loading = false }
-        if style != fresh.style { style = fresh.style }
-        if focusMode != fresh.focusMode { focusMode = fresh.focusMode }
-        if typewriterMode != fresh.typewriterMode { typewriterMode = fresh.typewriterMode }
-        if showsWordCount != fresh.showsWordCount { showsWordCount = fresh.showsWordCount }
-        if restoresPosition != fresh.restoresPosition { restoresPosition = fresh.restoresPosition }
-        if copyTheme != fresh.copyTheme { copyTheme = fresh.copyTheme }
-    }
-
     private func store(_ value: Bool, _ key: String, _ old: Bool) {
         guard value != old else { return }
-        if !loading { defaults.set(value, forKey: key) }
+        defaults.set(value, forKey: key)
         MarkdownSession.applySettings()
     }
 

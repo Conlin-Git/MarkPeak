@@ -200,6 +200,7 @@ private struct WindowReader: NSViewRepresentable {
             guard let window else { return }
             shell?.window = window
             shell?.isOuter = true
+            UnsavedChanges.attached(to: window)
             window.tabbingIdentifier = "AnyPeakDocument"
             window.tabbingMode = .preferred
             // 系统只在有主窗口时自动合并。从访达打开、应用不在前台时由这里合并，每个窗口只处理一次

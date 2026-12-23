@@ -35,7 +35,7 @@ cp -R Resources/*.lproj "$APP/Contents/Resources/"
 # macOS 26 的分层图标。没有 Xcode 26 时跳过，系统改用 AppIcon.icns
 if ACT=$(xcrun --find actool 2>/dev/null); then
     ICONS=$(mktemp -d)
-    "$ACT" Resources/AppIcon.icon --compile "$ICONS" --platform macosx --minimum-deployment-target 26.0 --app-icon AppIcon \
+    "$ACT" Resources/AppIcon.icon --compile "$ICONS" --platform macosx --minimum-deployment-target "$(plutil -extract LSMinimumSystemVersion raw Resources/Info.plist)" --app-icon AppIcon \
         --output-partial-info-plist "$ICONS/partial.plist" >/dev/null 2>&1 || true
     if [ -f "$ICONS/Assets.car" ]; then
         cp "$ICONS/Assets.car" "$APP/Contents/Resources/"

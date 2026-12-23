@@ -86,7 +86,7 @@ base: 简历.md          # 岗位版本对应的主简历，由「为岗位另�
 
 ## 源码结构
 
-- `Sources/MarkPeak/App`：应用入口、菜单、设置、更新和音羽托管。
+- `Sources/MarkPeak/App`：应用入口、菜单、设置、更新和安装位置。
 - `Workspace`：格式识别、统一外壳、侧栏、搜索、对比和剪贴板预览。
 - `Core`：会话协议、文稿模型、离线网页与文件桥接、未保存修改保护。
 - `Engines`：每种格式一个目录，都实现 `ViewerSession`。
@@ -119,6 +119,4 @@ swift scripts/make-icon.swift Resources  # 重新生成图标（AppIcon.icns 和
 ./scripts/release.sh publish   # 提交并推送后，重新打包并创建 GitHub Release
 ```
 
-音羽 2.1.0 起由宿主统一更新私有副本。托管版与独立版使用同一份程序，由 `scripts/hosted.sh` 加上音羽标记和设置清单后重新签名，打包时不需要音羽仓库。Otoha- 开头的签名附件仅供音羽使用。
-
-音羽按 [OtohaSettings.json](Resources/OtohaSettings.json) 在自己的窗口里显示设置，托管时的行为见 [HostedMode.swift](Sources/MarkPeak/App/HostedMode.swift)。新增或修改偏好设置时同步改清单，测试会核对键、选项和默认值。字段说明见 MacRelease 的 README。
+1.9.1 起 AnyPeak 只发布独立版，不再提供音羽托管的附件。偏好设置沿用同一个 Bundle ID，从音羽里的副本换成独立版后设置都在。

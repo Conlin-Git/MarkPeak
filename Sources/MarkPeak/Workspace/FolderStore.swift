@@ -207,20 +207,26 @@ final class FolderStore: ObservableObject {
 private final class FolderWatcher {
     private var stream: FSEventStreamRef?
     private let onChange: @MainActor () -> Void
+    /// 事件在主线程送达，监听却可能在别的线程释放。交给系统的是这个盒子，由系统持有，监听没了就什么也不做
+    private final class Box { weak var watcher: FolderWatcher? }
 
     init(_ folder: URL, onChange: @escaping @MainActor () -> Void) {
         self.onChange = onChange
-        var context = FSEventStreamContext(version: 0, info: Unmanaged.passUnretained(self).toOpaque(), retain: nil, release: nil, copyDescription: nil)
+        let box = Box()
+        var context = FSEventStreamContext(version: 0, info: Unmanaged.passUnretained(box).toOpaque(),
+                                           retain: { $0.map { UnsafeRawPointer(Unmanaged<Box>.fromOpaque($0).retain().toOpaque()) } },
+                                           release: { $0.map { Unmanaged<Box>.fromOpaque($0).release() } }, copyDescription: nil)
         let callback: FSEventStreamCallback = { _, info, count, _, flags, _ in
             guard let info else { return }
             let changed = kFSEventStreamEventFlagItemCreated | kFSEventStreamEventFlagItemRemoved | kFSEventStreamEventFlagItemRenamed
                 | kFSEventStreamEventFlagMustScanSubDirs | kFSEventStreamEventFlagRootChanged
             guard (0..<count).contains(where: { Int(flags[$0]) & changed != 0 }) else { return }
-            let watcher = Unmanaged<FolderWatcher>.fromOpaque(info).takeUnretainedValue()
+            guard let watcher = Unmanaged<Box>.fromOpaque(info).takeUnretainedValue().watcher else { return }
             MainActor.assumeIsolated { watcher.onChange() }
         }
         stream = FSEventStreamCreate(nil, callback, &context, [folder.path] as CFArray, FSEventStreamEventId(kFSEventStreamEventIdSinceNow), 0.8,
                                      FSEventStreamCreateFlags(kFSEventStreamCreateFlagFileEvents | kFSEventStreamCreateFlagWatchRoot))
+        box.watcher = self
         if let stream {
             FSEventStreamSetDispatchQueue(stream, .main)
             FSEventStreamStart(stream)

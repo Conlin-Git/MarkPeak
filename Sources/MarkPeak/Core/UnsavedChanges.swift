@@ -25,7 +25,7 @@ enum UnsavedChanges {
         entries.append(Entry(session: session))
         if monitor == nil {
             monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
-                guard event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command, event.charactersIgnoringModifiers == "s" else { return event }
+                guard isSave(event) else { return event }
                 let window = event.windowNumber
                 let handled = MainActor.assumeIsolated {
                     guard let found = UnsavedChanges.session(in: NSApp.window(withWindowNumber: window)), found.hasUnsavedChanges else { return false }
@@ -35,6 +35,11 @@ enum UnsavedChanges {
                 return handled ? nil : event
             }
         }
+    }
+
+    /// 大写锁定时字母是大写，修饰键里也多一个标记
+    nonisolated static func isSave(_ event: NSEvent) -> Bool {
+        event.modifierFlags.intersection(.deviceIndependentFlagsMask).subtracting(.capsLock) == .command && event.charactersIgnoringModifiers?.lowercased() == "s"
     }
 
     static func session(in window: NSWindow?) -> (any SavableSession)? {
@@ -47,6 +52,8 @@ enum UnsavedChanges {
         track(session)
         guard let window = session.shell.window else { return }
         window.isDocumentEdited = session.hasUnsavedChanges
+        // 窗口没走到这里就释放时，后来的窗口可能占用同一个地址，不能误当成已经拦截
+        guards = guards.filter { $0.value.window != nil }
         let id = ObjectIdentifier(window)
         if session.hasUnsavedChanges {
             guard guards[id] == nil else { return }
@@ -54,6 +61,11 @@ enum UnsavedChanges {
             guards[id] = created
             window.delegate = created
         } else if let current = guards.removeValue(forKey: id) { current.restore() }
+    }
+
+    /// 会话刚接上窗口。在这之前就有的修改，补上标记和拦截
+    static func attached(to window: NSWindow) {
+        if let session = session(in: window), session.hasUnsavedChanges { update(session) }
     }
 
     static func saveNow(_ session: any SavableSession) {
@@ -91,7 +103,7 @@ enum UnsavedChanges {
 
 /// 只拦截关闭，其余消息原样交给系统的窗口代理
 private final class CloseGuard: NSObject, NSWindowDelegate {
-    private weak var window: NSWindow?
+    private(set) weak var window: NSWindow?
     private weak var original: NSWindowDelegate?
     private var asking = false
 

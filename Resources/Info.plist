@@ -39,7 +39,7 @@
 				<string>public.log</string>
 				<string>public.patch-file</string>
 				<string>com.apple.property-list.text</string>
-				<string>com.conlin.anypeak.config</string>
+				<string>com.conlin.anypeak.source</string>
 				<string>com.conlin.anypeak.json-lines</string>
 			</array>
 		</dict>
@@ -272,9 +272,43 @@
 		</dict>
 		<dict>
 			<key>UTTypeIdentifier</key>
-			<string>com.conlin.anypeak.config</string>
+			<string>public.toml</string>
 			<key>UTTypeDescription</key>
-			<string>配置与文本</string>
+			<string>TOML 配置</string>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.text</string>
+			</array>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array>
+					<string>toml</string>
+				</array>
+			</dict>
+		</dict>
+		<dict>
+			<key>UTTypeIdentifier</key>
+			<string>com.microsoft.ini</string>
+			<key>UTTypeDescription</key>
+			<string>INI 配置</string>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.text</string>
+			</array>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array>
+					<string>ini</string>
+				</array>
+			</dict>
+		</dict>
+		<dict>
+			<key>UTTypeIdentifier</key>
+			<string>com.conlin.anypeak.source</string>
+			<key>UTTypeDescription</key>
+			<string>源码与配置</string>
 			<key>UTTypeConformsTo</key>
 			<array>
 				<string>public.plain-text</string>
@@ -283,8 +317,6 @@
 			<dict>
 				<key>public.filename-extension</key>
 				<array>
-					<string>toml</string>
-					<string>ini</string>
 					<string>cfg</string>
 					<string>conf</string>
 					<string>config</string>
@@ -292,8 +324,6 @@
 					<string>properties</string>
 					<string>json5</string>
 					<string>jsonc</string>
-					<string>diff</string>
-					<string>patch</string>
 					<string>srt</string>
 					<string>vtt</string>
 					<string>ass</string>
@@ -323,8 +353,6 @@
 					<string>gitignore</string>
 					<string>gitattributes</string>
 					<string>lock</string>
-					<string>entitlements</string>
-					<string>pbxproj</string>
 					<string>dockerfile</string>
 					<string>makefile</string>
 				</array>
@@ -384,10 +412,6 @@
 				<array>
 					<string>mhtml</string>
 					<string>mht</string>
-				</array>
-				<key>public.mime-type</key>
-				<array>
-					<string>multipart/related</string>
 				</array>
 			</dict>
 		</dict>
