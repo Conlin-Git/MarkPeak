@@ -112,6 +112,26 @@ final class WorkbookTests: XCTestCase {
     }
     override func tearDown() async throws { try? FileManager.default.removeItem(at: folder) }
 
+    /// 有的 .xls 边框线型超出规范，缺少线型名。导出 PDF 时只影响这一格的样式，不能崩溃，也不能丢掉其他格的样式
+    func testPDFSurvivesUnreadableStyles() throws {
+        let info: [String: Any] = [
+            "widths": [100, 100, 100], "heights": [20, 20], "head": 1, "merges": [[Int]](),
+            "text": "甲\u{1f}乙\u{1f}丙\u{1e}一\u{1f}二\u{1f}三", "looks": "0,1,9;1,,0",
+            "styles": ##"[{"border":{"top":{"color":"#FF0000"}}},{"bold":true,"fill":"#4472C4"}]"##,
+        ]
+        let data = try XCTUnwrap(SheetPDF(info)).draw(title: "样式")
+        let page = try XCTUnwrap(PDFDocument(data: data)?.page(at: 0))
+        for text in ["甲", "丙", "二"] { XCTAssertTrue(PDFTextRepair.plain(page.string ?? "").contains(text), text) }
+        // 第二个样式的蓝色底纹还在
+        let image = page.thumbnail(of: page.bounds(for: .mediaBox).size, for: .mediaBox)
+        let bitmap = try XCTUnwrap(image.tiffRepresentation.flatMap(NSBitmapImageRep.init(data:)))
+        let blue = stride(from: 0, to: bitmap.pixelsWide, by: 3).contains { x in stride(from: 0, to: bitmap.pixelsHigh, by: 3).contains { y in
+            guard let color = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB) else { return false }
+            return color.blueComponent > 0.6 && color.redComponent < 0.45
+        } }
+        XCTAssertTrue(blue)
+    }
+
     private static let ns = "xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\""
     private static let rels = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
     private nonisolated static let rows = """

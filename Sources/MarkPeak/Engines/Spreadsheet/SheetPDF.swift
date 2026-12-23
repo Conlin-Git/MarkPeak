@@ -10,6 +10,11 @@ struct SheetPDF: @unchecked Sendable {
         var size: Double?, font: String?, color: String?, fill: String?, align: String?, valign: String?
         var border: [String: Line]?
     }
+    /// 个别样式读不出来时按普通样式显示，不影响其他样式和序号
+    private struct Readable: Decodable {
+        let style: Style
+        init(from decoder: Decoder) { style = (try? Style(from: decoder)) ?? Style() }
+    }
     private struct Look { let attributes: [NSAttributedString.Key: Any], style: Style, height: CGFloat }
     private struct Merge { let row: Int, column: Int, height: Int, width: Int }
 
@@ -26,8 +31,8 @@ struct SheetPDF: @unchecked Sendable {
         head = (info["head"] as? NSNumber)?.intValue ?? 0
         rows = text.split(separator: "\u{1e}", omittingEmptySubsequences: false)
         self.looks = looks.split(separator: ";", omittingEmptySubsequences: false)
-        let decoded = (try? JSONDecoder().decode([Style].self, from: Data((info["styles"] as? String ?? "[]").utf8))) ?? []
-        styles = decoded.map(Self.look) + [Self.look(Style())]
+        let decoded = (try? JSONDecoder().decode([Readable].self, from: Data((info["styles"] as? String ?? "[]").utf8))) ?? []
+        styles = decoded.map { Self.look($0.style) } + [Self.look(Style())]
         merges = (info["merges"] as? [[NSNumber]] ?? []).filter { $0.count == 4 }.map { Merge(row: $0[0].intValue, column: $0[1].intValue, height: $0[2].intValue, width: $0[3].intValue) }
         guard rows.count == heights.count, self.looks.count == rows.count else { return nil }
     }
@@ -79,7 +84,7 @@ struct SheetPDF: @unchecked Sendable {
         let texts = rows[row].split(separator: "\u{1f}", omittingEmptySubsequences: false), numbers = looks[row].split(separator: ",", omittingEmptySubsequences: false)
         return widths.indices.compactMap { column in
             guard !covered.contains(column) else { return nil }
-            let look = numbers.indices.contains(column) ? Int(numbers[column]).map { styles[$0] } ?? styles.last! : styles.last!
+            let look = numbers.indices.contains(column) ? Int(numbers[column]).flatMap { styles.indices.contains($0) ? styles[$0] : nil } ?? styles.last! : styles.last!
             let merge = corners[column], width = widths[column..<min(widths.count, column + (merge?.width ?? 1))].reduce(0, +)
             return Cell(column: column, look: look, lines: lines(texts.indices.contains(column) ? texts[column] : "", look, width: width - Self.pad * 2), merge: merge)
         }
