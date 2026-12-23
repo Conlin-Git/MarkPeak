@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import WebKit
 
 /// 所有文件共用的外壳：文件夹侧栏、快速打开、提示和窗口标签页
 struct WorkspaceShell<Content: View>: View {
@@ -10,8 +11,6 @@ struct WorkspaceShell<Content: View>: View {
     @ObservedObject private var browser = FolderBrowser.shared
     @AppStorage("folderSidebarWidth") private var sidebarWidth = 230.0
     @State private var width: CGFloat = 1000
-    @State private var dropping = false
-    @State private var zone = FileDrop.Zone.open
 
     /// 窗口很窄时先保证正文宽度，侧栏自动收起，拉宽后恢复
     static func sidebarFits(window: CGFloat, sidebar: CGFloat) -> Bool { window - sidebar >= 420 }
@@ -25,8 +24,9 @@ struct WorkspaceShell<Content: View>: View {
         }
         .background(GeometryReader { geometry in Color.clear.onChange(of: geometry.size.width, initial: true) { width = $1 } })
         .background(WindowReader(shell: shell))
-        .overlay { if dropping { DropChoice(name: fileURL?.lastPathComponent, zone: zone) } }
-        .onDrop(of: [.fileURL], delegate: FileDrop(fileURL: fileURL, shell: shell, width: width, dropping: $dropping, zone: $zone))
+        .overlay { if let zone = shell.dropZone { DropChoice(name: fileURL?.lastPathComponent, zone: zone) } }
+        .onDrop(of: [.fileURL], delegate: FileDrop(fileURL: fileURL, shell: shell, width: width))
+        .onChange(of: fileURL, initial: true) { shell.fileURL = $1 }
         .overlay(alignment: .top) {
             if shell.quickOpenVisible, let root = browser.root(for: fileURL) {
                 QuickOpen(store: FolderStore.store(for: root), shell: shell) { shell.quickOpenVisible = false }
@@ -67,30 +67,72 @@ struct FileDrop: DropDelegate {
     let fileURL: URL?
     let shell: ShellState
     let width: CGFloat
-    @Binding var dropping: Bool
-    @Binding var zone: Zone
 
     static func zone(x: CGFloat, width: CGFloat, canCompare: Bool) -> Zone { canCompare && x > width / 2 ? .compare : .open }
 
+    @MainActor static func finish(_ urls: [URL], zone: Zone, in shell: ShellState) {
+        shell.dropZone = nil
+        if zone == .compare, let current = shell.fileURL, let first = urls.first { CompareWindows.open(current, first, beside: shell.window) } else {
+            urls.prefix(20).forEach { Workspace.open($0, beside: shell.window) }
+        }
+    }
+
     func validateDrop(info: DropInfo) -> Bool { info.hasItemsConforming(to: [.fileURL]) }
-    func dropEntered(info: DropInfo) { dropping = true }
-    func dropExited(info: DropInfo) { dropping = false }
+    func dropExited(info: DropInfo) { shell.dropZone = nil }
     func dropUpdated(info: DropInfo) -> DropProposal? {
         let next = Self.zone(x: info.location.x, width: width, canCompare: fileURL != nil)
-        if zone != next { zone = next }
+        if shell.dropZone != next { shell.dropZone = next }
         return DropProposal(operation: .copy)
     }
     func performDrop(info: DropInfo) -> Bool {
-        dropping = false
-        let zone = Self.zone(x: info.location.x, width: width, canCompare: fileURL != nil)
-        for provider in info.itemProviders(for: [.fileURL]).prefix(zone == .compare ? 1 : 20) {
-            _ = provider.loadObject(ofClass: URL.self) { url, _ in
-                guard let url else { return }
-                Task { @MainActor in
-                    if zone == .compare, let fileURL { CompareWindows.open(fileURL, url, beside: shell.window) } else { Workspace.open(url, beside: shell.window) }
-                }
+        let zone = Self.zone(x: info.location.x, width: width, canCompare: fileURL != nil), shell = shell
+        let providers = info.itemProviders(for: [.fileURL])
+        Task { @MainActor in
+            var urls: [URL] = []
+            for provider in providers {
+                if let url = await withCheckedContinuation({ next in _ = provider.loadObject(ofClass: URL.self) { url, _ in next.resume(returning: url) } }) { urls.append(url) }
             }
+            Self.finish(urls, zone: zone, in: shell)
         }
+        return true
+    }
+}
+
+/// 网页视图会先接住拖放，外层收不到。拖的是文件时由这里交给窗口处理；
+/// Markdown 编辑时拖进来的图片仍归网页，插入正文
+final class DropAwareWebView: WKWebView {
+    private var shell: ShellState? { ShellState.of(window) }
+    /// 这些文件由网页自己处理
+    var keeps: (([URL]) -> Bool)?
+
+    private func files(_ info: NSDraggingInfo) -> [URL]? {
+        guard shell != nil, info.draggingSource == nil, let urls = info.draggingPasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL], !urls.isEmpty, keeps?(urls) != true else { return nil }
+        return urls
+    }
+    private func zone(_ info: NSDraggingInfo) -> FileDrop.Zone {
+        let host = window?.contentView
+        return FileDrop.zone(x: host?.convert(info.draggingLocation, from: nil).x ?? 0, width: host?.bounds.width ?? 1, canCompare: shell?.fileURL != nil)
+    }
+
+    override func draggingEntered(_ info: NSDraggingInfo) -> NSDragOperation {
+        guard files(info) != nil else { return super.draggingEntered(info) }
+        shell?.dropZone = zone(info)
+        return .copy
+    }
+    override func draggingUpdated(_ info: NSDraggingInfo) -> NSDragOperation {
+        guard files(info) != nil else { return super.draggingUpdated(info) }
+        let next = zone(info)
+        if shell?.dropZone != next { shell?.dropZone = next }
+        return .copy
+    }
+    override func draggingExited(_ info: NSDraggingInfo?) {
+        shell?.dropZone = nil
+        super.draggingExited(info)
+    }
+    override func prepareForDragOperation(_ info: NSDraggingInfo) -> Bool { files(info) != nil || super.prepareForDragOperation(info) }
+    override func performDragOperation(_ info: NSDraggingInfo) -> Bool {
+        guard let urls = files(info), let shell else { return super.performDragOperation(info) }
+        FileDrop.finish(urls, zone: zone(info), in: shell)
         return true
     }
 }
@@ -157,6 +199,7 @@ private struct WindowReader: NSViewRepresentable {
             super.viewDidMoveToWindow()
             guard let window else { return }
             shell?.window = window
+            shell?.isOuter = true
             window.tabbingIdentifier = "AnyPeakDocument"
             window.tabbingMode = .preferred
             // 系统只在有主窗口时自动合并。从访达打开、应用不在前台时由这里合并，每个窗口只处理一次

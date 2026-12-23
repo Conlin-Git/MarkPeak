@@ -147,3 +147,57 @@ final class BrandTests: XCTestCase {
         for type in asset { for broad in [UTType.text, .plainText, .sourceCode, .json, .html] { XCTAssertFalse(broad.conforms(to: type), "\(type) 会盖住 \(broad)") } }
     }
 }
+
+/// 用假的拖放信息走一遍网页视图的拖放入口
+@MainActor
+final class DropTests: XCTestCase {
+    private final class Drag: NSObject, NSDraggingInfo {
+        let draggingPasteboard: NSPasteboard
+        let draggingLocation: NSPoint
+        var draggingDestinationWindow: NSWindow?
+        init(_ board: NSPasteboard, at point: NSPoint, in window: NSWindow) { (draggingPasteboard, draggingLocation, draggingDestinationWindow) = (board, point, window) }
+        var draggingSourceOperationMask: NSDragOperation { .copy }
+        var draggedImageLocation: NSPoint { .zero }
+        var draggedImage: NSImage? { nil }
+        var draggingSource: Any? { nil }
+        var draggingSequenceNumber: Int { 1 }
+        func slideDraggedImage(to screenPoint: NSPoint) {}
+        var draggingFormation: NSDraggingFormation = .default
+        var animatesToDestination = false
+        var numberOfValidItemsForDrop = 1
+        func enumerateDraggingItems(options: NSDraggingItemEnumerationOptions, for view: NSView?, classes: [AnyClass], searchOptions: [NSPasteboard.ReadingOptionKey: Any], using block: (NSDraggingItem, Int, UnsafeMutablePointer<ObjCBool>) -> Void) {}
+        var springLoadingHighlight: NSSpringLoadingHighlight { .none }
+        func resetSpringLoading() {}
+    }
+
+    func testMarkdownWindowOffersCompareButKeepsPictures() throws {
+        _ = NSApplication.shared
+        let session = MarkdownSession(templateURL: nil)
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 800, height: 400), styleMask: [.titled], backing: .buffered, defer: true)
+        window.isReleasedWhenClosed = false
+        window.contentView = NSView(frame: NSRect(x: 0, y: 0, width: 800, height: 400))
+        session.webView.frame = window.contentView!.bounds
+        window.contentView!.addSubview(session.webView)
+        (session.shell.window, session.shell.isOuter, session.shell.fileURL) = (window, true, URL(fileURLWithPath: "/tmp/a.md"))
+        let board = NSPasteboard(name: .init("anypeak-drop-\(UUID().uuidString)"))
+        defer { board.releaseGlobally() }
+        func drag(_ name: String, x: CGFloat) -> Drag {
+            board.clearContents()
+            board.writeObjects([URL(fileURLWithPath: "/tmp/" + name) as NSURL])
+            return Drag(board, at: NSPoint(x: x, y: 200), in: window)
+        }
+        XCTAssertEqual(session.webView.draggingEntered(drag("b.md", x: 700)), .copy)
+        XCTAssertEqual(session.shell.dropZone, .compare)
+        XCTAssertEqual(session.webView.draggingUpdated(drag("b.md", x: 100)), .copy)
+        XCTAssertEqual(session.shell.dropZone, .open)
+        session.webView.draggingExited(nil)
+        XCTAssertNil(session.shell.dropZone)
+        // 编辑时图片仍插入正文；预览时可以拿来打开
+        session.mode = .edit
+        _ = session.webView.draggingEntered(drag("c.png", x: 700))
+        XCTAssertNil(session.shell.dropZone)
+        session.mode = .preview
+        XCTAssertEqual(session.webView.draggingEntered(drag("c.png", x: 700)), .copy)
+        XCTAssertEqual(session.shell.dropZone, .compare)
+    }
+}

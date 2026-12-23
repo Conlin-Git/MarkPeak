@@ -26,7 +26,7 @@ enum OfflineWebView {
         configuration.preferences.javaScriptCanOpenWindowsAutomatically = false
         if let rules { configuration.userContentController.add(rules) }
         setup(configuration)
-        return WKWebView(frame: NSRect(x: 0, y: 0, width: 800, height: 600), configuration: configuration)
+        return DropAwareWebView(frame: NSRect(x: 0, y: 0, width: 800, height: 600), configuration: configuration)
     }
 }
 

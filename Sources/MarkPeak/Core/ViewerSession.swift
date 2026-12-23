@@ -19,9 +19,17 @@ final class ToastState: ObservableObject { @Published var message: String? }
 @MainActor
 final class ShellState: ObservableObject {
     @Published var quickOpenVisible = false
+    /// 正把文件拖进窗口：松手后打开还是对比
+    @Published var dropZone: FileDrop.Zone?
     let notice = ToastState()
     weak var window: NSWindow?
+    var fileURL: URL?
     private var token = 0
+    private static let all = NSHashTable<ShellState>.weakObjects()
+    init() { Self.all.add(self) }
+    /// 窗口自己的外壳。压缩包里嵌着的预览没有登记文件，不会被选中
+    static func of(_ window: NSWindow?) -> ShellState? { window.flatMap { window in all.allObjects.first { $0.window === window && $0.isOuter } } }
+    var isOuter = false
 
     /// keep：一直显示到下一条提示，用于耗时的操作
     func flash(_ message: String, keep: Bool = false) {

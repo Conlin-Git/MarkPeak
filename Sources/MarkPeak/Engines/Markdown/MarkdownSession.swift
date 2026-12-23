@@ -237,9 +237,12 @@ final class MarkdownSession: NSObject, ViewerSession {
         config.userContentController.addUserScript(WKUserScript(source: ReadingSettings.shared.style.script, injectionTime: .atDocumentStart, forMainFrameOnly: true))
         let proxy = ScriptMessageProxy()
         config.userContentController.add(proxy, name: "markpeak")
-        webView = WKWebView(frame: .zero, configuration: config)
+        let view = DropAwareWebView(frame: .zero, configuration: config)
+        webView = view
         self.templateURL = templateURL
         super.init()
+        // 编辑时拖入图片是插到正文里
+        view.keeps = { [weak self] urls in self?.mode.isEditable == true && urls.allSatisfy { FileKindRouter.kind(named: $0.lastPathComponent) == .image } }
         Self.sessions.add(self)
         proxy.target = self
         webView.navigationDelegate = self
