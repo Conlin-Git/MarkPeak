@@ -14,9 +14,9 @@ final class ExportFormatsTests: WebScriptTestCase {
 
     override func tearDown() async throws { try? FileManager.default.removeItem(at: directory) }
 
-    private func session(_ markdown: String, mode: DocumentSession.Mode = .preview) async throws -> DocumentSession {
+    private func session(_ markdown: String, mode: MarkdownSession.Mode = .preview) async throws -> MarkdownSession {
         _ = NSApplication.shared
-        let session = DocumentSession(templateURL: Self.template)
+        let session = MarkdownSession(templateURL: Self.template)
         session.mode = mode
         session.attach(fileURL: directory.appendingPathComponent("文稿.md"), markdown: markdown)
         for _ in 0..<150 {

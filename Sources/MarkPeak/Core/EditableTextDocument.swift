@@ -15,9 +15,9 @@ extension UTType {
     static let markdownText = UTType(importedAs: "net.daringfireball.markdown", conformingTo: .plainText)
 }
 
-struct MarkdownDocument: FileDocument {
-    static var readableContentTypes: [UTType] { [.markdownText] }
-    static var writableContentTypes: [UTType] { [.markdownText] }
+struct EditableTextDocument: FileDocument {
+    static var readableContentTypes: [UTType] { textTypes }
+    static var writableContentTypes: [UTType] { textTypes }
 
     // Every mutation and external reload gets a distinct token, even after undo.
     private static let sequence = OSAllocatedUnfairLock(initialState: UInt64.zero)
@@ -49,8 +49,13 @@ struct MarkdownDocument: FileDocument {
     private static let utf16BE = Format(encoding: .utf16BigEndian, bom: Data([0xfe, 0xff]))
     private static let utf32LE = Format(encoding: .utf32LittleEndian, bom: Data([0xff, 0xfe, 0, 0]))
     private static let utf32BE = Format(encoding: .utf32BigEndian, bom: Data([0, 0, 0xfe, 0xff]))
-    private static let gb18030 = Format(encoding: String.Encoding(rawValue:
-        CFStringConvertEncodingToNSStringEncoding(CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue))))
+    static let chinese = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue)))
+    private static let gb18030 = Format(encoding: chinese)
+    /// 超过这个大小的纯文本不读进内存，只读浏览
+    static let editLimit = 5 * 1024 * 1024
+    /// 不当文本编辑：太大，或者内容其实不是文本
+    enum Refusal { case oversized, binary }
+    private(set) var refusal: Refusal?
 
     init(text: String = "") {
         self.text = text
@@ -59,21 +64,36 @@ struct MarkdownDocument: FileDocument {
     /// 从模板新建时先放在这里，由下一篇新文稿取走
     private static let template = OSAllocatedUnfairLock<String?>(initialState: nil)
     static func useTemplate(_ text: String) { template.withLock { $0 = text } }
-    static func blank() -> MarkdownDocument {
-        MarkdownDocument(text: template.withLock { value in
+    static func blank() -> EditableTextDocument {
+        EditableTextDocument(text: template.withLock { value in
             defer { value = nil }
             return value ?? ""
         })
     }
 
     init(configuration: ReadConfiguration) throws {
-        guard let data = configuration.file.regularFileContents else {
-            throw CocoaError(.fileReadCorruptFile)
+        let kind = FileKindRouter.kind(named: configuration.file.filename ?? "")
+        let size = (configuration.file.fileAttributes[FileAttributeKey.size.rawValue] as? NSNumber)?.intValue ?? 0
+        if kind != .markdown, kind != .spreadsheet, size > Self.editLimit {
+            self.init(text: "")
+            refusal = .oversized
+            return
         }
-        try self.init(data: data)
+        guard configuration.file.isRegularFile, let data = configuration.file.regularFileContents else {
+            self.init(text: "")
+            refusal = .binary
+            return
+        }
+        do { try self.init(data: data) } catch {
+            // 扩展名像文本，内容不是（如 .ts 视频）：交给其他引擎显示
+            guard kind != .markdown else { throw error }
+            self.init(text: "")
+            refusal = .binary
+        }
     }
 
     func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper {
+        guard refusal == nil else { throw CocoaError(.fileWriteNoPermission) }
         let data = try encoded()
         OwnWrites.note(data)
         return FileWrapper(regularFileWithContents: data)

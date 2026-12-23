@@ -6,9 +6,9 @@ import XCTest
 /// 源码面板的查找替换，以及带 CRLF 换行的格式操作。
 @MainActor
 final class SourceEditingTests: XCTestCase {
-    private func source(_ text: String) -> (DocumentSession, MarkPeakTextView) {
+    private func source(_ text: String) -> (MarkdownSession, MarkPeakTextView) {
         _ = NSApplication.shared
-        let session = DocumentSession(templateURL: nil)
+        let session = MarkdownSession(templateURL: nil)
         let view = MarkPeakTextView(frame: NSRect(x: 0, y: 0, width: 400, height: 300))
         view.string = text
         view.sourceIndex.rebuild(text as NSString)
@@ -18,7 +18,7 @@ final class SourceEditingTests: XCTestCase {
         return (session, view)
     }
 
-    private func settle(_ session: DocumentSession) async throws {
+    private func settle(_ session: MarkdownSession) async throws {
         try await Task.sleep(for: .milliseconds(200))
         for _ in 0..<200 where session.findSearching { try await Task.sleep(for: .milliseconds(10)) }
         XCTAssertFalse(session.findSearching)
@@ -75,7 +75,7 @@ final class SourceEditingTests: XCTestCase {
         let text = "开头\n" + String(repeating: "a", count: 40) + "b\n结尾"
         let finished = OSAllocatedUnfairLock(initialState: false)
         let search = Task.detached {
-            _ = DocumentSession.matches(of: "(a+)+$", in: text, options: [.regularExpression])
+            _ = MarkdownSession.matches(of: "(a+)+$", in: text, options: [.regularExpression])
             finished.withLock { $0 = true }
         }
         try await Task.sleep(for: .milliseconds(300))

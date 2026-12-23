@@ -4,7 +4,7 @@ import SwiftUI
 struct SettingsView: View {
     @ObservedObject private var settings = ReadingSettings.shared
     @AppStorage(AppearanceMode.storageKey) private var appearance = AppearanceMode.system.rawValue
-    @AppStorage(DocumentSession.zoomKey) private var zoom = 1.0
+    @AppStorage(MarkdownSession.zoomKey) private var zoom = 1.0
 
     /// 常用中文正文字体排在前面，只列本机装了的
     private static let families = NSFontManager.shared.availableFontFamilies.filter { !$0.hasPrefix(".") }

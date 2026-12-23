@@ -5,7 +5,7 @@ import SwiftUI
 /// Markdown 源码编辑器：等宽字体、居中正文栏、轻量语法着色，滚动时同步预览。
 struct EditorView: NSViewRepresentable {
     @Binding var text: String
-    let session: DocumentSession
+    let session: MarkdownSession
     var version: UInt64 = 0
     var liveVersion: (() -> UInt64)?
 
@@ -122,7 +122,7 @@ struct EditorView: NSViewRepresentable {
     }
 
     /// 源码字号跟随正文字号等比变化，默认 14
-    static func fontSize(_ session: DocumentSession) -> CGFloat { 14 * session.zoom * ReadingSettings.shared.style.fontSize / 16 }
+    static func fontSize(_ session: MarkdownSession) -> CGFloat { 14 * session.zoom * ReadingSettings.shared.style.fontSize / 16 }
 
     static func dismantleNSView(_ scroll: NSScrollView, coordinator: Coordinator) {
         NotificationCenter.default.removeObserver(coordinator)
@@ -331,7 +331,7 @@ private final class SourceScroller: NSScroller {
 /// 正文栏最大宽度 760pt，窗口更宽时左右留白居中
 final class MarkPeakTextView: NSTextView {
     let sourceIndex = SourceTextIndex()
-    weak var session: DocumentSession?
+    weak var session: MarkdownSession?
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
         let board = sender.draggingPasteboard
         if let session, let urls = board.readObjects(forClasses: [NSURL.self],

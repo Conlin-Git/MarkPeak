@@ -6,11 +6,16 @@ struct MarkPeakApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
 
     var body: some Scene {
-        DocumentGroup(newDocument: MarkdownDocument.blank()) { file in
-            ContentView(document: file.$document, fileURL: file.fileURL)
+        DocumentGroup(newDocument: EditableTextDocument.blank()) { file in
+            TextDocumentView(document: file.$document, fileURL: file.fileURL)
         }
         .defaultSize(width: 1040, height: 780)
         .commands { MarkPeakCommands() }
+
+        DocumentGroup(viewing: UniversalAssetDocument.self) { file in
+            AssetDocumentView(fileURL: file.fileURL)
+        }
+        .defaultSize(width: 1040, height: 780)
 
         MenuBarExtra(isInserted: .constant(!OtohaBridge.hosted)) {
             StatusMenu()
@@ -30,6 +35,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         openingDocument = NSAppleEventManager.shared().currentAppleEvent?.eventID == kAEOpenDocuments
         AppearanceMode.current.apply()
         LaunchAtLogin.shared.detectLaunchSource()
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard !UnsavedChanges.pending.isEmpty else { return .terminateNow }
+        Task { sender.reply(toApplicationShouldTerminate: await UnsavedChanges.confirmAll()) }
+        return .terminateLater
     }
 
     func applicationShouldOpenUntitledFile(_ sender: NSApplication) -> Bool { false }
@@ -78,7 +89,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
 struct MarkPeakCommands: Commands {
     @AppStorage("ConlinAutomaticUpdateChecks") private var automaticUpdates = true
-    @FocusedObject private var session: DocumentSession?
+    @FocusedObject private var session: MarkdownSession?
+    /// 任意格式的当前窗口，通用操作按它支持的能力启用
+    @FocusedObject private var viewer: ActiveViewer?
+    private func can(_ capability: ViewerCapabilities) -> Bool { viewer?.can(capability) == true }
     @AppStorage(AppearanceMode.storageKey) private var appearance = AppearanceMode.system.rawValue
     @ObservedObject private var launchAtLogin = LaunchAtLogin.shared
 
@@ -101,11 +115,13 @@ struct MarkPeakCommands: Commands {
         }
 
         CommandGroup(after: .saveItem) {
-            Button("打开文件夹…") { FolderBrowser.shared.chooseFolder(beside: session?.webView.window) }
+            Button("打开文件夹…") { FolderBrowser.shared.chooseFolder(beside: viewer?.session.shell.window) }
                 .keyboardShortcut("o", modifiers: [.command, .control])
-            Button("快速打开…") { session?.toggleQuickOpen() }
+            Button("快速打开…") { viewer.map { $0.session.shell.toggleQuickOpen(for: $0.session.fileURL) } }
                 .keyboardShortcut("o", modifiers: [.command, .option])
-                .disabled(session == nil)
+                .disabled(viewer == nil)
+            Button("转为 Markdown 编辑") { viewer?.session.convertToMarkdown() }
+                .disabled(!can(.convertToMD))
             Divider()
             Button("刷新本地图片") { session?.refreshImages() }.keyboardShortcut("r").disabled(session == nil)
             Divider()
@@ -122,9 +138,9 @@ struct MarkPeakCommands: Commands {
         }
 
         CommandGroup(replacing: .printItem) {
-            Button("打印…") { session?.printDocument() }
+            Button("打印…") { viewer?.session.printDocument() }
                 .keyboardShortcut("p")
-                .disabled(session == nil)
+                .disabled(!can(.printable))
         }
 
         CommandGroup(after: .pasteboard) {
@@ -137,17 +153,20 @@ struct MarkPeakCommands: Commands {
 
         CommandGroup(replacing: .textEditing) {
             Menu("查找") {
-                Button("查找…") { session?.showFind() }
-                    .keyboardShortcut("f")
-                Button("查找下一个") { session?.findNext() }
-                    .keyboardShortcut("g")
-                Button("查找上一个") { session?.findPrevious() }
-                    .keyboardShortcut("g", modifiers: [.command, .shift])
+                Group {
+                    Button("查找…") { viewer?.session.showFind() }
+                        .keyboardShortcut("f")
+                    Button("查找下一个") { viewer?.session.findNext() }
+                        .keyboardShortcut("g")
+                    Button("查找上一个") { viewer?.session.findPrevious() }
+                        .keyboardShortcut("g", modifiers: [.command, .shift])
+                }
+                .disabled(!can(.searchable))
                 Divider()
                 Button("在文件夹中查找…") { FolderBrowser.shared.focusSearch() }
-                .keyboardShortcut("f", modifiers: [.command, .shift])
+                    .keyboardShortcut("f", modifiers: [.command, .shift])
             }
-            .disabled(session == nil)
+            .disabled(viewer == nil)
         }
 
         CommandGroup(replacing: .undoRedo) {
@@ -203,7 +222,7 @@ struct MarkPeakCommands: Commands {
         CommandMenu("简历") { ResumeCommands(session: session) }
 
         CommandGroup(before: .toolbar) {
-            ForEach(DocumentSession.Mode.allCases) { mode in
+            ForEach(MarkdownSession.Mode.allCases) { mode in
                 Toggle(mode.title, isOn: Binding(
                     get: { session?.mode == mode },
                     set: { if $0 { session?.mode = mode } }))
@@ -221,15 +240,12 @@ struct MarkPeakCommands: Commands {
                 }
             }
             Divider()
-            Button("放大") { session.map { $0.setZoom($0.zoom + 0.1) } }
-                .keyboardShortcut("+")
-                .disabled(session == nil)
-            Button("缩小") { session.map { $0.setZoom($0.zoom - 0.1) } }
-                .keyboardShortcut("-")
-                .disabled(session == nil)
-            Button("实际大小") { session?.setZoom(1) }
-                .keyboardShortcut("0")
-                .disabled(session == nil)
+            Group {
+                Button("放大") { viewer?.session.zoomIn() }.keyboardShortcut("+")
+                Button("缩小") { viewer?.session.zoomOut() }.keyboardShortcut("-")
+                Button("实际大小") { viewer?.session.zoomReset() }.keyboardShortcut("0")
+            }
+            .disabled(!can(.zoomable))
             Divider()
         }
     }

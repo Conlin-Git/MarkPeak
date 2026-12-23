@@ -269,7 +269,7 @@ final class SourceFidelityTests: WebScriptTestCase {
 
     func testFirstSaveKeepsCaretUndoAndPendingInput() async throws {
         _ = NSApplication.shared
-        let session = DocumentSession(templateURL: Self.template)
+        let session = MarkdownSession(templateURL: Self.template)
         session.webView.frame = CGRect(x: 0, y: 0, width: 850, height: 640)
         session.mode = .edit
         session.attach(fileURL: nil, markdown: "第一段\n\n第二段 ![图](a.png)\n")

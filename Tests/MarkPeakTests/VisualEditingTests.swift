@@ -150,7 +150,7 @@ final class VisualEditingTests: WebScriptTestCase {
 
     func testMenuUndoSharesTheEditorHistory() async throws {
         _ = NSApplication.shared
-        let session = DocumentSession(templateURL: Self.template)
+        let session = MarkdownSession(templateURL: Self.template)
         let window = NSWindow(contentRect: NSRect(x: -4000, y: 0, width: 800, height: 600), styleMask: [.titled], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         window.contentView = session.webView

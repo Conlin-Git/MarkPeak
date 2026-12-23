@@ -84,6 +84,6 @@ enum OwnWrites {
     /// 这份内容刚存过盘。保存后立刻又被外部改写时，监听只看得到后一次
     static func contains(text: String) -> Bool {
         let items = lock.withLock { recent.filter { $0.time.timeIntervalSinceNow >= -5 }.map(\.data) }
-        return items.contains { (try? MarkdownDocument(data: $0))?.text.utf8.elementsEqual(text.utf8) == true }
+        return items.contains { (try? EditableTextDocument(data: $0))?.text.utf8.elementsEqual(text.utf8) == true }
     }
 }

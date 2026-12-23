@@ -16,7 +16,7 @@ final class MarkdownDocumentTests: XCTestCase {
         for sample in samples {
             let bom = Data(sample.bom)
             let input = bom + (try XCTUnwrap(original.data(using: sample.encoding)))
-            var document = try MarkdownDocument(data: input)
+            var document = try EditableTextDocument(data: input)
             XCTAssertTrue(document.text.utf8.elementsEqual(original.utf8))
             XCTAssertEqual(try document.encoded(), input)
             document.text += "编辑"
@@ -29,7 +29,7 @@ final class MarkdownDocumentTests: XCTestCase {
         let original = "# 标题\r\n\u{0301}正文 😀\r\n\r\n结尾\r\n"
         for (bom, encoding) in [([UInt8](), String.Encoding.utf8), ([0xff, 0xfe], .utf16LittleEndian)] {
             let input = Data(bom) + (try XCTUnwrap(original.data(using: encoding)))
-            var document = try MarkdownDocument(data: input)
+            var document = try EditableTextDocument(data: input)
             XCTAssertFalse(document.text.utf8.contains(13))
             XCTAssertEqual(try document.encoded(), input)
             // 编辑时新增的 LF 和粘贴进来的 CRLF 都按原文件的换行保存
@@ -37,7 +37,7 @@ final class MarkdownDocumentTests: XCTestCase {
             XCTAssertEqual(try document.encoded(), Data(bom) + (try XCTUnwrap((original + "新行\r\n粘贴\r\n").data(using: encoding))))
         }
         for mixed in ["a\r\nb\nc\r\n", "a\rb\r\n", "a\r\nb\r", "a\nb\n", "没有换行"] {
-            let document = try MarkdownDocument(data: Data(mixed.utf8))
+            let document = try EditableTextDocument(data: Data(mixed.utf8))
             XCTAssertTrue(document.text.utf8.elementsEqual(mixed.utf8), mixed.debugDescription)
             XCTAssertEqual(try document.encoded(), Data(mixed.utf8))
         }
@@ -45,20 +45,20 @@ final class MarkdownDocumentTests: XCTestCase {
 
     func testOnlyOneBOMIsRemoved() throws {
         let input = Data([0xef, 0xbb, 0xbf, 0xef, 0xbb, 0xbf, 65])
-        let document = try MarkdownDocument(data: input)
+        let document = try EditableTextDocument(data: input)
         XCTAssertEqual(document.text, "\u{FEFF}A")
         XCTAssertEqual(try document.encoded(), input)
     }
 
     func testEmptyFilesAndMalformedInputs() throws {
         for input in [Data(), Data([0xff, 0xfe]), Data([0xef, 0xbb, 0xbf])] {
-            let document = try MarkdownDocument(data: input)
+            let document = try EditableTextDocument(data: input)
             XCTAssertTrue(document.text.isEmpty)
             XCTAssertEqual(try document.encoded(), input)
         }
         for bytes: [UInt8] in [[0xff], [0x23, 0, 0x20, 0], [0xff, 0xfe, 0x23],
                                [0xfe, 0xff, 0xd8, 0x00], [0xef, 0xbb, 0xbf, 0xc0, 0xaf]] {
-            XCTAssertThrowsError(try MarkdownDocument(data: Data(bytes)))
+            XCTAssertThrowsError(try EditableTextDocument(data: Data(bytes)))
         }
     }
 }

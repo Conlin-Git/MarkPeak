@@ -6,13 +6,13 @@ import XCTest
 
 @MainActor
 private final class WindowDocument: ObservableObject {
-    @Published var value = MarkdownDocument()
+    @Published var value = EditableTextDocument()
 }
 
 private struct WindowEditor: View {
     @ObservedObject var document: WindowDocument
-    let session: DocumentSession
-    var body: some View { ContentView(document: $document.value, fileURL: nil, session: session) }
+    let session: MarkdownSession
+    var body: some View { MarkdownView(document: $document.value, fileURL: nil, session: session) }
 }
 
 @MainActor
@@ -30,7 +30,7 @@ final class EditorWindowTests: XCTestCase {
         let template = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
             .appendingPathComponent("Resources/web/index.html")
-        let session = DocumentSession(templateURL: template)
+        let session = MarkdownSession(templateURL: template)
         let model = WindowDocument()
         let host = NSHostingView(rootView: WindowEditor(document: model, session: session))
         let window = NSWindow(contentRect: NSRect(x: -4000, y: 0, width: 1000, height: 700),

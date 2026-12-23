@@ -10,8 +10,8 @@ final class ExportTests: WebScriptTestCase {
         try manager.createDirectory(at: directory, withIntermediateDirectories: false)
         defer { try? manager.removeItem(at: directory) }
         _ = NSApplication.shared
-        for mode in DocumentSession.Mode.allCases {
-            let session = DocumentSession(templateURL: Self.template)
+        for mode in MarkdownSession.Mode.allCases {
+            let session = MarkdownSession(templateURL: Self.template)
             session.mode = mode
             session.attach(fileURL: directory.appendingPathComponent("文稿.md"), markdown: """
                 # 标题

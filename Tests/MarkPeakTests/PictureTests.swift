@@ -470,14 +470,14 @@ final class PictureTests: WebScriptTestCase {
 @MainActor
 final class ToolbarHintTests: XCTestCase {
     private struct Host: View {
-        @State var document = MarkdownDocument()
-        let session: DocumentSession
-        var body: some View { ContentView(document: $document, fileURL: nil, session: session) }
+        @State var document = EditableTextDocument()
+        let session: MarkdownSession
+        var body: some View { MarkdownView(document: $document, fileURL: nil, session: session) }
     }
 
     func testToolbarIsEvenAndEveryToolHasAHint() async throws {
         _ = NSApplication.shared
-        let session = DocumentSession(templateURL: WebScriptTestCase.template)
+        let session = MarkdownSession(templateURL: WebScriptTestCase.template)
         let host = NSHostingView(rootView: Host(session: session))
         host.sceneBridgingOptions = .all
         let window = NSWindow(contentRect: NSRect(x: -4000, y: 0, width: 1040, height: 500), styleMask: [.titled, .resizable], backing: .buffered, defer: false)

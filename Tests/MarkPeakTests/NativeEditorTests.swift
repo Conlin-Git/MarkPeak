@@ -186,7 +186,7 @@ final class NativeEditorTests: XCTestCase {
     }
     @MainActor func testSearchKeepsOffscreenMatchesNavigableAndIgnoresStaleRanges() async throws {
         _ = NSApplication.shared
-        let session = DocumentSession(templateURL: nil)
+        let session = MarkdownSession(templateURL: nil)
         let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 230, height: 90))
         let view = MarkPeakTextView(frame: NSRect(x: 0, y: 0, width: 230, height: 20_000))
         scroll.documentView = view
@@ -240,7 +240,7 @@ final class NativeEditorTests: XCTestCase {
 
     @MainActor func testAbortedReplacementReleasesOnlyItsOwnSearch() async throws {
         _ = NSApplication.shared
-        let session = DocumentSession(templateURL: nil)
+        let session = MarkdownSession(templateURL: nil)
         let view = MarkPeakTextView(frame: NSRect(x: 0, y: 0, width: 300, height: 200))
         view.string = "hit next"
         view.sourceIndex.rebuild(view.string as NSString)
@@ -262,7 +262,7 @@ final class NativeEditorTests: XCTestCase {
         XCTAssertEqual(view.selectedRange().location, 4)
     }
 
-    @MainActor private func waitForSearch(in session: DocumentSession) async throws {
+    @MainActor private func waitForSearch(in session: MarkdownSession) async throws {
         for _ in 0..<200 where session.findSearching {
             try await Task.sleep(for: .milliseconds(10))
         }
@@ -271,7 +271,7 @@ final class NativeEditorTests: XCTestCase {
 
     @MainActor func testExternalUpdatePreservesUnicodeAndSelection() {
         _ = NSApplication.shared
-        let session = DocumentSession(templateURL: nil)
+        let session = MarkdownSession(templateURL: nil)
         let editor = EditorView(text: .constant(""), session: session)
         let coordinator = editor.makeCoordinator()
         let view = MarkPeakTextView(frame: NSRect(x: 0, y: 0, width: 250, height: 150))

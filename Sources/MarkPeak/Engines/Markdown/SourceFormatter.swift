@@ -32,8 +32,8 @@ enum SourceFormatter {
 
     // MARK: 状态
 
-    static func state(of textView: NSTextView) -> DocumentSession.FormatState {
-        var state = DocumentSession.FormatState()
+    static func state(of textView: NSTextView) -> MarkdownSession.FormatState {
+        var state = MarkdownSession.FormatState()
         state.inside = true
         let text = textView.string as NSString
         let selection = textView.selectedRange()

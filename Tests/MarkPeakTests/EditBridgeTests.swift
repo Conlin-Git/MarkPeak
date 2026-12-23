@@ -9,9 +9,9 @@ final class EditBridgeTests: XCTestCase {
         .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
         .appendingPathComponent("Resources/web/index.html")
 
-    private func open(_ text: String) async throws -> DocumentSession {
+    private func open(_ text: String) async throws -> MarkdownSession {
         _ = NSApplication.shared
-        let session = DocumentSession(templateURL: template)
+        let session = MarkdownSession(templateURL: template)
         session.mode = .edit
         session.attach(fileURL: nil, markdown: text)
         for _ in 0..<150 {
@@ -22,7 +22,7 @@ final class EditBridgeTests: XCTestCase {
         throw NSError(domain: "EditBridgeTests.WKWebView", code: 1)
     }
 
-    private func edit(_ script: String, in session: DocumentSession) async throws -> String {
+    private func edit(_ script: String, in session: MarkdownSession) async throws -> String {
         let delivered = expectation(description: "文档接收可视化编辑")
         var value = ""
         session.onEdit = { text in value = text; delivered.fulfill() }
@@ -155,8 +155,8 @@ final class EditBridgeTests: XCTestCase {
 
 @MainActor
 private final class DroppingFirstEdit: NSObject, WKScriptMessageHandler {
-    weak var session: DocumentSession?
-    init(session: DocumentSession) { self.session = session }
+    weak var session: MarkdownSession?
+    init(session: MarkdownSession) { self.session = session }
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
         if let body = message.body as? [String: Any], body["type"] as? String == "edited", body["sequence"] as? Int == 1,
            body["revision"] as? Int == 1 { return }

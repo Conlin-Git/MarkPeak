@@ -2,38 +2,28 @@ import AppKit
 import SwiftUI
 import WebKit
 
-struct ContentView: View {
-    @Binding var document: MarkdownDocument
+struct MarkdownView: View {
+    @Binding var document: EditableTextDocument
     let fileURL: URL?
 
-    @StateObject private var session: DocumentSession
+    @StateObject private var session: MarkdownSession
     @ObservedObject private var settings = ReadingSettings.shared
-    @ObservedObject private var browser = FolderBrowser.shared
     @AppStorage("splitFraction") private var splitFraction = 0.5
-    @AppStorage("folderSidebarWidth") private var sidebarWidth = 230.0
     @Environment(\.colorScheme) private var colorScheme
     @State private var didAppear = false
     @State private var sourceCreated = false
 
-    init(document: Binding<MarkdownDocument>, fileURL: URL?,
-         session: @autoclosure @escaping @MainActor () -> DocumentSession = DocumentSession()) {
+    init(document: Binding<EditableTextDocument>, fileURL: URL?,
+         session: @autoclosure @escaping @MainActor () -> MarkdownSession = MarkdownSession()) {
         _document = document
         self.fileURL = fileURL
         _session = StateObject(wrappedValue: session())
     }
     var body: some View {
-        HStack(spacing: 0) {
-            if browser.sidebarVisible { sidebar }
-            document(in: session)
-        }
-        .overlay(alignment: .top) {
-            if session.quickOpenVisible, let root = browser.root(for: fileURL) {
-                QuickOpen(store: FolderStore.store(for: root), session: session) { session.closeQuickOpen() }
-                    .padding(.top, 40)
-            }
-        }
+        WorkspaceShell(fileURL: fileURL, shell: session.shell, toastInset: settings.showsWordCount ? 20 : 0) { document(in: session) }
         .toolbar { toolbarContent }
         .focusedSceneObject(session)
+        .viewer(session)
         .onAppear {
             guard !didAppear else { return }
             didAppear = true
@@ -47,24 +37,7 @@ struct ContentView: View {
         .onChange(of: fileURL) { _, newValue in session.fileURL = newValue }
     }
 
-    @ViewBuilder private var sidebar: some View {
-        Group {
-            if let root = browser.root(for: fileURL) {
-                FolderSidebar(store: FolderStore.store(for: root), browser: browser, session: session, fileURL: fileURL)
-                    .id(root)
-            } else {
-                VStack(spacing: 10) {
-                    Text("保存文稿后显示所在的文件夹").font(.system(size: 12)).foregroundStyle(.secondary).multilineTextAlignment(.center)
-                    Button("打开文件夹…") { browser.chooseFolder(beside: session.webView.window) }
-                }.padding(16).frame(maxHeight: .infinity)
-            }
-        }
-        .frame(width: sidebarWidth)
-        .background(Color(nsColor: .markpeakEditorBackground))
-        SidebarDivider(width: $sidebarWidth)
-    }
-
-    private func document(in session: DocumentSession) -> some View {
+    private func document(in session: MarkdownSession) -> some View {
         VStack(spacing: 0) {
             if session.mode.isEditable {
                 FormatBar(session: session, toolbar: session.toolbar)
@@ -88,7 +61,6 @@ struct ContentView: View {
             }
         }
         .animation(.easeOut(duration: 0.15), value: session.findVisible)
-        .overlay(alignment: .bottom) { ToastView(notice: session.notice).padding(.bottom, settings.showsWordCount ? 20 : 0) }
     }
 
     private var editorArea: some View {
@@ -119,15 +91,9 @@ struct ContentView: View {
 
     @ToolbarContentBuilder
     private var toolbarContent: some ToolbarContent {
-        ToolbarItem(placement: .navigation) {
-            Button { browser.sidebarVisible.toggle() } label: { Image(systemName: "folder") }
-                .buttonStyle(ToolButtonStyle(active: browser.sidebarVisible, size: 15))
-                .accessibilityLabel("文件夹侧栏")
-                .hint(browser.sidebarVisible ? "收起文件夹侧栏（⌃⌘S）" : "显示文件夹侧栏（⌃⌘S）")
-        }
         ToolbarItem(placement: .principal) {
             Picker("模式", selection: $session.mode) {
-                ForEach(DocumentSession.Mode.allCases) { mode in
+                ForEach(MarkdownSession.Mode.allCases) { mode in
                     Text(mode.title).tag(mode)
                 }
             }
@@ -186,7 +152,7 @@ struct CopyThemePicker: View {
 }
 
 private struct CountBar: View {
-    @ObservedObject var counter: DocumentSession.CountState
+    @ObservedObject var counter: MarkdownSession.CountState
     var body: some View {
         HStack {
             Spacer()
@@ -201,7 +167,7 @@ private struct CountBar: View {
 }
 
 private struct ConflictBar: View {
-    @ObservedObject var session: DocumentSession
+    @ObservedObject var session: MarkdownSession
     var body: some View {
         HStack(spacing: 10) {
             Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
@@ -215,46 +181,6 @@ private struct ConflictBar: View {
         .padding(.horizontal, 14)
         .padding(.vertical, 8)
         .background(Color.orange.opacity(0.14))
-    }
-}
-
-private struct SidebarDivider: View {
-    @ObservedObject private var settings = ReadingSettings.shared // 换主题后重新取色
-    @Binding var width: Double
-    @State private var start: Double?
-
-    var body: some View {
-        Rectangle()
-            .fill(Color(nsColor: .markpeakDivider))
-            .frame(width: 1)
-            .padding(.horizontal, 2)
-            .background(Color(nsColor: .markpeakEditorBackground))
-            .contentShape(Rectangle())
-            .cursor(.resizeLeftRight, held: start != nil)
-            .gesture(DragGesture(minimumDistance: 0, coordinateSpace: .global)
-                .onChanged { value in
-                    if start == nil { start = width }
-                    width = min(420, max(170, (start ?? width) + value.translation.width))
-                }
-                .onEnded { _ in start = nil })
-            .help("拖动调整侧栏宽度")
-    }
-}
-
-private struct ToastView: View {
-    @ObservedObject var notice: DocumentSession.ToastState
-    var body: some View {
-        if let toast = notice.message {
-            Text(toast)
-                .font(.system(size: 12.5, weight: .medium))
-                .padding(.horizontal, 16)
-                .padding(.vertical, 9)
-                .background(.regularMaterial, in: Capsule())
-                .overlay(Capsule().strokeBorder(Color.primary.opacity(0.08)))
-                .shadow(color: .black.opacity(0.12), radius: 12, y: 4)
-                .padding(.bottom, 22)
-                .transition(.move(edge: .bottom).combined(with: .opacity))
-        }
     }
 }
 
@@ -302,7 +228,7 @@ private struct SplitDivider: View {
 }
 
 struct PreviewView: NSViewRepresentable {
-    let session: DocumentSession
+    let session: MarkdownSession
 
     func makeNSView(context: Context) -> NSView {
         let container = NSView()
@@ -321,8 +247,8 @@ struct PreviewView: NSViewRepresentable {
 
 /// 查找条：⌘F 打开，↩ / ⌘G 下一个，⇧↩ / ⇧⌘G 上一个，Esc 关闭
 private struct FindBar: View {
-    @ObservedObject var session: DocumentSession
-    @ObservedObject var search: DocumentSession.SearchState
+    @ObservedObject var session: MarkdownSession
+    @ObservedObject var search: MarkdownSession.SearchState
     @State private var replacement = ""
 
     var body: some View {
@@ -370,7 +296,7 @@ private struct FindBar: View {
         if session.findQuery.isEmpty { return "" }
         if session.findSearching { return "查找中…" }
         if session.findCount == 0 { return "无结果" }
-        let total = session.findCount > DocumentSession.findDisplayLimit ? "5,000+" : "\(session.findCount)"
+        let total = session.findCount > MarkdownSession.findDisplayLimit ? "5,000+" : "\(session.findCount)"
         return "\(session.findIndex)/\(total)"
     }
 }
@@ -448,8 +374,8 @@ private struct FindField: NSViewRepresentable {
 /// 编辑模式顶部的格式工具栏：不懂 Markdown 语法也能像富文本编辑器一样设置格式
 private struct FormatBar: View {
     @ObservedObject private var settings = ReadingSettings.shared // 换主题后重新取色
-    @ObservedObject var session: DocumentSession
-    @ObservedObject var toolbar: DocumentSession.ToolbarState
+    @ObservedObject var session: MarkdownSession
+    @ObservedObject var toolbar: MarkdownSession.ToolbarState
 
     var body: some View {
         let state = session.formatState
@@ -553,85 +479,3 @@ private struct FormatBar: View {
     }
 }
 
-/// 窗口工具栏和格式工具栏共用：图标按钮同样大小，悬停时加底色
-private struct ToolButtonStyle: ButtonStyle {
-    var active = false
-    var size: CGFloat = 13
-
-    func makeBody(configuration: Configuration) -> some View {
-        ToolButtonBody(configuration: configuration, active: active, size: size)
-    }
-
-    private struct ToolButtonBody: View {
-        let configuration: ButtonStyleConfiguration
-        let active: Bool
-        let size: CGFloat
-        @Environment(\.isEnabled) private var isEnabled
-        @State private var hovering = false
-
-        var body: some View {
-            configuration.label
-                .font(.system(size: size, weight: size > 13 ? .regular : .medium))
-                .frame(width: 30, height: 26)
-                .foregroundStyle(active ? Color.accentColor : Color.primary.opacity(isEnabled ? 0.78 : 0.25))
-                .background(
-                    RoundedRectangle(cornerRadius: 6)
-                        .fill(active ? Color.accentColor.opacity(0.16)
-                              : configuration.isPressed ? Color.primary.opacity(0.12)
-                              : hovering && isEnabled ? Color.primary.opacity(0.06) : Color.clear)
-                )
-                .contentShape(Rectangle())
-                .cursor(.pointingHand, hovering: $hovering)
-        }
-    }
-}
-
-extension View {
-    /// 可点击控件：悬停时显示手型光标（禁用时不显示）
-    func pointingHandCursor() -> some View {
-        modifier(HoverCursor(cursor: .pointingHand, hovering: nil, held: false))
-    }
-
-    /// 悬停时显示指定光标；held 为 true 时（如拖动中）离开区域也保持
-    func cursor(_ cursor: NSCursor, hovering: Binding<Bool>? = nil, held: Bool = false) -> some View {
-        modifier(HoverCursor(cursor: cursor, hovering: hovering, held: held))
-    }
-}
-
-/// 用 onContinuousHover 在每次移动时设置光标：
-/// 盖在 WKWebView / NSTextView 上方时，它们会按自己的区域重设光标，只在进入时设置一次会被覆盖
-private struct HoverCursor: ViewModifier {
-    let cursor: NSCursor
-    let hovering: Binding<Bool>?
-    let held: Bool
-    @Environment(\.isEnabled) private var isEnabled
-    @State private var inside = false
-
-    func body(content: Content) -> some View {
-        content
-            .onContinuousHover { phase in
-                switch phase {
-                case .active:
-                    if !inside { setInside(true) }
-                    if isEnabled { cursor.set() }
-                case .ended:
-                    setInside(false)
-                    if !held { NSCursor.arrow.set() }
-                }
-            }
-            .onChange(of: isEnabled) { _, enabled in
-                guard inside else { return }
-                (enabled ? cursor : NSCursor.arrow).set()
-            }
-            .onDisappear {
-                if inside { NSCursor.arrow.set() }
-                setInside(false)
-            }
-    }
-
-    private func setInside(_ value: Bool) {
-        guard inside != value else { return }
-        inside = value
-        hovering?.wrappedValue = value
-    }
-}

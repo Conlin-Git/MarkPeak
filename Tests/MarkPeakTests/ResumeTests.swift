@@ -185,9 +185,9 @@ final class ResumeExportTests: XCTestCase {
 
     override func tearDown() async throws { try? FileManager.default.removeItem(at: directory) }
 
-    private func session(_ markdown: String, mode: DocumentSession.Mode = .preview) async throws -> DocumentSession {
+    private func session(_ markdown: String, mode: MarkdownSession.Mode = .preview) async throws -> MarkdownSession {
         _ = NSApplication.shared
-        let session = DocumentSession(templateURL: WebScriptTestCase.template)
+        let session = MarkdownSession(templateURL: WebScriptTestCase.template)
         session.mode = mode
         session.attach(fileURL: directory.appendingPathComponent("我的简历.md"), markdown: markdown)
         for _ in 0..<200 where session.resume == nil { try await Task.sleep(for: .milliseconds(20)) }
@@ -241,7 +241,7 @@ final class ResumeExportTests: XCTestCase {
     }
 
     func testOrdinaryPDFTextIsRepairedToo() async throws {
-        let session = DocumentSession(templateURL: WebScriptTestCase.template)
+        let session = MarkdownSession(templateURL: WebScriptTestCase.template)
         session.attach(fileURL: directory.appendingPathComponent("普通.md"), markdown: "# 工作说明\n\n页面长度、日用、高手、小心、自言自语。")
         for _ in 0..<100 {
             if (try? await session.webView.evaluateJavaScript("!!document.querySelector('#content h1')")) as? Bool == true { break }
@@ -437,8 +437,8 @@ final class ResumeToolsTests: XCTestCase {
     }
 
     func testNewDocumentTakesTemplateOnce() {
-        MarkdownDocument.useTemplate("模板")
-        XCTAssertEqual(MarkdownDocument.blank().text, "模板")
-        XCTAssertEqual(MarkdownDocument.blank().text, "")
+        EditableTextDocument.useTemplate("模板")
+        XCTAssertEqual(EditableTextDocument.blank().text, "模板")
+        XCTAssertEqual(EditableTextDocument.blank().text, "")
     }
 }

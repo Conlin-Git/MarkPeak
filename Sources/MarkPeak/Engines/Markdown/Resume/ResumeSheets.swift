@@ -12,7 +12,7 @@ struct ResumeReport: Equatable {
 }
 
 struct ResumeCheckView: View {
-    @ObservedObject var session: DocumentSession
+    @ObservedObject var session: MarkdownSession
     @Environment(\.dismiss) private var dismiss
     @State private var report: ResumeReport?
     @State private var tab = 0
@@ -95,7 +95,7 @@ struct ResumeCheckView: View {
 }
 
 struct ResumeCompareView: View {
-    @ObservedObject var session: DocumentSession
+    @ObservedObject var session: MarkdownSession
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
@@ -123,7 +123,7 @@ struct ResumeCompareView: View {
                 Button("打开主简历") {
                     guard let file = session.fileURL, let base = session.resume?.base else { return }
                     dismiss()
-                    DocumentSession.open(ResumeVersions.main(for: file, base: base), beside: session.webView.window)
+                    Workspace.open(ResumeVersions.main(for: file, base: base), beside: session.webView.window)
                 }.disabled(changes == nil)
                 Spacer()
                 Button("完成") { dismiss() }.keyboardShortcut(.cancelAction)

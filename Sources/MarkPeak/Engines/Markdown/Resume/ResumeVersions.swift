@@ -30,7 +30,7 @@ enum ResumeVersions {
         for item in items.sorted(by: { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending })
         where FolderScanner.extensions.contains(item.pathExtension.lowercased()) && item.lastPathComponent != main.lastPathComponent {
             guard let size = try? item.resourceValues(forKeys: [.fileSizeKey]).fileSize, size < 1_000_000,
-                  let text = try? MarkdownDocument(data: Data(contentsOf: item)).text,
+                  let text = try? EditableTextDocument(data: Data(contentsOf: item)).text,
                   FrontMatter.value("base", in: text) == main.lastPathComponent else { continue }
             result.append(Version(url: item, job: FrontMatter.value("job", in: text) ?? "", isMain: false))
         }

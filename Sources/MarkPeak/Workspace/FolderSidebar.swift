@@ -60,7 +60,7 @@ final class FolderBrowser: ObservableObject {
         Task {
             let files = await Task.detached { FolderScanner.scan(folder).files }.value
             if let first = files.first(where: { $0.path.lowercased().hasPrefix("readme.") }) ?? files.first {
-                DocumentSession.open(first.url, beside: nil)
+                Workspace.open(first.url, beside: nil)
             } else {
                 let alert = NSAlert()
                 alert.messageText = "这个文件夹里没有 Markdown 文稿"
@@ -73,7 +73,7 @@ final class FolderBrowser: ObservableObject {
 struct FolderSidebar: View {
     @ObservedObject var store: FolderStore
     @ObservedObject var browser: FolderBrowser
-    let session: DocumentSession
+    let shell: ShellState
     let fileURL: URL?
 
     @State private var query = ""
@@ -110,7 +110,7 @@ struct FolderSidebar: View {
 
     private func focusIfRequested() {
         DispatchQueue.main.async {
-            if browser.takeSearchRequest(in: session.webView.window) { searchFocused = true }
+            if browser.takeSearchRequest(in: shell.window) { searchFocused = true }
         }
     }
 
@@ -125,7 +125,7 @@ struct FolderSidebar: View {
             Text(store.root.lastPathComponent).font(.system(size: 12.5, weight: .semibold)).lineLimit(1).truncationMode(.middle)
             Spacer(minLength: 4)
             Menu {
-                Button("打开其他文件夹…") { browser.chooseFolder(beside: session.webView.window) }
+                Button("打开其他文件夹…") { browser.chooseFolder(beside: shell.window) }
                 Button("固定这个文件夹") { browser.pin(store.root) }.disabled(browser.pinned != nil)
                 Button("跟随当前文稿所在的文件夹") { browser.pin(nil) }.disabled(browser.pinned == nil)
                 Divider()
@@ -182,7 +182,7 @@ struct FolderSidebar: View {
     }
 
     private func open(_ url: URL, line: Int? = nil) {
-        DocumentSession.open(url, line: line, beside: session.webView.window)
+        Workspace.open(url, line: line, beside: shell.window)
     }
 
     private func reveal(_ proxy: ScrollViewProxy) {
@@ -237,7 +237,7 @@ private struct SidebarRow: View {
 /// 快速打开：输入文件名的一部分，↑↓ 选择，↩ 打开，Esc 关闭
 struct QuickOpen: View {
     @ObservedObject var store: FolderStore
-    let session: DocumentSession
+    let shell: ShellState
     let close: () -> Void
     @State private var query = ""
     @State private var selection = 0
@@ -294,7 +294,7 @@ struct QuickOpen: View {
 
     private func open(_ file: FolderFile) {
         close()
-        DocumentSession.open(file.url, beside: session.webView.window)
+        Workspace.open(file.url, beside: shell.window)
     }
 }
 

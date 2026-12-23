@@ -15,7 +15,7 @@ final class RichTransferTests: XCTestCase {
         _ = NSApplication.shared
         let template = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
             .deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("Resources/web/index.html")
-        let session = DocumentSession(templateURL: template)
+        let session = MarkdownSession(templateURL: template)
         session.attach(fileURL: directory.appendingPathComponent("document.md"), markdown: "# 标题 & 文档\n\n**选中正文**\n\n![图](image.png)")
         for _ in 0..<150 {
             if (try? await session.webView.evaluateJavaScript("!!document.querySelector('#content strong')")) as? Bool == true { break }

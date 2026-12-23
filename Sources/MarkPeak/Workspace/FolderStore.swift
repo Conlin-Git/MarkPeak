@@ -310,7 +310,7 @@ enum FolderSearch {
         let options: String.CompareOptions = [.caseInsensitive]
         var lines: [Line] = []
         if let size = try? file.url.resourceValues(forKeys: [.fileSizeKey]).fileSize, size <= sizeLimit,
-           let data = try? Data(contentsOf: file.url), let text = try? MarkdownDocument(data: data).text, text.range(of: query, options: options) != nil {
+           let data = try? Data(contentsOf: file.url), let text = try? EditableTextDocument(data: data).text, text.range(of: query, options: options) != nil {
             var number = 0
             text.enumerateLines { line, stop in
                 if let range = line.range(of: query, options: options) {

@@ -130,11 +130,11 @@ final class ReadingToolsTests: XCTestCase {
         try FileManager.default.createSymbolicLink(atPath: root.appendingPathComponent("二次.md").path, withDestinationPath: "CLAUDE.md")
         let files = FolderScanner.scan(root).files
         XCTAssertEqual(Set(files.map(\.path)), ["AGENTS.md", "CLAUDE.md", "二次.md", "sub/b.md"])
-        for file in files where file.name != "b.md" { XCTAssertEqual(DocumentSession.openable(file.url).lastPathComponent, "AGENTS.md") }
+        for file in files where file.name != "b.md" { XCTAssertEqual(Workspace.openable(file.url).lastPathComponent, "AGENTS.md") }
         // 普通文件的地址原样交给系统
-        for file in files where !["CLAUDE.md", "二次.md"].contains(file.name) { XCTAssertEqual(DocumentSession.openable(file.url), file.url) }
+        for file in files where !["CLAUDE.md", "二次.md"].contains(file.name) { XCTAssertEqual(Workspace.openable(file.url), file.url) }
         let missing = root.appendingPathComponent("没有.md")
-        XCTAssertEqual(DocumentSession.openable(missing), missing)
+        XCTAssertEqual(Workspace.openable(missing), missing)
     }
 
     func testFuzzyMatchPrefersFileNames() {
@@ -187,8 +187,8 @@ final class ReadingToolsTests: XCTestCase {
         let root = try folder(["a.md": ""]).resolvingSymlinksInPath()
         let file = root.appendingPathComponent("a.md")
         try original.write(to: file)
-        var document = try MarkdownDocument(data: original)
-        let session = DocumentSession(templateURL: nil)
+        var document = try EditableTextDocument(data: original)
+        let session = MarkdownSession(templateURL: nil)
         session.attach(fileURL: file, markdown: document.text)
         let stub = Stub()
         stub.fileURL = file
@@ -196,7 +196,7 @@ final class ReadingToolsTests: XCTestCase {
         var count = 0
         stub.reverted = {
             count += 1
-            document = try! MarkdownDocument(data: Data(contentsOf: file))
+            document = try! EditableTextDocument(data: Data(contentsOf: file))
             session.update(markdown: document.text)
         }
         NSDocumentController.shared.addDocument(stub)
@@ -233,7 +233,7 @@ final class ReadingToolsTests: XCTestCase {
         _ = NSApplication.shared
         let text = "第一行 \(UUID().uuidString)\n"
         let file = try folder(["a.md": text]).resolvingSymlinksInPath().appendingPathComponent("a.md")
-        let session = DocumentSession(templateURL: nil)
+        let session = MarkdownSession(templateURL: nil)
         session.attach(fileURL: file, markdown: text)
         let stub = Stub()
         stub.fileURL = file
@@ -256,7 +256,7 @@ final class ReadingToolsTests: XCTestCase {
         try await check(false, "外部又改回原样")
         XCTAssertEqual(stub.reloads, 0, "没保存的修改没有被磁盘内容覆盖")
         // 刚存过盘又马上被外部改回旧内容，是真的外部改动，照旧重新载入
-        let saved = MarkdownDocument(text: text + "刚存盘 \(UUID().uuidString)\n")
+        let saved = EditableTextDocument(text: text + "刚存盘 \(UUID().uuidString)\n")
         session.update(markdown: saved.text)
         OwnWrites.note(try saved.encoded())
         try await check(false, "存盘后被改回旧内容")
@@ -264,7 +264,7 @@ final class ReadingToolsTests: XCTestCase {
     }
 
     func testOwnWritesAreRecognised() throws {
-        let document = MarkdownDocument(text: "自己写的 \(UUID().uuidString)")
+        let document = EditableTextDocument(text: "自己写的 \(UUID().uuidString)")
         let data = try document.encoded()
         XCTAssertFalse(OwnWrites.contains(data))
         OwnWrites.note(data)

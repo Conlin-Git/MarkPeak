@@ -11,7 +11,7 @@ final class ReadingSettings: ObservableObject {
             guard style != oldValue else { return }
             if !loading { style.save(to: defaults) }
             Self.theme = style.theme
-            DocumentSession.applySettings()
+            MarkdownSession.applySettings()
         }
     }
     @Published var focusMode: Bool { didSet { store(focusMode, "focusMode", oldValue) } }
@@ -54,7 +54,7 @@ final class ReadingSettings: ObservableObject {
     private func store(_ value: Bool, _ key: String, _ old: Bool) {
         guard value != old else { return }
         if !loading { defaults.set(value, forKey: key) }
-        DocumentSession.applySettings()
+        MarkdownSession.applySettings()
     }
 
     var writingOptions: [String: Any] { ["focus": focusMode, "typewriter": typewriterMode] }

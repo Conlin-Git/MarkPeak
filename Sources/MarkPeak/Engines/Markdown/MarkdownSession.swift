@@ -8,7 +8,7 @@ import WebKit
 
 /// 每个文档窗口一个会话：持有预览 WKWebView，负责渲染、复制、导出、打印。
 @MainActor
-final class DocumentSession: NSObject, ObservableObject {
+final class MarkdownSession: NSObject, ViewerSession {
     /// 模式顺序即工具栏和「显示」菜单中的顺序。
     /// 编辑为分栏：左侧 Markdown 源码，右侧所见即所得，两侧都能编辑
     enum Mode: String, CaseIterable, Identifiable {
@@ -32,13 +32,18 @@ final class DocumentSession: NSObject, ObservableObject {
 
     static let zoomKey = "zoom"
 
+    let kind = FileKind.markdown
+    let capabilities: ViewerCapabilities = [.editable, .searchable, .zoomable, .printable, .hasOutline]
+    func zoomIn() { setZoom(zoom + 0.1) }
+    func zoomOut() { setZoom(zoom - 0.1) }
+    func zoomReset() { setZoom(1) }
+
     @Published var mode: Mode = .preview {
         didSet { if mode != oldValue { modeDidChange(from: oldValue) } }
     }
     @Published private(set) var sourcePaneOpen = false
     var sourceVisible: Bool { mode.isEditable && sourcePaneOpen }
 
-    final class ToastState: ObservableObject { @Published var message: String? }
     final class ToolbarState: ObservableObject { @Published var value = FormatState() }
     final class SearchState: ObservableObject {
         @Published var query = ""
@@ -56,17 +61,15 @@ final class DocumentSession: NSObject, ObservableObject {
     /// 磁盘上的文稿被其他应用改写，而这里还有没保存的修改
     @Published private(set) var hasConflict = false
     let counter = CountState()
-    @Published private(set) var quickOpenVisible = false
     /// 简历的样式设置和页数，普通文稿为 nil
     @Published private(set) var resume: ResumeState?
     @Published var resumeSheet: ResumeSheet?
     let search = SearchState()
     let toolbar = ToolbarState()
-    let notice = ToastState()
-    private(set) var toast: String? {
-        get { notice.message }
-        set { notice.message = newValue }
-    }
+    let shell = ShellState()
+    var notice: ToastState { shell.notice }
+    var quickOpenVisible: Bool { shell.quickOpenVisible }
+    var toast: String? { notice.message }
     @Published private(set) var zoom: CGFloat
 
     // 查找
@@ -146,7 +149,7 @@ final class DocumentSession: NSObject, ObservableObject {
     }
 
     private var markdown = ""
-    private(set) var sourceVersion = MarkdownDocument.nextVersion()
+    private(set) var sourceVersion = EditableTextDocument.nextVersion()
     private var lastRendered: UInt64?
     private var matchesRenderedSource: Bool { sourceVersion == lastRendered }
     var confirmPatch: ((UInt64) -> Void)?
@@ -159,7 +162,6 @@ final class DocumentSession: NSObject, ObservableObject {
     private var focusEditorAfterLoad = false
     private var sourceOpenRequest: UUID?
     private var renderWork: DispatchWorkItem?
-    private var toastToken = 0
     private let templateURL: URL?
     private var editorMatches: [NSRange] = []
     private var editorMatchIndex = -1
@@ -167,13 +169,13 @@ final class DocumentSession: NSObject, ObservableObject {
     private var editorFindRequest: UInt64 = 0
     private var flagsMonitor: Any?
     private var webComposing = false
-    private static let sessions = NSHashTable<DocumentSession>.weakObjects()
+    private static let sessions = NSHashTable<MarkdownSession>.weakObjects()
     private static var pendingAnchors: [URL: String] = [:]
     private static var pendingLines: [URL: Int] = [:]
     private var watcher: FileWatcher?
     /// 最近一次确认的磁盘内容，和它不同就是有未保存的修改
     private var diskText = ""
-    private var diskFormat: MarkdownDocument.Format?
+    private var diskFormat: EditableTextDocument.Format?
     private var activation: NSObjectProtocol?
     private var positionRestored = false
     private var countWork: Task<Void, Never>?
@@ -285,7 +287,7 @@ final class DocumentSession: NSObject, ObservableObject {
 
     // MARK: 渲染
 
-    func attach(fileURL: URL?, markdown: String, version: UInt64 = MarkdownDocument.nextVersion()) {
+    func attach(fileURL: URL?, markdown: String, version: UInt64 = EditableTextDocument.nextVersion()) {
         sourceVersion = version
         self.markdown = markdown
         self.fileURL = fileURL
@@ -293,7 +295,7 @@ final class DocumentSession: NSObject, ObservableObject {
         scheduleCount()
     }
 
-    func update(markdown: String, version: UInt64 = MarkdownDocument.nextVersion()) {
+    func update(markdown: String, version: UInt64 = EditableTextDocument.nextVersion()) {
         guard sourceVersion != version else { return }
         sourceVersion = version
         self.markdown = markdown
@@ -352,7 +354,7 @@ final class DocumentSession: NSObject, ObservableObject {
     private func applyEdit(_ source: String, sequence: Int) {
         editSequence = sequence
         markdown = source
-        sourceVersion = MarkdownDocument.nextVersion()
+        sourceVersion = EditableTextDocument.nextVersion()
         lastRendered = sourceVersion
         confirmPatch?(sourceVersion)
         limitUndoSnapshots()
@@ -1324,17 +1326,7 @@ final class DocumentSession: NSObject, ObservableObject {
 
     // MARK: 提示
 
-    /// keep：一直显示到下一条提示，用于耗时的导出
-    func flash(_ message: String, keep: Bool = false) {
-        toastToken += 1
-        let token = toastToken
-        withAnimation(.easeOut(duration: 0.18)) { toast = message }
-        guard !keep else { return }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) { [weak self] in
-            guard let self, self.toastToken == token else { return }
-            withAnimation(.easeIn(duration: 0.25)) { self.toast = nil }
-        }
-    }
+    func flash(_ message: String, keep: Bool = false) { shell.flash(message, keep: keep) }
 
     func handleMessage(_ body: Any) {
         guard let dict = body as? [String: Any], let type = dict["type"] as? String else { return }
@@ -1436,7 +1428,7 @@ final class DocumentSession: NSObject, ObservableObject {
 
     /// 没有未保存的修改时直接换成磁盘上的内容，并保持阅读位置；否则交给用户选择
     private func diskDidChange(flushed: Bool = false) {
-        guard let fileURL, let data = try? Data(contentsOf: fileURL), let disk = try? MarkdownDocument(data: data) else { return }
+        guard let fileURL, let data = try? Data(contentsOf: fileURL), let disk = try? EditableTextDocument(data: data) else { return }
         let own = OwnWrites.contains(data), sameText = disk.text.utf8.elementsEqual(markdown.utf8)
         // 只改了编码或换行符：文字相同也要重新载入，否则下次保存会改回去
         let converted = sameText && !own && diskFormat != nil && diskFormat != disk.format
@@ -1476,11 +1468,11 @@ final class DocumentSession: NSObject, ObservableObject {
         (try? FileManager.default.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date
     }
 
-    private static func read(_ url: URL?) -> MarkdownDocument? {
-        url.flatMap { try? MarkdownDocument(data: Data(contentsOf: $0)) }
+    private static func read(_ url: URL?) -> EditableTextDocument? {
+        url.flatMap { try? EditableTextDocument(data: Data(contentsOf: $0)) }
     }
 
-    private func confirmDisk(_ document: MarkdownDocument?) {
+    private func confirmDisk(_ document: EditableTextDocument?) {
         diskText = document?.text ?? ""
         diskFormat = document?.format
     }
@@ -1521,7 +1513,7 @@ final class DocumentSession: NSObject, ObservableObject {
         }
     }
 
-    private func flushSource(then body: @escaping @MainActor (DocumentSession) -> Void) {
+    private func flushSource(then body: @escaping @MainActor (MarkdownSession) -> Void) {
         guard isLoaded else { return }
         let revision = renderRevision
         webView.callAsyncJavaScript("return MarkPeak.finishVisualEdit(revision, sequence)", arguments: ["revision": revision, "sequence": editSequence],
@@ -1571,7 +1563,7 @@ final class DocumentSession: NSObject, ObservableObject {
             guard let fileURL = session.fileURL else { return }
             do {
                 let created = try ResumeVersions.create(from: session.markdown, file: fileURL, base: session.resume?.base ?? "", job: job)
-                Self.open(created, beside: session.webView.window)
+                Workspace.open(created, beside: session.webView.window)
             } catch { session.presentError(error) }
         }
     }
@@ -1579,7 +1571,7 @@ final class DocumentSession: NSObject, ObservableObject {
     /// 与主简历的差异，读不到主简历时返回 nil
     func compareWithMain() -> [ResumeVersions.Change]? {
         guard let fileURL, let base = resume?.base, !base.isEmpty,
-              let main = try? MarkdownDocument(data: Data(contentsOf: ResumeVersions.main(for: fileURL, base: base))).text else { return nil }
+              let main = try? EditableTextDocument(data: Data(contentsOf: ResumeVersions.main(for: fileURL, base: base))).text else { return nil }
         return ResumeVersions.compare(main, markdown)
     }
 
@@ -1651,43 +1643,13 @@ final class DocumentSession: NSObject, ObservableObject {
 
     // MARK: 打开其他文稿
 
-    func toggleQuickOpen() {
-        if quickOpenVisible { closeQuickOpen(); return }
-        guard FolderBrowser.shared.root(for: fileURL) != nil else {
-            flash("请先保存文稿，或在「文件」菜单打开一个文件夹")
-            return
-        }
-        quickOpenVisible = true
-    }
+    func toggleQuickOpen() { shell.toggleQuickOpen(for: fileURL) }
+    func closeQuickOpen() { shell.quickOpenVisible = false }
 
-    func closeQuickOpen() {
-        quickOpenVisible = false
-        webView.window?.makeFirstResponder(sourceVisible ? editor : webView)
-    }
-
-    /// 在当前窗口旁以标签页打开，已经打开的直接切过去
-    static func open(_ url: URL, line: Int? = nil, beside window: NSWindow?) {
-        let target = url.resolvingSymlinksInPath().standardizedFileURL
-        if let line { pendingLines[target] = line }
-        NSDocumentController.shared.openDocument(withContentsOf: openable(url), display: true) { document, already, error in
-            if let error {
-                pendingLines[target] = nil
-                if let window { NSAlert(error: error).beginSheetModal(for: window) } else { NSAlert(error: error).runModal() }
-                return
-            }
-            guard let opened = document?.windowControllers.first?.window else { return }
-            if !already, let window, opened !== window, window.tabGroup?.windows.contains(opened) != true {
-                window.addTabbedWindow(opened, ordered: .above)
-            }
-            opened.makeKeyAndOrderFront(nil)
-            sessions.allObjects.first { $0.fileURL?.resolvingSymlinksInPath().standardizedFileURL == target }?.jumpIfNeeded()
-        }
-    }
-
-    /// 系统不能直接打开符号链接（如 CLAUDE.md 指向 AGENTS.md），换成它指向的文件
-    static func openable(_ url: URL) -> URL {
-        guard (try? url.resourceValues(forKeys: [.isSymbolicLinkKey]))?.isSymbolicLink == true else { return url }
-        return url.resolvingSymlinksInPath().standardizedFileURL
+    /// 打开后跳到指定行，由 Workspace.open 登记
+    static func jump(to line: Int?, in target: URL) { pendingLines[target] = line }
+    static func opened(_ target: URL) {
+        sessions.allObjects.first { $0.fileURL?.resolvingSymlinksInPath().standardizedFileURL == target }?.jumpIfNeeded()
     }
 
     private static func escapeHTML(_ s: String) -> String {
@@ -1698,7 +1660,7 @@ final class DocumentSession: NSObject, ObservableObject {
 
 // MARK: - WebKit 代理
 
-extension DocumentSession: WKNavigationDelegate, WKUIDelegate {
+extension MarkdownSession: WKNavigationDelegate, WKUIDelegate {
     func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
                  decisionHandler: @escaping @MainActor (WKNavigationActionPolicy) -> Void) {
         guard let url = action.request.url else { decisionHandler(.cancel); return }
@@ -1776,7 +1738,7 @@ extension DocumentSession: WKNavigationDelegate, WKUIDelegate {
 
 /// 避免 WKUserContentController 强引用会话造成循环引用
 private final class ScriptMessageProxy: NSObject, WKScriptMessageHandler {
-    weak var target: DocumentSession?
+    weak var target: MarkdownSession?
 
     func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
         let body = message.body

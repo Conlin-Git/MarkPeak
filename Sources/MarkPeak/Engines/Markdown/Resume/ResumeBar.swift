@@ -3,7 +3,7 @@ import SwiftUI
 
 extension ResumeTemplate {
     @MainActor func create() {
-        MarkdownDocument.useTemplate(text)
+        EditableTextDocument.useTemplate(text)
         NSApp.activate()
         NSDocumentController.shared.newDocument(nil)
     }
@@ -11,7 +11,7 @@ extension ResumeTemplate {
 
 /// 简历文稿顶部的设置栏。所有设置写在文稿的文首信息里，换电脑或用其他工具打开也在
 struct ResumeBar: View {
-    @ObservedObject var session: DocumentSession
+    @ObservedObject var session: MarkdownSession
     @ObservedObject private var settings = ReadingSettings.shared // 换主题后重新取色
     @State private var showsPhoto = false
     @State private var versions: [ResumeVersions.Version] = []
@@ -54,7 +54,7 @@ struct ResumeBar: View {
             Menu(state.base.isEmpty ? "主简历" : state.job.isEmpty ? "岗位版本" : state.job) {
                 ForEach(versions) { version in
                     Toggle(version.title, isOn: Binding(get: { version.url.lastPathComponent == session.fileURL?.lastPathComponent },
-                                                       set: { _ in DocumentSession.open(version.url, beside: session.webView.window) }))
+                                                       set: { _ in Workspace.open(version.url, beside: session.webView.window) }))
                 }
                 Divider()
                 ResumeVersionCommands(session: session)
@@ -93,7 +93,7 @@ struct ResumeBar: View {
 }
 
 private struct ResumeVersionCommands: View {
-    @ObservedObject var session: DocumentSession
+    @ObservedObject var session: MarkdownSession
     var body: some View {
         Button("为岗位另存一份…") { session.createVersion() }.disabled(session.resume == nil)
         Button("与主简历对比…") { session.resumeSheet = .compare }.disabled(session.resume?.base.isEmpty != false)
@@ -102,14 +102,14 @@ private struct ResumeVersionCommands: View {
 
 /// 形象照：相框固定占位，缩放、旋转和取景都在框里进行，正文只避让相框
 struct PhotoOptions: View {
-    @ObservedObject var session: DocumentSession
+    @ObservedObject var session: MarkdownSession
     @State private var width: Double
     @State private var crop: PictureCrop.Photo
     @State private var left: Bool
     @State private var editing = false
     let close: () -> Void
 
-    init(session: DocumentSession, state: ResumeState, close: @escaping () -> Void) {
+    init(session: MarkdownSession, state: ResumeState, close: @escaping () -> Void) {
         self.session = session
         self.close = close
         _width = State(initialValue: state.photoWidth)
@@ -146,7 +146,7 @@ struct PhotoOptions: View {
                 Spacer()
                 Button("移除") {
                     close()
-                    session.setResume([("photo", nil), ("photo-width", nil), ("photo-shape", nil), ("photo-side", nil)] + DocumentSession.photoCropKeys)
+                    session.setResume([("photo", nil), ("photo-width", nil), ("photo-shape", nil), ("photo-side", nil)] + MarkdownSession.photoCropKeys)
                 }
             }
         }
@@ -179,7 +179,7 @@ struct PhotoOptions: View {
 
 /// 「简历」菜单
 struct ResumeCommands: View {
-    let session: DocumentSession?
+    let session: MarkdownSession?
 
     var body: some View {
         ForEach(ResumeTemplate.allCases) { template in
@@ -191,7 +191,7 @@ struct ResumeCommands: View {
 }
 
 private struct ResumeDocumentCommands: View {
-    @ObservedObject var session: DocumentSession
+    @ObservedObject var session: MarkdownSession
 
     var body: some View {
         Toggle("用简历样式排版", isOn: Binding(get: { session.resume != nil }, set: { _ in session.toggleResume() }))
