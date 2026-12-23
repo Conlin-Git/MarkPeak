@@ -491,6 +491,25 @@ final class ImageTests: XCTestCase {
         edit.turnRight()
         XCTAssertEqual(edit.output(source), CGSize(width: 100, height: 200))
     }
+
+    /// 压缩包和邮件里点开图片时，窗口的文稿仍是压缩包，不能被换成临时文件
+    @MainActor func testOpeningAPictureNeverRetitlesTheWindow() async throws {
+        let first = file("a.png"), second = file("b.png")
+        for url in [first, second] { _ = F.write([F.quadrants(8, 8)], "public.png", to: url) }
+        let document = NSDocument()
+        document.fileURL = file("外层.zip")
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 200, height: 200), styleMask: [.titled], backing: .buffered, defer: true)
+        window.isReleasedWhenClosed = false
+        document.addWindowController(NSWindowController(window: window))
+        let session = ImageSession(url: first)
+        session.shell.window = window
+        try await Task.sleep(for: .milliseconds(300))
+        XCTAssertEqual(document.fileURL?.lastPathComponent, "外层.zip")
+        // 切图时才跟着变
+        session.show(second)
+        try await Task.sleep(for: .milliseconds(400))
+        XCTAssertEqual(document.fileURL?.lastPathComponent, "b.png")
+    }
 }
 
 private extension Data {

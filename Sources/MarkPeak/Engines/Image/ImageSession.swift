@@ -102,6 +102,8 @@ final class ImageSession: SavableSession {
     func show(_ target: URL, page: Int? = nil) {
         url = target
         load(page: page)
+        // 只有切图时才改窗口的文稿。刚打开时本来就一致，而嵌在压缩包里时窗口属于别的文件
+        rename()
     }
 
     private func load(page: Int? = nil) {
@@ -113,7 +115,6 @@ final class ImageSession: SavableSession {
         raster = nil
         stopPlaying()
         let ready = page == nil ? decode(target, .userInitiated) : Task.detached(priority: .userInitiated) { [hdr] in ImageDecoder.load(target, page: page, hdr: hdr) }
-        rename()
         work = Task { [weak self] in
             if target.pathExtension.lowercased() == "svg" { await self?.showVector(target); return }
             let loaded = await ready.value
@@ -238,7 +239,7 @@ final class ImageSession: SavableSession {
         guard !isEmbedded else { return }
         naming = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(120))
-            guard let self, !Task.isCancelled, let document = shell.window?.windowController?.document as? NSDocument, !Self.same(url, document.fileURL) else { return }
+            guard let self, !Task.isCancelled, !isEmbedded, let document = shell.window?.windowController?.document as? NSDocument, !Self.same(url, document.fileURL) else { return }
             named = url
             document.fileURL = url
             document.fileModificationDate = try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
