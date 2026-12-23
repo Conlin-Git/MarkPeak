@@ -222,10 +222,17 @@ enum ArchiveReader {
         if !left.isEmpty, let problem = result.problem { report.failures.append(problem) }
         if report.written == 0, folders.isEmpty, links.isEmpty, copies.isEmpty { throw report.failures.first.map(ArchiveError.unreadable) ?? .missing }
 
-        // 硬链接：复制已经解出来的那份
+        // 硬链接：复制已经解出来的那份。磁盘支持克隆时不占空间，不支持的（如 U 盘）每份都要实际写一遍，算进总量
         let byPath = Dictionary(written.map { (entries[$0.key].path, $0.value) }, uniquingKeysWith: { $1 })
+        let clones = (try? folder.resourceValues(forKeys: [.volumeSupportsFileCloningKey]).volumeSupportsFileCloning) == true
         for (target, source) in copies {
-            if let from = byPath[source], (try? manager.copyItem(at: from, to: target)) != nil { report.written += 1 } else { report.links += 1 }
+            try Task.checkCancellation()
+            guard let from = byPath[source] else { report.links += 1; continue }
+            let size = clones ? 0 : fileSize(from) ?? 0
+            guard size <= limit - report.bytes else { throw ArchiveError.tooLarge(limit) }
+            guard (try? manager.copyItem(at: from, to: target)) != nil else { report.links += 1; continue }
+            report.written += 1
+            report.bytes += size
         }
         for (target, destination) in links where symlink(destination, target.path) != 0 { report.links += 1 }
         // 全部建好后再看每个链接实际通向哪里，绕几层都算得准

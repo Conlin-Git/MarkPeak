@@ -47,10 +47,17 @@ final class ArchiveNode: NSObject, @unchecked Sendable {
         if children.isEmpty {
             (size, packed, count) = (entry?.size ?? 0, entry?.packed, isFolder ? 0 : 1)
         } else {
-            size = children.reduce(0) { $0 + $1.size }
-            packed = children.reduce(Int64?.some(0)) { sum, child in child.isFolder && child.count == 0 ? sum : sum.flatMap { value in child.packed.map { value + $0 } } }
+            size = Self.total(children)
+            packed = children.reduce(Int64?.some(0)) { sum, child in child.isFolder && child.count == 0 ? sum : sum.flatMap { value in child.packed.map { Self.add(value, $0) } } }
             count = children.reduce(0) { $0 + $1.count }
         }
+    }
+
+    /// 大小是压缩包自己写的，可以大得离谱，加到头就停住
+    static func total(_ nodes: [ArchiveNode]) -> Int64 { nodes.reduce(0) { add($0, $1.size) } }
+    private static func add(_ first: Int64, _ second: Int64) -> Int64 {
+        let (sum, overflow) = first.addingReportingOverflow(second)
+        return overflow ? .max : sum
     }
 
     func forEach(_ visit: (ArchiveNode) -> Void) {

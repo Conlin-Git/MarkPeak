@@ -85,7 +85,7 @@ private struct ArchivePreview: View {
             note {
                 Image(systemName: nodes.count > 1 ? "square.stack" : "folder").font(.system(size: 34, weight: .light)).foregroundStyle(.secondary)
                 title(nodes.count > 1 ? "已选中 \(nodes.count) 项" : nodes[0].name)
-                Text("\(nodes.reduce(0) { $0 + $1.count }.formatted()) 个文件，共 \(nodes.reduce(Int64(0)) { $0 + $1.size }.formatted(.byteCount(style: .file)))").foregroundStyle(.secondary)
+                Text("\(nodes.reduce(0) { $0 + $1.count }.formatted()) 个文件，共 \(ArchiveNode.total(nodes).formatted(.byteCount(style: .file)))").foregroundStyle(.secondary)
             }
         }
     }
