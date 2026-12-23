@@ -1,0 +1,449 @@
+/* 表格页：把文件内容交给适配层显示，处理查找、筛选、复制、编辑和导出 */
+window.Sheet = (() => {
+  const post = (type, info = {}) => window.webkit?.messageHandlers?.office?.postMessage({ type, ...info });
+  const NUMBER = /^[-+]?[¥$€£]?\s?(\d{1,3}(,\d{3})+|\d+)?(\.\d+)?%?$/;
+  const SPARE = { rows: 30, cols: 3 }; // 可编辑时留出的空行空列
+  const NUMERIC = { align: 'right', number: true };
+  const key = (r, c) => `${r},${c}`;
+  let grid, sheets = [], book = null, current = 0, readonly = true, undoStack = [], redoStack = [], panel = null, restoring = false;
+  let search = { query: '', hits: [], index: -1 };
+
+  // ---- 数据源 ----
+
+  /** 文本表格：每行是一段用 \x1f 分隔的文字，显示到时才拆开 */
+  class TextSource {
+    constructor({ rows, columns }) {
+      this.lines = rows; this.cache = new Map(); this.widths = []; this.usedCols = columns; this.merges = []; this.freeze = [rows.length > 1 ? 1 : 0, 0];
+    }
+    get usedRows() { return this.lines.length; }
+    get rowCount() { return Math.max(1, this.usedRows + (readonly ? 0 : SPARE.rows)); }
+    get colCount() { return Math.max(1, this.usedCols + (readonly ? 0 : SPARE.cols)); }
+    cells(r) {
+      let cells = this.cache.get(r);
+      if (!cells) {
+        if (this.cache.size > 5000) this.cache.clear();
+        this.cache.set(r, cells = (this.lines[r] ?? '').split('\x1f'));
+      }
+      return cells;
+    }
+    text(r, c) { return this.cells(r)[c] ?? ''; }
+    input(r, c) { return this.text(r, c); }
+    style(r, c) { return NUMBER.test(this.text(r, c)) && this.text(r, c) !== '' ? NUMERIC : undefined; }
+    rowHeight() { return undefined; }
+    colWidth(c) {
+      return this.widths[c] ??= (() => {
+        // 量前面一百行，再在全表里均匀取一百行：编号、金额往往越往后越长
+        const count = this.lines.length, step = Math.max(1, Math.floor(count / 100)), sample = new Set([count - 1]);
+        for (let r = 0; r < Math.min(count, 100); r++) sample.add(r);
+        for (let r = 0; r < count; r += step) sample.add(r);
+        let wide = 48;
+        for (const r of sample) wide = Math.max(wide, measure(this.text(r, c).split('\n')[0].slice(0, 60)) + 24);
+        return c >= this.usedCols ? 90 : Math.min(320, Math.ceil(wide));
+      })();
+    }
+    set(r, c, text) {
+      while (this.lines.length <= r) this.lines.push('');
+      const cells = this.cells(r);
+      while (cells.length <= c) cells.push('');
+      cells[c] = text;
+      this.lines[r] = cells.join('\x1f');
+      this.usedCols = Math.max(this.usedCols, cells.length);
+    }
+  }
+
+  const ruler = document.createElement('canvas').getContext('2d');
+  ruler.font = '13px -apple-system, "PingFang SC", sans-serif';
+  const measure = (text) => ruler.measureText(text).width;
+
+  class BookSource {
+    constructor(sheet, book) {
+      Object.assign(this, { sheet, book, merges: sheet.merges, freeze: sheet.freeze, looks: new Map() });
+      this.usedRows = 0; this.usedCols = 0;
+      const { data } = sheet;
+      data.forEach((row, r) => row?.forEach((cell, c) => { const look = book.styles[cell?.xf]; if (cell && (cell.t !== 'z' || look?.fill || Object.keys(look?.border ?? {}).length)) { this.usedRows = Math.max(this.usedRows, r + 1); this.usedCols = Math.max(this.usedCols, c + 1); } }));
+      for (const { e } of sheet.merges) { this.usedRows = Math.max(this.usedRows, e.r + 1); this.usedCols = Math.max(this.usedCols, e.c + 1); }
+    }
+    get rowCount() { return Math.min(1048576, Math.max(1, this.usedRows + (readonly ? 0 : SPARE.rows))); }
+    get colCount() { return Math.min(16384, Math.max(1, this.usedCols + (readonly ? 0 : SPARE.cols))); }
+    cell(r, c) { return this.sheet.data[r]?.[c]; }
+    text(r, c) { return Workbook.display(this.cell(r, c)); }
+    input(r, c) { return Workbook.editable(this.cell(r, c), this.book.date1904); }
+    style(r, c) {
+      const cell = this.cell(r, c);
+      if (!cell) return undefined;
+      const id = `${cell.xf}${cell.t}`;
+      let look = this.looks.get(id);
+      if (!look) {
+        const base = this.book.styles[cell.xf ?? 0] ?? {};
+        look = { ...base, valign: base.valign ?? 'bottom', number: cell.t === 'n', align: base.align && base.align !== 'general' ? base.align : cell.t === 'n' ? 'right' : cell.t === 'b' || cell.t === 'e' ? 'center' : 'left' };
+        this.looks.set(id, look);
+      }
+      return look;
+    }
+    rowHeight(r) { const row = this.sheet.rows[r]; return row?.hidden ? 0 : row?.height ? Math.max(12, row.height) : undefined; }
+    colWidth(c) { const col = this.sheet.cols[c]; return col?.hidden ? 0 : col?.width ? Math.min(800, Math.max(8, col.width)) : 88; }
+    set(r, c, cell) {
+      (this.sheet.data[r] ??= [])[c] = cell;
+      if (cell && cell.t !== 'z') { this.usedRows = Math.max(this.usedRows, r + 1); this.usedCols = Math.max(this.usedCols, c + 1); }
+    }
+  }
+
+  const source = () => sheets[current]?.source;
+
+  // ---- 载入与状态 ----
+
+  /** options：{ kind: 'text' | 'book', url, editable, columns, state } */
+  async function load(options) {
+    grid ??= new SpreadsheetAdapter(document.getElementById('grid'), {
+      select: report, scroll: remember, edit, filter: openFilter, blocked: () => post('blocked'),
+      menu: (x, y) => post('menu', { x, y }), editing: (on) => post('editing', { on }), typing: (on) => post('typing', { on }),
+    });
+    paintTheme();
+    const response = await fetch(options.url);
+    if (!response.ok) throw new Error('unreadable');
+    undoStack = []; redoStack = []; search = { query: '', hits: [], index: -1 };
+    if (options.kind === 'text') {
+      const text = await response.text();
+      book = null; readonly = !options.editable;
+      sheets = [{ name: '', source: new TextSource({ rows: options.rows ? text.split('\x1e') : [], columns: options.columns }) }];
+    } else {
+      book = await Workbook.open(new Uint8Array(await response.arrayBuffer()));
+      readonly = !options.editable || !book.base || !!book.reasons.length;
+      sheets = book.sheets.map((sheet) => ({ name: sheet.name, sheet, source: new BookSource(sheet, book) }));
+    }
+    if (!sheets.length) throw new Error('empty');
+    const { state } = options;
+    restoring = true;
+    show(Math.min(state?.sheet ?? 0, sheets.length - 1), state);
+    restoring = false;
+    report();
+    grid.focus();
+    return { sheets: sheets.map(({ name }) => name), reasons: book?.reasons ?? [], note: book?.note ?? '', readonly };
+  }
+
+  function show(index, state) {
+    closeFilter();
+    if (sheets[current] && grid.data && !restoring) sheets[current].view = capture();
+    current = index;
+    const sheet = sheets[index], saved = state ?? sheet.view;
+    grid.load(sheet.source, { readonly, freeze: saved?.freeze });
+    if (saved?.filter) { grid.filtering = { row: saved.filter.row, columns: new Map(saved.filter.columns.map(([c, values]) => [c, new Set(values)])) }; applyFilter(); }
+    if (saved) {
+      const { rows, cols } = grid, [r, c, r2, c2] = saved.selection;
+      grid.select(Math.min(r, rows.count - 1), Math.min(c, cols.count - 1), Math.min(r2, rows.count - 1), Math.min(c2, cols.count - 1), false);
+      grid.scrollTo(saved.x, saved.y);
+    }
+    grid.marks = marks();
+    grid.paint();
+    remember();
+  }
+
+  const capture = () => {
+    const { r, c, top, left, bottom, right } = grid.selection;
+    return { sheet: current, ...grid.scroll, selection: [r, c, r === bottom ? top : bottom, c === right ? left : right], freeze: [...grid.data.freeze], filter: grid.filtering && { row: grid.filtering.row, columns: [...grid.filtering.columns].map(([col, values]) => [col, [...values]]) } };
+  };
+  function remember() { if (!restoring && grid?.data) post('state', { state: JSON.stringify(capture()), frozen: grid.data.freeze.some(Boolean), filtering: !!grid.filtering, sheet: current }); }
+
+  function report() {
+    if (restoring || !grid?.data) return;
+    const { r, c, top, left, bottom, right } = grid.selection, data = source(), row = grid.rowOf(r);
+    const cell = data.cell?.(row, c);
+    const name = (y, x) => XLSX.utils.encode_cell({ r: grid.rowOf(y), c: x });
+    post('select', { range: top === bottom && left === right || grid.mergeAt(r, c) && !(bottom > r + 200) && top === r && left === c && grid.mergeAt(r, c).e.r === bottom && grid.mergeAt(r, c).e.c === right ? name(r, c) : `${name(top, left)}:${name(bottom, right)}`, content: (cell?.f ? '=' + cell.f : data.input(row, c)).slice(0, 500), area: [grid.rowOf(top), left, grid.rowOf(bottom), right], rows: data.usedRows, columns: data.usedCols, shown: grid.view ? grid.view.length - filterHead() : -1 });
+    remember();
+  }
+
+  // ---- 外观 ----
+
+  let palette = null;
+  function theme(colors) { palette = colors; paintTheme(); }
+  function paintTheme() {
+    if (!palette) return;
+    for (const [name, value] of Object.entries(palette)) if (name !== 'dark') document.documentElement.style.setProperty(`--${name}`, value);
+    const mix = (color, alpha) => color + Math.round(alpha * 255).toString(16).padStart(2, '0');
+    grid?.theme({ ...palette, edge: mix(palette.dim, 0.45), headOn: mix(palette.accent, 0.14), mark: palette.dark ? '#ffd60a55' : '#ffd60a80' });
+  }
+
+  // ---- 冻结 ----
+
+  function freeze(on) {
+    const own = source().freeze;
+    grid.setFreeze(on ? (own.some(Boolean) ? own : [1, 0]) : [0, 0]);
+    remember();
+  }
+
+  // ---- 筛选 ----
+
+  const filterHead = () => (grid.filtering ? grid.filtering.row + 1 : 0);
+
+  function filter(on) {
+    closeFilter();
+    grid.filtering = on ? { row: Math.max(0, grid.data.freeze[0] - 1), columns: new Map() } : null;
+    if (grid.view) grid.setRows(null); else grid.paint();
+    report();
+  }
+
+  function applyFilter() {
+    const { row, columns } = grid.filtering, data = source();
+    if (!columns.size) { if (grid.view) grid.setRows(null); return; }
+    const view = Array.from({ length: row + 1 }, (_, i) => i);
+    for (let r = row + 1; r < data.usedRows; r++) if ([...columns].every(([c, values]) => values.has(data.text(r, c)))) view.push(r);
+    grid.setRows(view);
+  }
+
+  function closeFilter() { panel?.remove(); panel = null; }
+
+  /** 列出这一列的不同内容，勾选要显示的 */
+  function openFilter(c, { left, top }) {
+    closeFilter();
+    const data = source(), { row, columns } = grid.filtering, counts = new Map();
+    // 其他列的筛选先生效，与 Excel 一致
+    const others = [...columns].filter(([col]) => col !== c);
+    for (let r = row + 1; r < data.usedRows; r++) if (others.every(([col, values]) => values.has(data.text(r, col)))) { const text = data.text(r, c); counts.set(text, (counts.get(text) ?? 0) + 1); }
+    const values = [...counts.keys()].sort((a, b) => a.localeCompare(b, 'zh-CN', { numeric: true }));
+    const chosen = new Set(columns.get(c) ?? values);
+    panel = document.createElement('div');
+    panel.className = 'filter-panel';
+    panel.innerHTML = '<input type="search" placeholder="搜索这一列"><ul></ul><footer><button class="reset">清除筛选</button><button class="main">应用</button></footer>';
+    const [box, list] = [panel.querySelector('input'), panel.querySelector('ul')];
+    const matching = () => { const query = box.value.trim().toLowerCase(); return query ? values.filter((value) => value.toLowerCase().includes(query)) : values; };
+    const draw = () => {
+      const found = matching(), item = (text, on, count, change) => {
+        const line = document.createElement('li'), label = document.createElement('label'), check = document.createElement('input'), name = document.createElement('span'), total = document.createElement('small');
+        check.type = 'checkbox'; check.checked = on; check.onchange = () => { change(check.checked); draw(); };
+        name.textContent = text; total.textContent = count; label.append(check, name, total); line.append(label);
+        return line;
+      };
+      const rows = [item(box.value.trim() ? '全选搜索结果' : '全选', found.length > 0 && found.every((value) => chosen.has(value)), '', (on) => found.forEach((value) => (on ? chosen.add(value) : chosen.delete(value))))];
+      for (const value of found.slice(0, 300)) rows.push(item(value === '' ? '（空白）' : value, chosen.has(value), counts.get(value), (on) => (on ? chosen.add(value) : chosen.delete(value))));
+      if (found.length > 300) { const more = document.createElement('li'); more.innerHTML = `<small>还有 ${found.length - 300} 项，输入文字缩小范围</small>`; rows.push(more); }
+      list.replaceChildren(...rows);
+    };
+    const apply = () => {
+      // 搜索时只保留搜到的
+      const kept = values.filter((value) => chosen.has(value) && (!box.value.trim() || matching().includes(value)));
+      if (kept.length === values.length) columns.delete(c); else columns.set(c, new Set(kept));
+      closeFilter(); applyFilter(); grid.paint(); grid.focus(); report();
+    };
+    box.oninput = () => { if (box.value.trim() && !columns.has(c)) matching().forEach((value) => chosen.add(value)); draw(); };
+    panel.onkeydown = (event) => { event.stopPropagation(); if (event.key === 'Escape') { closeFilter(); grid.focus(); } else if (event.key === 'Enter' && !event.isComposing) apply(); };
+    panel.querySelector('.main').onclick = apply;
+    panel.querySelector('.reset').onclick = () => { columns.delete(c); closeFilter(); applyFilter(); grid.paint(); grid.focus(); report(); };
+    draw();
+    document.body.append(panel);
+    panel.style.left = `${Math.max(6, Math.min(left, innerWidth - 240))}px`;
+    panel.style.top = `${Math.max(6, Math.min(top + 14, innerHeight - panel.offsetHeight - 8))}px`;
+    box.focus();
+  }
+  addEventListener('mousedown', (event) => { if (panel && !panel.contains(event.target)) closeFilter(); }, true);
+
+  // ---- 查找 ----
+
+  const LIMIT = 5000;
+  function marks() { return search.query ? new Set(search.hits.filter((hit) => hit.sheet === current).map((hit) => key(hit.r, hit.c))) : null; }
+
+  /** 在所有工作表里找，从当前位置往后跳到第一处 */
+  function find(query, keep = false) {
+    const wanted = query.toLowerCase(), hits = [];
+    if (wanted) for (let step = 0; step < sheets.length && hits.length < LIMIT; step++) {
+      const { source: data } = sheets[step];
+      const rows = step === current && grid.view ? grid.view : null, count = rows ? rows.length : data.usedRows;
+      for (let i = 0; i < count && hits.length < LIMIT; i++) {
+        const r = rows ? rows[i] : i;
+        if (data.lines && !data.lines[r]?.toLowerCase().includes(wanted)) continue;
+        for (let c = 0; c < data.usedCols; c++) if (data.text(r, c).toLowerCase().includes(wanted)) hits.push({ sheet: step, r, c });
+      }
+    }
+    const { r, c } = grid.selection, at = grid.rowOf(r);
+    let index = hits.findIndex((hit) => hit.sheet > current || hit.sheet === current && (hit.r > at || hit.r === at && hit.c >= c));
+    if (index < 0 && hits.length) index = 0;
+    search = { query, hits, index };
+    grid.marks = marks();
+    if (index >= 0 && !keep) reveal(); else grid.paint();
+    return status();
+  }
+  function step(by) {
+    const { hits } = search;
+    if (hits.length) { search.index = (search.index + by + hits.length) % hits.length; reveal(); }
+    return status();
+  }
+  function reveal() {
+    const hit = search.hits[search.index];
+    if (hit.sheet !== current) show(hit.sheet);
+    const r = grid.view ? grid.view.indexOf(hit.r) : hit.r;
+    if (r >= 0) grid.select(r, hit.c);
+  }
+  const status = () => ({ index: search.index + 1, count: search.hits.length, limited: search.hits.length >= LIMIT });
+
+  // ---- 编辑 ----
+
+  function edit(edits) {
+    if (readonly) return;
+    const sheet = sheets[current], data = sheet.source, size = [data.rowCount, data.colCount];
+    if (book) {
+      if (edits.some(([r, c]) => sheet.sheet.locked.some(({ s, e }) => s.r <= r && r <= e.r && s.c <= c && c <= e.c))) { post('flash', { text: '「表格」的标题行要在 Excel 里修改' }); return; }
+      const changes = edits.map(([r, c, text]) => {
+        const before = data.cell(r, c);
+        return { r, c, before, after: Workbook.parse(text, before?.xf === undefined ? likeAbove(data, r, c) ?? before : before, book.date1904) };
+      });
+      undoStack.push({ sheet: current, changes }); redoStack = [];
+      put(current, changes, 'after');
+    } else {
+      for (const [r, c, text] of edits) data.set(r, c, text);
+      post('edit', { edits });
+    }
+    if (size[0] !== data.rowCount || size[1] !== data.colCount) grid.build();
+    grid.refresh(); report();
+  }
+
+  /** 在表格下方续写时，沿用上面两行共同的格式，日期和金额才不会变成普通文字 */
+  function likeAbove(data, r, c) {
+    const above = data.cell(r - 1, c), next = data.cell(r - 2, c);
+    return above?.xf !== undefined && above.xf === next?.xf ? { xf: above.xf, z: above.z } : undefined;
+  }
+
+  function put(index, changes, side) {
+    const { sheet, source: data } = sheets[index];
+    for (const change of changes) {
+      const { r, c } = change, cell = change[side], id = `${index},${r},${c}`;
+      if (!book.original.has(id)) book.original.set(id, data.cell(r, c));
+      data.set(r, c, cell);
+      const row = sheet.edits.get(r) ?? new Map();
+      if (book.original.get(id) === cell) { row.delete(c); book.original.delete(id); } else row.set(c, cell ?? { t: 'z', gone: true });
+      if (row.size) sheet.edits.set(r, row); else sheet.edits.delete(r);
+    }
+    dirty();
+  }
+  const dirty = () => post('dirty', { dirty: book.sheets.some((sheet) => sheet.edits.size), undo: undoStack.length > 0, redo: redoStack.length > 0 });
+
+  function travel(from, to, side) {
+    const step = from.pop();
+    if (!step) return;
+    to.push(step);
+    if (step.sheet !== current) show(step.sheet);
+    put(step.sheet, step.changes, side);
+    const { r, c } = step.changes[0], row = grid.view ? grid.view.indexOf(r) : r;
+    grid.build(); if (row >= 0) grid.select(row, c); grid.refresh();
+  }
+  const undo = () => travel(undoStack, redoStack, 'before'), redo = () => travel(redoStack, undoStack, 'after');
+
+  /** 字节逐个映射成字符传给原生端，比 Base64 小三分之一 */
+  const latin = (bytes) => { const parts = []; for (let i = 0; i < bytes.length; i += 32768) parts.push(String.fromCharCode.apply(null, bytes.subarray(i, i + 32768))); return parts.join(''); };
+  let saving = null;
+  async function save() {
+    grid.commit();
+    const taken = book.sheets.map((sheet) => new Map([...sheet.edits].map(([r, row]) => [r, new Map(row)])));
+    const bytes = await Workbook.save(book);
+    saving = { taken, bytes };
+    return latin(bytes);
+  }
+  /** 写盘成功后，以新文件为准；保存期间的新改动继续保留 */
+  function saved() {
+    book.base = saving.bytes;
+    book.sheets.forEach((sheet, index) => {
+      for (const [r, row] of saving.taken[index]) for (const [c, cell] of row) {
+        const id = `${sheets.findIndex((s) => s.sheet === sheet)},${r},${c}`, now = sheet.edits.get(r);
+        if (now?.get(c) === cell) { now.delete(c); if (!now.size) sheet.edits.delete(r); book.original.delete(id); } else book.original.set(id, cell);
+      }
+    });
+    saving = null;
+    dirty();
+  }
+
+  /** 文本表格由原生端改动后（撤销、增删行列、外部修改）替换其中几行 */
+  function patch({ from, count, rows, columns, select }) {
+    const data = source(), size = [data.rowCount, data.colCount];
+    grid.cancel();
+    data.lines = [...data.lines.slice(0, from), ...rows, ...data.lines.slice(from + count)];
+    if (columns !== data.usedCols) data.widths = [];
+    data.usedCols = columns; data.cache.clear();
+    if (grid.filtering?.columns.size) applyFilter(); else if (size[0] !== data.rowCount || size[1] !== data.colCount) grid.build();
+    if (select) grid.select(...select); else if (!grid.view && from < data.usedRows) grid.reveal(Math.min(from, data.usedRows - 1), grid.selection.c);
+    grid.refresh();
+    if (search.query) find(search.query, true);
+    report();
+  }
+
+  // ---- 复制、粘贴与导出 ----
+
+  /** 选中区域里有内容的部分，按界面上的行 */
+  function picked() {
+    const { top, left, bottom, right } = grid.selection, data = source(), rows = [];
+    const lastRow = Math.min(bottom, grid.view ? grid.view.length - 1 : data.usedRows - 1), lastCol = Math.min(right, data.usedCols - 1);
+    for (let r = top; r <= lastRow; r++) { const row = []; for (let c = left; c <= lastCol; c++) row.push(data.text(grid.rowOf(r), c)); rows.push(row); }
+    return rows;
+  }
+  const quoted = (text, separator) => (/["\r\n]/.test(text) || text.includes(separator) ? `"${text.replace(/"/g, '""')}"` : text);
+  const copyText = () => picked().map((row) => row.map((text) => quoted(text, '\t')).join('\t')).join('\n');
+
+  function copyMarkdown() {
+    const rows = picked();
+    if (!rows.length || !rows[0].length) return '';
+    const line = (row) => `| ${row.map((text) => text.trim().replace(/\\/g, '\\\\').replace(/\|/g, '\\|').replace(/\s*\r?\n\s*/g, '<br>')).join(' | ')} |`;
+    return [line(rows[0]), `| ${rows[0].map((_, c) => (rows.length > 1 && rows.slice(1).every((row) => NUMBER.test(row[c])) && rows.slice(1).some((row) => row[c]) ? '---:' : '---')).join(' | ')} |`, ...rows.slice(1).map(line)].join('\n') + '\n';
+  }
+
+  /** 剪贴板里的表格：制表符分列，带引号的格子可以有换行 */
+  function parseText(text) {
+    const rows = [[]];
+    let i = 0;
+    text = text.replace(/\r\n?/g, '\n').replace(/\n$/, '');
+    while (i <= text.length) {
+      let value = '', end;
+      const close = text[i] === '"' ? /"(?:[^"]|"")*"(?=\t|\n|$)/y : null;
+      if (close) close.lastIndex = i;
+      const found = close?.exec(text);
+      if (found) { value = found[0].slice(1, -1).replace(/""/g, '"'); end = i + found[0].length; } else { end = i; while (end < text.length && text[end] !== '\t' && text[end] !== '\n') end++; value = text.slice(i, end); }
+      rows.at(-1).push(value);
+      if (text[end] === '\n') rows.push([]);
+      i = end + 1;
+    }
+    return rows;
+  }
+
+  function paste(text) {
+    if (readonly) { post('blocked'); return; }
+    const rows = parseText(text), { top, left, bottom, right } = grid.selection, edits = [];
+    const fill = rows.length === 1 && rows[0].length === 1;
+    if (fill) for (let r = top; r <= bottom; r++) for (let c = left; c <= right; c++) edits.push([grid.rowOf(r), c, rows[0][0]]);
+    else rows.forEach((row, i) => { if (!grid.view || top + i < grid.view.length) row.forEach((value, k) => edits.push([grid.rowOf(top + i), left + k, value])); });
+    if (book && edits.some(([r, c]) => r >= 1048576 || c >= 16384)) { post('flash', { text: '超出了工作表的范围' }); return; }
+    edit(edits);
+    if (!fill) grid.select(top, left, Math.min(top + rows.length - 1, grid.rows.count - 1), Math.min(left + Math.max(...rows.map((row) => row.length)) - 1, grid.cols.count - 1), false);
+  }
+
+  addEventListener('copy', (event) => { if (grid?.editing || panel) return; event.preventDefault(); event.clipboardData.setData('text/plain', copyText()); });
+  addEventListener('cut', (event) => { if (grid?.editing || panel) return; event.preventDefault(); event.clipboardData.setData('text/plain', copyText()); if (readonly) post('blocked'); else grid.clear(); });
+  addEventListener('paste', (event) => { if (grid?.editing || panel) return; event.preventDefault(); paste(event.clipboardData.getData('text/plain')); });
+  // 没在输入时，撤销针对整张表而不是编辑框
+  addEventListener('keydown', (event) => {
+    // 保存、关闭窗口或退出前写入正在输入的内容
+    if (event.metaKey && grid?.editing && ['s', 'w', 'q'].includes(event.key.toLowerCase())) { grid.commit(); return; }
+    if (!event.metaKey || grid?.editing || panel) return;
+    const letter = event.key.toLowerCase();
+    if (letter === 'z') { event.preventDefault(); post(event.shiftKey ? 'redo' : 'undo'); } else if (letter === 'a') { event.preventDefault(); grid.selectAll(); }
+  }, true);
+
+  const shown = () => { const data = source(); return grid.view ?? Array.from({ length: data.usedRows }, (_, r) => r); };
+  const csv = () => { const data = source(); return shown().map((r) => { const row = []; for (let c = 0; c < data.usedCols; c++) row.push(quoted(data.text(r, c), ',')); return row.join(','); }).join('\r\n') + '\r\n'; };
+
+  /** 导出 PDF 用的内容。单元格拼成长文字传递，几十万格也不慢 */
+  function pages() {
+    const data = source(), rows = shown().filter((r) => data.rowHeight(r) !== 0), columns = [], styles = [], numbers = new Map();
+    for (let c = 0; c < data.usedCols; c++) if (grid.cols.size(c)) columns.push(c);
+    const look = (style) => {
+      if (!style) return '';
+      if (!numbers.has(style)) { numbers.set(style, styles.length); styles.push(style); }
+      return numbers.get(style);
+    };
+    const at = new Map(columns.map((c, i) => [c, i])), line = new Map(rows.map((r, i) => [r, i]));
+    const merges = (grid.view ? [] : data.merges).map(({ s, e }) => [line.get(s.r), at.get(s.c), Math.min(e.r, rows.at(-1)) - s.r + 1, columns.filter((c) => s.c <= c && c <= e.c).length]).filter(([r, c, h, w]) => r !== undefined && c !== undefined && h > 0 && w > 0);
+    const looks = rows.map((r) => columns.map((c) => look(data.style(r, c))).join(',')).join(';');
+    return {
+      looks, widths: columns.map((c) => grid.cols.size(c)), head: Math.min(rows.length - 1, Math.max(1, grid.data.freeze[0])), styles: JSON.stringify(styles), merges,
+      heights: rows.map((r) => data.rowHeight(r) ?? 0), text: rows.map((r) => columns.map((c) => data.text(r, c)).join('\x1f')).join('\x1e'),
+    };
+  }
+
+  return { load, show, theme, freeze, filter, find, step, clearFind: () => { search = { query: '', hits: [], index: -1 }; grid.marks = null; grid.paint(); grid.focus(); }, undo, redo, save, saved, patch, copyMarkdown, copyText, paste, csv, pages, commit: () => grid?.commit(), get grid() { return grid; }, parseText };
+})();

@@ -1,0 +1,24 @@
+:root { --back: #eceae4; --accent: #2a6fc9; }
+html { background: var(--back); }
+body { margin: 0; font: 14px -apple-system, "PingFang SC", sans-serif; }
+#document { width: fit-content; margin: 0 auto; }
+/* 纸面始终是白底黑字，深色外观下也与打印结果一致 */
+#document .docx-wrapper { padding: 24px 24px 4px; background: transparent; color-scheme: light; }
+#document .docx-wrapper > section.docx, .plain { margin: 0 auto 20px; background: #fff; color: #000; border-radius: 2px; box-shadow: 0 1px 2px rgb(0 0 0 / 12%), 0 4px 18px rgb(0 0 0 / 10%); }
+.plain { box-sizing: border-box; width: 794px; min-height: 1000px; margin-top: 24px; padding: 72px 80px; overflow-wrap: anywhere; color-scheme: light; }
+.plain img { max-width: 100%; height: auto; }
+.plain table { border-collapse: collapse; }
+a { color: inherit; }
+::highlight(found) { background: #ffe066; color: #000; }
+::highlight(current) { background: #ff9f0a; color: #000; }
+@media print {
+  html { background: none; }
+  #document .docx-wrapper { display: block; padding: 0; }
+  #document .docx-wrapper > section.docx, .plain { margin: 0; border-radius: 0; box-shadow: none; break-after: page; }
+  #document .docx-wrapper > section.docx:last-child { break-after: auto; }
+  .plain { width: auto; min-height: 0; padding: 0; }
+  /* 原文没有记录分页位置时一节会超过一页，页边距交给打印设置，每页才都有 */
+  .flowing .docx-wrapper > section.docx { width: auto !important; min-height: 0 !important; padding: 0 !important; }
+  .flowing .docx-wrapper > section.docx > :is(header, footer) { display: none; }
+  ::highlight(found), ::highlight(current) { background: none; }
+}
