@@ -13,8 +13,8 @@ window.Word = (() => {
         className: 'docx', ignoreLastRenderedPageBreak: false, renderAltChunks: false, experimental: true, renderComments: false,
       });
       clean(root);
-      // 有些软件生成的文档没写纸张大小，按 A4 显示
-      for (const page of root.querySelectorAll('section.docx')) if (!page.style.width) Object.assign(page.style, { width: '595.3pt', minHeight: '841.9pt', padding: page.style.padding || '72pt 90pt' });
+      // 有些软件生成的文档没写纸张大小，或写成 0，按 A4 显示
+      for (const page of root.querySelectorAll('section.docx')) if (!(parseFloat(page.style.width) > 0)) Object.assign(page.style, { width: '595.3pt', minHeight: '841.9pt', padding: page.style.padding || '72pt 90pt' });
       headings = outline(doc);
     } else {
       // 只取样式和正文，放进自己的纸面

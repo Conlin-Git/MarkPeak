@@ -36,14 +36,14 @@ final class WordTests: XCTestCase {
     private func item(_ level: Int, _ list: Int, _ value: String) -> String { paragraph(text(value), "<w:numPr><w:ilvl w:val=\"\(level)\"/><w:numId w:val=\"\(list)\"/></w:numPr>") }
     private var picture: String { "<w:r><w:drawing><wp:inline><wp:extent cx=\"95250\" cy=\"95250\"/><wp:docPr id=\"1\" name=\"图\" descr=\"示意图\"/><a:graphic><a:graphicData uri=\"http://schemas.openxmlformats.org/drawingml/2006/picture\"><pic:pic><pic:nvPicPr><pic:cNvPr id=\"0\" name=\"\"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed=\"rImage\"/></pic:blipFill><pic:spPr/></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>" }
 
-    private func document(_ name: String, _ body: String) async throws -> URL {
+    private func document(_ name: String, _ body: String, size: (String, String) = ("11906", "16838"), margin: String = "1440") async throws -> URL {
         let space = "xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" xmlns:wp=\"http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:pic=\"http://schemas.openxmlformats.org/drawingml/2006/picture\""
         let relation = "http://schemas.openxmlformats.org/officeDocument/2006/relationships", word = "application/vnd.openxmlformats-officedocument.wordprocessingml."
         func level(_ index: Int, _ format: String) -> String { "<w:lvl w:ilvl=\"\(index)\"><w:start w:val=\"1\"/><w:numFmt w:val=\"\(format)\"/><w:lvlText w:val=\"%\(index + 1).\"/></w:lvl>" }
         let files = [
             "[Content_Types].xml": "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"png\" ContentType=\"image/png\"/><Default Extension=\"html\" ContentType=\"text/html\"/><Override PartName=\"/word/document.xml\" ContentType=\"\(word)document.main+xml\"/><Override PartName=\"/word/styles.xml\" ContentType=\"\(word)styles+xml\"/><Override PartName=\"/word/numbering.xml\" ContentType=\"\(word)numbering+xml\"/></Types>",
             "_rels/.rels": "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"\(relation)/officeDocument\" Target=\"word/document.xml\"/></Relationships>",
-            "word/document.xml": "<w:document \(space)><w:body>\(body)<w:sectPr><w:pgSz w:w=\"11906\" w:h=\"16838\"/><w:pgMar w:top=\"1440\" w:right=\"1440\" w:bottom=\"1440\" w:left=\"1440\" w:header=\"700\" w:footer=\"700\"/></w:sectPr></w:body></w:document>",
+            "word/document.xml": "<w:document \(space)><w:body>\(body)<w:sectPr><w:pgSz w:w=\"\(size.0)\" w:h=\"\(size.1)\"/><w:pgMar w:top=\"\(margin)\" w:right=\"\(margin)\" w:bottom=\"\(margin)\" w:left=\"\(margin)\" w:header=\"700\" w:footer=\"700\"/></w:sectPr></w:body></w:document>",
             "word/_rels/document.xml.rels": "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rStyles\" Type=\"\(relation)/styles\" Target=\"styles.xml\"/><Relationship Id=\"rNumbers\" Type=\"\(relation)/numbering\" Target=\"numbering.xml\"/><Relationship Id=\"rImage\" Type=\"\(relation)/image\" Target=\"media/image1.png\"/><Relationship Id=\"rLink\" Type=\"\(relation)/hyperlink\" Target=\"https://example.com/a(1)\" TargetMode=\"External\"/><Relationship Id=\"rBad\" Type=\"\(relation)/hyperlink\" Target=\"javascript:window.hacked=1\" TargetMode=\"External\"/><Relationship Id=\"rAlt\" Type=\"\(relation)/aFChunk\" Target=\"alt.html\"/></Relationships>",
             "word/styles.xml": "<w:styles \(space)><w:style w:type=\"paragraph\" w:default=\"1\" w:styleId=\"a\"><w:name w:val=\"Normal\"/></w:style><w:style w:type=\"paragraph\" w:styleId=\"1\"><w:name w:val=\"heading 1\"/><w:basedOn w:val=\"a\"/></w:style><w:style w:type=\"paragraph\" w:styleId=\"2\"><w:name w:val=\"heading 2\"/><w:basedOn w:val=\"a\"/></w:style><w:style w:type=\"paragraph\" w:styleId=\"x\"><w:name w:val=\"自定义章节\"/><w:pPr><w:outlineLvl w:val=\"2\"/></w:pPr></w:style></w:styles>",
             "word/numbering.xml": "<w:numbering \(space)><w:abstractNum w:abstractNumId=\"0\">\(level(0, "bullet"))\(level(1, "bullet"))</w:abstractNum><w:abstractNum w:abstractNumId=\"1\">\(level(0, "decimal"))\(level(1, "decimal"))</w:abstractNum><w:num w:numId=\"1\"><w:abstractNumId w:val=\"0\"/></w:num><w:num w:numId=\"2\"><w:abstractNumId w:val=\"1\"/></w:num></w:numbering>",
@@ -213,6 +213,18 @@ final class WordTests: XCTestCase {
         }
     }
 
+    /// 纸张宽度写成 0 的文档按 A4 显示和打印
+    func testZeroPaperSize() async throws {
+        for (size, margin) in [(("0", "0"), "0"), (("0", "0"), "1440"), (("0", "16838"), "0"), (("11906", "0"), "1440"), (("11906", "16838"), "1440"), (("8000", "10000"), "500")] {
+            let session = try await open(try await document("size-\(size.0)-\(size.1)-\(margin).docx", paragraph(text("正文")), size: size, margin: margin))
+            let width = try await run(session, "return document.querySelector('section.docx p').offsetWidth") as? Int ?? 0
+            XCTAssertGreaterThan(width, 300, "\(size) \(margin)")
+            guard let (_, info) = await session.beginPrint() else { XCTFail("没有打印设置"); continue }
+            XCTAssertEqual(info.paperSize.width, size.0 == "8000" ? 400 : 595, accuracy: 1, "\(size) \(margin)")
+            XCTAssertEqual(info.paperSize.height, size.0 == "8000" ? 500 : 842, accuracy: 1, "\(size) \(margin)")
+        }
+    }
+
     func testMarkdownEdgeCases() async throws {
         let page = try await OfficePage.open("word.html")
         let cases = [
@@ -222,6 +234,8 @@ final class WordTests: XCTestCase {
             ("<table><tr><td colspan=\"2\">宽</td><td>c</td></tr><tr><td>1</td><td>2</td><td>3</td></tr></table>", "| 宽 |  | c |\n| --- | --- | --- |\n| 1 | 2 | 3 |\n"),
             ("<p>a<br>b</p>", "a  \nb\n"), ("<p><code>a`b</code></p>", "``a`b``\n"), ("<blockquote><p>一</p><p>二</p></blockquote>", "> 一\n>\n> 二\n"),
             ("<p>文<sup><a href=\"#footnote-1\">[1]</a></sup></p><ol><li id=\"footnote-1\"><p>注 <a href=\"#footnote-ref-1\">↑</a></p></li></ol>", "文[^1]\n\n[^1]: 注\n"),
+            // 脚注没有编号时当普通列表，不丢文字
+            ("<p>文</p><ol><li id=\"footnote-\"><p>注</p></li></ol>", "文\n\n1. 注\n"),
             ("<p>&lt;script&gt; a_b _c_ &amp;amp;</p>", "\\<script> a_b \\_c\\_ \\&amp;\n"),
         ]
         for (html, markdown) in cases {

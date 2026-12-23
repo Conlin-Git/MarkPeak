@@ -170,7 +170,7 @@ final class WebDocTests: XCTestCase {
 
     // MARK: 电子书
 
-    private func epub(_ name: String, nav: Bool = true, extra: [String: String] = [:]) throws -> URL {
+    private func epub(_ name: String, nav: Bool = true, extra: [String: String] = [:], raw: [String: Data] = [:]) throws -> URL {
         var files = ["mimetype": "application/epub+zip", "META-INF/container.xml": "<container xmlns='urn:oasis:names:tc:opendocument:xmlns:container'><rootfiles><rootfile full-path='OEBPS/book.opf'/></rootfiles></container>",
                      "OEBPS/text/c1.xhtml": "<html xmlns='http://www.w3.org/1999/xhtml'><head><title/></head><body><h1>序</h1><p>开头</p><p><a href='c2.xhtml#mid'>去第二章</a></p></body></html>",
                      // 不规范：未定义的实体和没闭合的标签
@@ -181,7 +181,7 @@ final class WebDocTests: XCTestCase {
         files["OEBPS/book.opf"] = "<package xmlns='http://www.idpf.org/2007/opf'><metadata xmlns:dc='http://purl.org/dc/elements/1.1/'><dc:title>雪书</dc:title><dc:creator>甲</dc:creator></metadata><manifest><item id='c' href='text/c3.xhtml' media-type='application/xhtml+xml'/><item id='a' href='text/c1.xhtml' media-type='application/xhtml+xml'/><item id='b' href='text/c2.xhtml' media-type='application/xhtml+xml'/>\(nav ? "<item id='n' href='nav.xhtml' properties='nav' media-type='application/xhtml+xml'/>" : "")<item id='x' href='toc.ncx' media-type='application/x-dtbncx+xml'/></manifest><spine toc='x'><itemref idref='a'/><itemref idref='b'/><itemref idref='c'/></spine></package>"
         files.merge(extra) { $1 }
         let url = folder.appendingPathComponent(name)
-        try ArchiveTests.zip(files.sorted { $0.key < $1.key }.map { (Data($0.key.utf8), Data($0.value.utf8), 0o100644) }).write(to: url)
+        try ArchiveTests.zip(files.sorted { $0.key < $1.key }.map { (Data($0.key.utf8), raw[$0.key] ?? Data($0.value.utf8), 0o100644) }).write(to: url)
         return url
     }
 
@@ -241,6 +241,37 @@ final class WebDocTests: XCTestCase {
             let count = await page.script("document.querySelectorAll('p').length") as? Int
             XCTAssertGreaterThanOrEqual(count ?? 0, 280, "\(delay)")
         }
+    }
+
+    /// 全书查找认得 UTF-16 和国标编码的章节
+    func testFindInOtherEncodings() throws {
+        let page = { (name: String) in "<?xml version='1.0' encoding='\(name)'?><html xmlns='http://www.w3.org/1999/xhtml'><head><title/></head><body><p>雪停了，关键词在这里</p><p>末</p></body></html>" }
+        var damaged = Data(page("utf-8").utf8)
+        damaged.replaceSubrange(damaged.range(of: Data("末".utf8))!, with: [0xe6, 0x9c]) // 少一个字节
+        let gb = EditableTextDocument.chinese, plain = "<p>雪雪雪雪</p>"
+        for (name, data) in [("UTF-8", Data(page("utf-8").utf8)), ("UTF-16 带标记", page("utf-16").data(using: .utf16)!), ("UTF-16LE", page("utf-16").data(using: .utf16LittleEndian)!), ("UTF-16BE", page("utf-16").data(using: .utf16BigEndian)!),
+                             ("GB18030", page("gb18030").data(using: gb)!), ("GB18030 另一种长度", (page("gb18030") + " ").data(using: gb)!), ("个别字节损坏", damaged)] {
+            let book = try EpubBook(try epub("e.epub", raw: ["OEBPS/text/c3.xhtml": data]))
+            XCTAssertTrue(book.text(2).contains("雪停了，关键词在这里"), name)
+            let loose = String(decoding: try XCTUnwrap(book.content("OEBPS/text/c3.xhtml", strict: false)).data, as: UTF8.self)
+            XCTAssertTrue(loose.contains("关键词在这里"), name)
+        }
+        // 国标的字节当成 UTF-16 也能读，不能因此认错
+        let tricky = "<p>\(String(repeating: "啊", count: 20))</p>".data(using: gb)!
+        XCTAssertTrue(XHTML.text(tricky).contains("啊啊"))
+        XCTAssertTrue(String(decoding: XHTML.loosen(tricky), as: UTF8.self).contains("啊啊"))
+        XCTAssertTrue(XHTML.text(Data(plain.utf8)).contains("雪雪"))
+    }
+
+    /// 存档里伪造的网址不能借点击链接打开别的应用
+    func testSavedPageOpensOnlyWebAddresses() throws {
+        for (address, expected) in [("https://example.com/a/b.html", "https://example.com/other/x"), ("http://example.com/", "http://example.com/other/x"), ("HTTPS://Example.com/a", "https://example.com/other/x"), ("httpx://evil/a", nil), ("http-run://evil/a", nil), ("https.app://evil/a", nil), ("ftp://a/b", nil), ("file:///tmp/a.html", nil)] {
+            let archive = ["WebMainResource": ["WebResourceURL": address, "WebResourceMIMEType": "text/html", "WebResourceData": Data("<p>x</p>".utf8)]]
+            let page = try XCTUnwrap(SavedPage(webArchive: try PropertyListSerialization.data(fromPropertyList: archive, format: .binary, options: 0)))
+            XCTAssertEqual(page.address("other/x"), expected, address)
+        }
+        let page = try XCTUnwrap(SavedPage(mhtml: Data("Content-Type: text/html\r\nContent-Location: https://example.com/a\r\n\r\n<p>x</p>".utf8)))
+        XCTAssertEqual(page.address("http/other.com/y"), "http://other.com/y")
     }
 
     func testFindThroughTheBook() async throws {

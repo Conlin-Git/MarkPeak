@@ -36,7 +36,8 @@ struct SavedPage: Sendable {
     /// 路径 → 原网址，点链接时交给浏览器
     func address(_ path: String) -> String? {
         let full = path.hasPrefix("http/") || path.hasPrefix("https/") ? path : origin + "/" + path
-        guard full.hasPrefix("http"), let slash = full.firstIndex(of: "/") else { return nil }
+        // 只认网页地址，httpx: 之类会打开别的应用
+        guard let slash = full.firstIndex(of: "/"), ["http", "https"].contains(full[..<slash]) else { return nil }
         return full[..<slash] + "://" + full[full.index(after: slash)...]
     }
 

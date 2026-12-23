@@ -641,6 +641,25 @@ final class WorkbookTests: XCTestCase {
         XCTAssertEqual(removed, 1)
     }
 
+    /// 表格部件写坏了的文件仍能查看，但弄不清标题行在哪里，不让修改
+    func testDamagedTableStillOpens() async throws {
+        let rels = { (body: String) in "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\(body)</Relationships>" }
+        let table = "<Relationship Id=\"rId1\" Type=\"\(Self.rels)/table\" Target=\"../tables/table1.xml\"/>", part = "xl/worksheets/_rels/sheet1.xml.rels"
+        let cases: [(String, [String: String], Bool)] = [
+            ("表格是空的", [part: rels(table), "xl/tables/table1.xml": "<x/>"], true),
+            ("表格没有范围", [part: rels(table), "xl/tables/table1.xml": "<table \(Self.ns) id=\"1\" name=\"a\"/>"], true),
+            ("表格正常", [part: rels(table), "xl/tables/table1.xml": "<table \(Self.ns) id=\"1\" name=\"a\" ref=\"A1:B2\"/>"], false),
+        ]
+        for (index, (name, extra, readonly)) in cases.enumerated() {
+            let session = try await open(try await workbook("d\(index).xlsx", extra: extra))
+            XCTAssertEqual(session.phase, .ready, name)
+            guard session.phase == .ready else { continue }
+            XCTAssertEqual(session.readonly, readonly, name)
+            let shown = try await run(session, "return [Sheet.grid.source.text(1, 0), String(Sheet.grid.source.sheet.locked.length)]") as? [String]
+            XCTAssertEqual(shown, ["张三", name == "表格正常" ? "1" : "0"], name)
+        }
+    }
+
     /// 几万个不同的值里搜索后确认筛选，不能卡住
     func testFilteringManyValuesIsFast() async throws {
         let url = folder.appendingPathComponent("many.csv")

@@ -132,14 +132,26 @@ final class EpubBook: Sendable {
 }
 
 enum XHTML {
+    /// 章节大多是 UTF-8，也有 UTF-16 和国标编码的
+    static func decode(_ data: Data) -> String {
+        // UTF-16 开头有字节序标记，或者 < 旁边是一个零字节
+        for (start, encoding) in [([0xff, 0xfe], .utf16LittleEndian), ([0x3c, 0], .utf16LittleEndian), ([0xfe, 0xff], .utf16BigEndian), ([0, 0x3c], .utf16BigEndian)] as [([UInt8], String.Encoding)] where data.starts(with: start) {
+            if let text = String(data: data, encoding: encoding) { return text }
+        }
+        if let text = String(data: data, encoding: .utf8) { return text }
+        // 国标的文字按 UTF-8 读几乎全坏；只坏几处的是有损坏的 UTF-8，照旧显示能读的部分
+        let text = String(decoding: data, as: UTF8.self), wide = text.unicodeScalars.filter { !$0.isASCII }
+        guard wide.filter({ $0 == "\u{fffd}" }).count * 2 > wide.count else { return text }
+        return String(data: data, encoding: EditableTextDocument.chinese) ?? text
+    }
+
     /// 严格解析失败的 XHTML 按普通网页显示。自闭合的标签在普通网页里会吞掉后面的内容，先补全
     static func loosen(_ data: Data) -> Data {
-        let text = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .utf16) ?? String(data: data, encoding: EditableTextDocument.chinese) ?? String(decoding: data, as: UTF8.self)
-        return Data(text.replacingOccurrences(of: #"<(title|script|style|a|div|span|p|i|b|em|strong|h[1-6]|td|th|li|ul|ol|iframe|textarea)(\s[^<>]*?)?/>"#, with: "<$1$2></$1>", options: [.regularExpression, .caseInsensitive]).utf8)
+        Data(decode(data).replacingOccurrences(of: #"<(title|script|style|a|div|span|p|i|b|em|strong|h[1-6]|td|th|li|ul|ol|iframe|textarea)(\s[^<>]*?)?/>"#, with: "<$1$2></$1>", options: [.regularExpression, .caseInsensitive]).utf8)
     }
 
     static func text(_ data: Data) -> String {
-        var text = String(decoding: data, as: UTF8.self)
+        var text = decode(data)
         for (pattern, replacement) in [(#"(?is)<(head|script|style)\b.*?</\1>"#, " "), (#"(?s)<!--.*?-->"#, ""), (#"</?(p|div|br|li|h[1-6]|tr|td|section)\b[^>]*>"#, "\n"), (#"<[^>]+>"#, "")] {
             text = text.replacingOccurrences(of: pattern, with: replacement, options: [.regularExpression])
         }

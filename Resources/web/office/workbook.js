@@ -89,6 +89,7 @@ globalThis.Workbook = (() => {
       for (const { type, path } of (await relations(zip, sheet.path)).values()) {
         if (!/\/table$/.test(type) || !zip.file(path)) continue;
         const [table] = tags(await zip.file(path).async('string'), 'table');
+        if (!table?.ref) { flag(true, '特殊结构'); continue; } // 不知道标题行在哪里
         const area = XLSX.utils.decode_range(table.ref);
         if (table.headerRowCount !== '0') sheet.locked.push({ s: area.s, e: { r: area.s.r, c: area.e.c } });
       }

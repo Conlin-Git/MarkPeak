@@ -130,7 +130,8 @@ window.toMarkdown = (() => {
   return (html, image) => {
     const { body } = new DOMParser().parseFromString(html, 'text/html'), state = { image }, notes = [];
     for (const item of Array.from(body.querySelectorAll('li[id^="footnote-"], li[id^="endnote-"]'))) {
-      const id = /note-(.+)$/.exec(item.id)[1];
+      const id = /note-(.+)$/.exec(item.id)?.[1];
+      if (!id) continue;
       item.querySelectorAll('a[href^="#footnote-ref"], a[href^="#endnote-ref"]').forEach((back) => back.remove());
       notes.push(`[^${id}]: ${blocks(item, state).join('\n\n').replace(/\n(?=.)/g, '\n    ')}`);
       const parent = item.parentElement;
