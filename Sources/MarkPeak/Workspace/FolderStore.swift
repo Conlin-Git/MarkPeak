@@ -1,5 +1,4 @@
 import AppKit
-import CoreServices
 
 /// 侧栏里的一个文件夹或能打开的文件
 struct FolderNode: Identifiable, Equatable, Sendable {

@@ -89,23 +89,23 @@ struct StatusMenu: View {
             .keyboardShortcut("q")
     }
 
-    /// 菜单栏图标：MarkPeak 的 M 双峰剪影（模板图，随菜单栏深浅自动变色）。
+    /// 菜单栏图标：圆角取景框里的双峰（模板图，随菜单栏深浅自动变色）。
     static let icon: NSImage = {
         let image = NSImage(size: NSSize(width: 20, height: 16), flipped: false) { _ in
-            let m = NSBezierPath()
-            m.move(to: NSPoint(x: 1, y: 1.5))
-            m.line(to: NSPoint(x: 6.5, y: 14))
-            m.line(to: NSPoint(x: 10, y: 7.5))
-            m.line(to: NSPoint(x: 13.5, y: 14))
-            m.line(to: NSPoint(x: 19, y: 1.5))
-            m.line(to: NSPoint(x: 15.6, y: 1.5))
-            m.line(to: NSPoint(x: 13.5, y: 6.6))
-            m.line(to: NSPoint(x: 10, y: 0.8))
-            m.line(to: NSPoint(x: 6.5, y: 6.6))
-            m.line(to: NSPoint(x: 4.4, y: 1.5))
-            m.close()
-            NSColor.black.setFill()
-            m.fill()
+            NSColor.black.setStroke()
+            let frame = NSBezierPath(roundedRect: NSRect(x: 1.75, y: 0.75, width: 16.5, height: 14.5), xRadius: 4.2, yRadius: 4.2)
+            frame.lineWidth = 1.5
+            frame.stroke()
+            let peak = NSBezierPath()
+            peak.move(to: NSPoint(x: 5, y: 4.4))
+            peak.line(to: NSPoint(x: 8.8, y: 10.8))
+            peak.line(to: NSPoint(x: 11, y: 7.2))
+            peak.line(to: NSPoint(x: 12.4, y: 9.2))
+            peak.line(to: NSPoint(x: 15.1, y: 4.4))
+            peak.lineWidth = 1.7
+            peak.lineCapStyle = .round
+            peak.lineJoinStyle = .round
+            peak.stroke()
             return true
         }
         image.isTemplate = true

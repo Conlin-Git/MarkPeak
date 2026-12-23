@@ -1,192 +1,162 @@
-// 生成 MarkPeak 应用图标：
-// 白色圆角底板 + 低多边形冰蓝双峰「M」（半透明雪顶、锯齿雪线、明暗切面）+ 下方 </> 代码标记，寓意 Markdown 转 HTML。
-// M 的坐标取自设计参考图（底板宽约 919 单位），换算到 macOS 图标网格（1024 画布内 824 底板）后整体缩放上移。
-// 用法：swift scripts/make-icon.swift Resources/AppIcon.icns
+// 生成 AnyPeak 应用图标：银白底板 + 三张错开的磨砂卡片（天蓝＝文档、薄荷绿＝表格、珊瑚橙＝照片）+ 中央玻璃取景窗里的双峰。
+// 用法：swift scripts/make-icon.swift Resources
+//   输出 AppIcon.icns、AppIcon.png（macOS 15 及更早）和 AppIcon.icon（macOS 26 的分层图标，由 build.sh 编译成 Assets.car）
 import AppKit
 
-func rgb(_ hex: UInt32, _ a: CGFloat = 1) -> NSColor {
-    NSColor(srgbRed: CGFloat((hex >> 16) & 0xFF) / 255, green: CGFloat((hex >> 8) & 0xFF) / 255,
-            blue: CGFloat(hex & 0xFF) / 255, alpha: a)
+func rgb(_ hex: UInt32, _ alpha: CGFloat = 1) -> CGColor {
+    CGColor(srgbRed: CGFloat((hex >> 16) & 0xFF) / 255, green: CGFloat((hex >> 8) & 0xFF) / 255, blue: CGFloat(hex & 0xFF) / 255, alpha: alpha)
+}
+let space = CGColorSpace(name: CGColorSpace.sRGB)!
+func gradient(_ colors: [CGColor], _ stops: [CGFloat]) -> CGGradient { CGGradient(colorsSpace: space, colors: colors as CFArray, locations: stops)! }
+
+/// 坐标以底板为准：824 × 824，原点在左上
+struct Canvas {
+    let context: CGContext
+
+    func rounded(_ rect: CGRect, _ radius: CGFloat) -> CGPath { CGPath(roundedRect: rect, cornerWidth: radius, cornerHeight: radius, transform: nil) }
+    func fill(_ path: CGPath, _ colors: [CGColor], from: CGPoint, to: CGPoint) {
+        context.saveGState()
+        context.addPath(path); context.clip()
+        context.drawLinearGradient(gradient(colors, [0, 1]), start: from, end: to, options: [.drawsBeforeStartLocation, .drawsAfterEndLocation])
+        context.restoreGState()
+    }
+
+    func plate() {
+        let rect = CGRect(x: 0, y: 0, width: 824, height: 824), path = rounded(rect, 185)
+        context.saveGState()
+        context.setShadow(offset: CGSize(width: 0, height: -10 * scale), blur: 28 * scale, color: rgb(0x1B2A44, 0.28))
+        context.addPath(path); context.setFillColor(rgb(0xF3F5F9)); context.fillPath()
+        context.restoreGState()
+        fill(path, [rgb(0xFFFFFF), rgb(0xDDE3EC)], from: .zero, to: CGPoint(x: 0, y: 824))
+        context.addPath(rounded(rect.insetBy(dx: 1.5, dy: 1.5), 183.5)); context.setStrokeColor(rgb(0xFFFFFF, 0.9)); context.setLineWidth(3); context.strokePath()
+    }
+
+    func card(_ center: CGPoint, _ angle: CGFloat, _ top: UInt32, _ bottom: UInt32, marks: (CGContext) -> Void) {
+        context.saveGState()
+        context.translateBy(x: center.x, y: center.y)
+        context.rotate(by: angle * .pi / 180)
+        let rect = CGRect(x: -165, y: -215, width: 330, height: 430), path = rounded(rect, 54)
+        context.saveGState()
+        context.setShadow(offset: CGSize(width: 0, height: -12 * scale), blur: 30 * scale, color: rgb(bottom, 0.42))
+        context.addPath(path); context.setFillColor(rgb(bottom, 0.9)); context.fillPath()
+        context.restoreGState()
+        fill(path, [rgb(top, 0.96), rgb(bottom, 0.94)], from: CGPoint(x: 0, y: rect.minY), to: CGPoint(x: 0, y: rect.maxY))
+        context.addPath(rounded(rect.insetBy(dx: 2, dy: 2), 52)); context.setStrokeColor(rgb(0xFFFFFF, 0.5)); context.setLineWidth(3); context.strokePath()
+        context.setStrokeColor(rgb(0xFFFFFF, 0.92)); context.setFillColor(rgb(0xFFFFFF, 0.92)); context.setLineWidth(17); context.setLineCap(.round); context.setLineJoin(.round)
+        marks(context)
+        context.restoreGState()
+    }
+    func document() {
+        card(CGPoint(x: 252, y: 398), -15, 0x7CC6FF, 0x2F8BF2) { c in
+            for (y, width) in [(CGFloat(-158), CGFloat(150)), (-112, 210), (-66, 120)] { c.move(to: CGPoint(x: -112, y: y)); c.addLine(to: CGPoint(x: -112 + width, y: y)) }
+            c.strokePath()
+        }
+    }
+    func sheet() {
+        card(CGPoint(x: 412, y: 356), 0, 0x7FE8C6, 0x24BE94) { c in
+            c.setLineWidth(13)
+            c.addPath(rounded(CGRect(x: -104, y: -170, width: 208, height: 128), 20))
+            c.move(to: CGPoint(x: -104, y: -106)); c.addLine(to: CGPoint(x: 104, y: -106))
+            for x in [CGFloat(-35), 35] { c.move(to: CGPoint(x: x, y: -170)); c.addLine(to: CGPoint(x: x, y: -42)) }
+            c.strokePath()
+        }
+    }
+    func photo() {
+        card(CGPoint(x: 572, y: 398), 15, 0xFFB08A, 0xF76B52) { c in
+            // 左半边被中间的卡片挡住，图案放在露出来的右侧
+            c.fillEllipse(in: CGRect(x: 62, y: -178, width: 50, height: 50))
+            c.move(to: CGPoint(x: -10, y: -44)); c.addLine(to: CGPoint(x: 38, y: -106)); c.addLine(to: CGPoint(x: 68, y: -70)); c.addLine(to: CGPoint(x: 84, y: -88)); c.addLine(to: CGPoint(x: 116, y: -44))
+            c.strokePath()
+        }
+    }
+
+    static let window = CGRect(x: 212, y: 352, width: 400, height: 346)
+    func lens() {
+        let rect = Self.window, path = rounded(rect, 104)
+        context.saveGState()
+        context.setShadow(offset: CGSize(width: 0, height: -20 * scale), blur: 46 * scale, color: rgb(0x15233F, 0.38))
+        context.addPath(path); context.setFillColor(rgb(0xFFFFFF, 0.9)); context.fillPath()
+        context.restoreGState()
+        // 玻璃：上亮下透，边缘一圈高光，底部留一抹环境色
+        fill(path, [rgb(0xFFFFFF, 0.9), rgb(0xE4EDFB, 0.74)], from: CGPoint(x: 0, y: rect.minY), to: CGPoint(x: 0, y: rect.maxY))
+        context.saveGState()
+        context.addPath(path); context.clip()
+        context.drawRadialGradient(gradient([rgb(0xFFFFFF, 0.95), rgb(0xFFFFFF, 0)], [0, 1]), startCenter: CGPoint(x: rect.minX + 110, y: rect.minY + 30), startRadius: 0, endCenter: CGPoint(x: rect.minX + 110, y: rect.minY + 30), endRadius: 250, options: [])
+        context.drawRadialGradient(gradient([rgb(0x8FC4FF, 0.42), rgb(0x8FC4FF, 0)], [0, 1]), startCenter: CGPoint(x: rect.midX, y: rect.maxY + 60), startRadius: 0, endCenter: CGPoint(x: rect.midX, y: rect.maxY + 60), endRadius: 260, options: [])
+        context.restoreGState()
+        context.addPath(rounded(rect.insetBy(dx: 3.5, dy: 3.5), 100.5)); context.setStrokeColor(rgb(0xFFFFFF)); context.setLineWidth(7); context.strokePath()
+        context.addPath(rounded(rect.insetBy(dx: 9, dy: 9), 95)); context.setStrokeColor(rgb(0x7E9CC8, 0.35)); context.setLineWidth(2.5); context.strokePath()
+    }
+    func peak() {
+        let path = CGMutablePath()
+        path.move(to: CGPoint(x: 284, y: 604)); path.addLine(to: CGPoint(x: 384, y: 448)); path.addLine(to: CGPoint(x: 440, y: 534)); path.addLine(to: CGPoint(x: 474, y: 486)); path.addLine(to: CGPoint(x: 546, y: 604))
+        let line = path.copy(strokingWithWidth: 34, lineCap: .round, lineJoin: .round, miterLimit: 10)
+        fill(line, [rgb(0x2D63C8), rgb(0x14305F)], from: CGPoint(x: 0, y: 440), to: CGPoint(x: 0, y: 620))
+    }
+    var scale: CGFloat { abs(context.ctm.a) }
 }
 
-typealias P = (CGFloat, CGFloat)
-
-func render(_ size: CGFloat) -> NSBitmapImageRep {
-    let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(size), pixelsHigh: Int(size), bitsPerSample: 8,
-                               samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
-                               bytesPerRow: 0, bitsPerPixel: 0)!
-    NSGraphicsContext.saveGraphicsState()
-    let ctx = NSGraphicsContext(bitmapImageRep: rep)!
-    NSGraphicsContext.current = ctx
-    let px = size / 1024
-    let k: CGFloat = 824 / 919
-    // M 在画布上的摆放：等比缩放 mScale，峰顶落在 mTop，水平居中
-    let mScale: CGFloat = 0.84, mTop: CGFloat = 212
-    // 参考图坐标（左上原点，底板左上约在 (-21, -5)）→ 1024 画布（左上原点）→ AppKit 像素坐标
-    func p(_ x: CGFloat, _ y: CGFloat) -> NSPoint {
-        let cx = 100 + (x + 21) * k, cy = 100 + (y + 5) * k
-        let refCenterX = 100 + (442.5 + 21) * k, refApexY = 100 + (165 + 5) * k
-        let X = 512 + (cx - refCenterX) * mScale, Y = mTop + (cy - refApexY) * mScale
-        return NSPoint(x: X * px, y: (1024 - Y) * px)
-    }
-    // 1024 画布坐标（左上原点）→ AppKit 像素坐标
-    func q(_ x: CGFloat, _ y: CGFloat) -> NSPoint { NSPoint(x: x * px, y: (1024 - y) * px) }
-    func poly(_ pts: [P]) -> NSBezierPath {
-        let path = NSBezierPath()
-        path.move(to: p(pts[0].0, pts[0].1))
-        pts.dropFirst().forEach { path.line(to: p($0.0, $0.1)) }
-        path.close()
-        return path
-    }
-    func facet(_ pts: [P], _ top: NSColor, _ bottom: NSColor) {
-        let path = poly(pts)
-        NSGradient(colors: [top, bottom])!.draw(in: path, angle: -90)
-        // 同色描一圈，消除相邻切面之间的抗锯齿白缝
-        path.lineWidth = 0.6 * px
-        bottom.withAlphaComponent(0.35).setStroke()
-        path.stroke()
-    }
-
-    // 白色圆角底板 + 柔和阴影
-    let tileRect = NSRect(x: 100 * px, y: 100 * px, width: 824 * px, height: 824 * px)
-    let tile = NSBezierPath(roundedRect: tileRect, xRadius: 185 * px, yRadius: 185 * px)
-    NSGraphicsContext.saveGraphicsState()
-    let shadow = NSShadow()
-    shadow.shadowOffset = NSSize(width: 0, height: -12 * px)
-    shadow.shadowBlurRadius = 30 * px
-    shadow.shadowColor = rgb(0x0F172A, 0.16)
-    shadow.set()
-    NSColor.white.setFill()
-    tile.fill()
-    NSGraphicsContext.restoreGraphicsState()
-    NSGradient(colors: [rgb(0xFFFFFF), rgb(0xF7F9FB)])!.draw(in: tile, angle: -90)
-
-    // 关键点（参考图坐标）。整体以 x = c 为轴左右镜像，右峰由左峰翻转得到
-    let c: CGFloat = 442.5
-    func mirror(_ pt: P) -> P { (2 * c - pt.0, pt.1) }
-    func mirror(_ pts: [P]) -> [P] { pts.map { mirror($0) } }
-    // 每座峰以竖直山脊为轴严格等腰：外坡与内坡斜率相同（slope = 水平位移 / 垂直位移）
-    let apexY: CGFloat = 165, footY: CGFloat = 648, valleyY: CGFloat = 389
-    let outerFootX: CGFloat = 40, strokeW: CGFloat = 150   // 笔画水平宽度，腿与中间斜笔一致
-    let slope = (c - outerFootX) / ((footY - apexY) + (valleyY - apexY))
-    let apexX = outerFootX + slope * (footY - apexY)
-    let lApex: P = (apexX, apexY), lFootO: P = (outerFootX, footY), lFootI: P = (outerFootX + strokeW, footY)
-    let valleyTop: P = (c, valleyY), valleyBottom: P = (c, valleyY + strokeW / slope)
-    let lHole: P = (apexX, footY - (apexX - outerFootX - strokeW) / slope)   // 空心三角的尖也在山脊线上
-
-    // 雪线：三个谷点等高（snowY），两个凸起等高（bumpY）；山峰等腰，所以两齿天然等宽，凸起居中
-    let snowY: CGFloat = 322, bumpY: CGFloat = 290
-    let snowOuter: P = (apexX - (snowY - apexY) * slope, snowY)
-    let snowRidge: P = (apexX, snowY)
-    let snowInner: P = (apexX + (snowY - apexY) * slope, snowY)
-    let bumpOuter: P = ((snowOuter.0 + snowRidge.0) / 2, bumpY)
-    let bumpInner: P = ((snowRidge.0 + snowInner.0) / 2, bumpY)
-
-    // 明暗分界：从雪线中心向两侧各引一条与山峰外沿平行的线，山脊下的深色楔形与大山峰相似且等腰，
-    // 两侧浅蓝面成为以山脊为轴互为镜像、等宽的斜带
-    let lightW = snowRidge.0 - snowOuter.0
-    let legSplitY: CGFloat = 548
-    let lLegRidge: P = (outerFootX + slope * (footY - legSplitY) + lightW, legSplitY)   // 左腿分界线上一点（底角折点）
-    let midRidge: P = (c, snowY + (c - apexX) / slope)                                  // 中间斜笔分界线与中轴的交点
-
-    let rApex = mirror(lApex), rFootO = mirror(lFootO), rFootI = mirror(lFootI), rHole = mirror(lHole)
-
-    // M 轮廓裁剪，所有切面都在其中绘制
-    // 中间 V 收口在底线上（与两脚齐平）
-    let vCut = (valleyBottom.1 - footY) * slope
-    let m = poly([lFootO, lApex, valleyTop, rApex, rFootO, rFootI, rHole, (c + vCut, footY), (c - vCut, footY), lHole, lFootI])
-    NSGraphicsContext.saveGraphicsState()
-    m.addClip()
-
-    // 配色：迎光面浅青，背光面深蓝
-    let light = (rgb(0x9BE2F6), rgb(0x5DC1EE))
-    let light2 = (rgb(0x82D6F3), rgb(0x52B5EA))
-    let mid = (rgb(0x55AEEA), rgb(0x3593DD))
-    let dark = (rgb(0x469FE5), rgb(0x2B82D5))
-    let base = (rgb(0x4CA8E8), rgb(0x2F8BDA))
-
-    // 左峰各切面（右峰取其镜像，配色按迎光方向调整）
-    let legOuter: [P] = [snowOuter, bumpOuter, snowRidge, lLegRidge, lFootO]
-    let legInner: [P] = [snowRidge, lHole, lFootI, lLegRidge]
-    let legBase: [P] = [lFootO, lLegRidge, lFootI]
-    let strokeTop: [P] = [snowRidge, bumpInner, snowInner, valleyTop, midRidge]
-    let strokeBottom: [P] = [snowRidge, midRidge, valleyBottom, lHole]
-
-    // —— 左峰 ——
-    facet(legOuter, light.0, light.1)
-    facet(legInner, dark.0, dark.1)
-    facet(legBase, base.0, base.1)
-    facet(strokeTop, light2.0, light2.1)
-    facet(strokeBottom, dark.0, dark.1)
-
-    // —— 右峰 ——
-    facet(mirror(strokeTop), light.0, light.1)
-    facet(mirror(strokeBottom), mid.0, mid.1)
-    facet(mirror(legInner), dark.0, dark.1)
-    facet(mirror(legOuter), light2.0, light2.1)
-    facet(mirror(legBase), base.0, base.1)
-
-    // —— 雪顶：锯齿雪线以上，外侧白、内侧微蓝，越往上越接近纯白 ——
-    let snowL = rgb(0xFFFFFF, 0.97), snowLB = rgb(0xE3F5FC, 0.95)
-    let snowR = rgb(0xF4FBFE, 0.97), snowRB = rgb(0xC9ECF9, 0.95)
-    let snowOuterFace: [P] = [lApex, snowOuter, bumpOuter, snowRidge]
-    let snowInnerFace: [P] = [lApex, snowRidge, bumpInner, snowInner]
-    facet(snowOuterFace, snowL, snowLB)
-    facet(snowInnerFace, snowR, snowRB)
-    facet(mirror(snowInnerFace), snowL, snowLB)
-    facet(mirror(snowOuterFace), snowR, snowRB)
-    NSGraphicsContext.restoreGraphicsState()
-
-    // 山脊高光线（极淡）
-    let ridge = NSBezierPath()
-    ridge.move(to: p(lApex.0, lApex.1)); ridge.line(to: p(snowRidge.0, snowRidge.1))
-    ridge.move(to: p(rApex.0, rApex.1)); ridge.line(to: p(mirror(snowRidge).0, snowY))
-    ridge.lineWidth = 1.2 * px
-    NSColor.white.withAlphaComponent(0.6).setStroke()
-    ridge.stroke()
-
-    // </> 代码标记：尖括号深藏青，斜杠品牌蓝，圆头圆角
-    let codeY: CGFloat = 742, codeH: CGFloat = 52, line: CGFloat = 27
-    func stroke(_ pts: [NSPoint], _ color: NSColor) {
-        let path = NSBezierPath()
-        path.move(to: pts[0])
-        pts.dropFirst().forEach { path.line(to: $0) }
-        path.lineWidth = line * px
-        path.lineCapStyle = .round
-        path.lineJoinStyle = .round
-        NSGraphicsContext.saveGraphicsState()
-        let shadow = NSShadow()
-        shadow.shadowOffset = NSSize(width: 0, height: -3 * px)
-        shadow.shadowBlurRadius = 8 * px
-        shadow.shadowColor = rgb(0x0F172A, 0.14)
-        shadow.set()
-        color.setStroke()
-        path.stroke()
-        NSGraphicsContext.restoreGraphicsState()
-    }
-    let navy = rgb(0x24385A)
-    stroke([q(512 - 84, codeY - codeH), q(512 - 142, codeY), q(512 - 84, codeY + codeH)], navy)
-    stroke([q(512 + 84, codeY - codeH), q(512 + 142, codeY), q(512 + 84, codeY + codeH)], navy)
-    stroke([q(512 + 26, codeY - codeH - 5), q(512 - 26, codeY + codeH + 5)], rgb(0x2F8BDA))
-
-    NSGraphicsContext.restoreGraphicsState()
-    return rep
+func image(_ size: Int, _ draw: (Canvas) -> Void) -> CGImage {
+    let context = CGContext(data: nil, width: size, height: size, bitsPerComponent: 8, bytesPerRow: 0, space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+    context.interpolationQuality = .high
+    let unit = CGFloat(size) / 1024
+    context.translateBy(x: 0, y: CGFloat(size)); context.scaleBy(x: unit, y: -unit)
+    context.translateBy(x: 100, y: 100)
+    draw(Canvas(context: context))
+    return context.makeImage()!
 }
+func write(_ image: CGImage, _ url: URL) throws { try NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:])!.write(to: url) }
 
-let output = CommandLine.arguments.count > 1 ? CommandLine.arguments[1] : "AppIcon.icns"
-let iconset = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("MarkPeak-\(UUID().uuidString).iconset")
-try FileManager.default.createDirectory(at: iconset, withIntermediateDirectories: true)
-for base in [16, 32, 128, 256, 512] {
-    for scale in [1, 2] {
-        let name = scale == 1 ? "icon_\(base)x\(base).png" : "icon_\(base)x\(base)@2x.png"
-        try render(CGFloat(base * scale)).representation(using: .png, properties: [:])!.write(to: iconset.appendingPathComponent(name))
-    }
+let folder = URL(fileURLWithPath: CommandLine.arguments.count > 1 ? CommandLine.arguments[1] : "Resources", isDirectory: true)
+let manager = FileManager.default
+let set = manager.temporaryDirectory.appendingPathComponent("AppIcon-\(UUID().uuidString).iconset")
+try manager.createDirectory(at: set, withIntermediateDirectories: true)
+defer { try? manager.removeItem(at: set) }
+let whole: (Canvas) -> Void = { $0.plate(); $0.document(); $0.photo(); $0.sheet(); $0.lens(); $0.peak() }
+for (points, factor) in [(16, 1), (16, 2), (32, 1), (32, 2), (128, 1), (128, 2), (256, 1), (256, 2), (512, 1), (512, 2)] {
+    try write(image(points * factor, whole), set.appendingPathComponent("icon_\(points)x\(points)\(factor == 2 ? "@2x" : "").png"))
 }
-try render(1024).representation(using: .png, properties: [:])!
-    .write(to: URL(fileURLWithPath: output).deletingPathExtension().appendingPathExtension("png"))
-let task = Process()
-task.executableURL = URL(fileURLWithPath: "/usr/bin/iconutil")
-task.arguments = ["-c", "icns", iconset.path, "-o", output]
-try task.run(); task.waitUntilExit()
-try? FileManager.default.removeItem(at: iconset)
-exit(task.terminationStatus)
+let tool = Process()
+tool.executableURL = URL(fileURLWithPath: "/usr/bin/iconutil")
+tool.arguments = ["-c", "icns", set.path, "-o", folder.appendingPathComponent("AppIcon.icns").path]
+try tool.run()
+tool.waitUntilExit()
+guard tool.terminationStatus == 0 else { exit(1) }
+try write(image(1024, whole), folder.appendingPathComponent("AppIcon.png"))
+
+// macOS 26：图层用 SVG，编译后体积只有位图的零头。画布就是底板本身，圆角、高光和阴影由系统加
+let bundle = folder.appendingPathComponent("AppIcon.icon", isDirectory: true), assets = bundle.appendingPathComponent("Assets", isDirectory: true)
+try? manager.removeItem(at: bundle)
+try manager.createDirectory(at: assets, withIntermediateDirectories: true)
+func svg(_ body: String, _ top: String, _ bottom: String, y: (Int, Int)) -> String {
+    """
+    <svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 824 824"><defs><linearGradient id="g" gradientUnits="userSpaceOnUse" x1="0" y1="\(y.0)" x2="0" y2="\(y.1)"><stop offset="0" stop-color="\(top)"/><stop offset="1" stop-color="\(bottom)"/></linearGradient></defs>\(body)</svg>
+    """
+}
+func card(_ x: Int, _ y: Int, _ angle: Int, _ marks: String, width: Int = 17) -> String {
+    "<g transform=\"translate(\(x) \(y)) rotate(\(angle))\"><rect x=\"-165\" y=\"-215\" width=\"330\" height=\"430\" rx=\"54\" fill=\"url(#g)\"/><g fill=\"none\" stroke=\"#fff\" stroke-width=\"\(width)\" stroke-linecap=\"round\" stroke-linejoin=\"round\">\(marks)</g></g>"
+}
+let lens = Canvas.window
+let layers = [
+    "peak": svg("<path d=\"M284 604L384 448L440 534L474 486L546 604\" fill=\"none\" stroke=\"url(#g)\" stroke-width=\"34\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/>", "#2D63C8", "#14305F", y: (440, 620)),
+    "lens": svg("<rect x=\"\(Int(lens.minX))\" y=\"\(Int(lens.minY))\" width=\"\(Int(lens.width))\" height=\"\(Int(lens.height))\" rx=\"104\" fill=\"url(#g)\" fill-opacity=\"0.8\"/>", "#FFFFFF", "#E8F0FC", y: (352, 698)),
+    "document": svg(card(252, 398, -15, "<path d=\"M-112 -158h150M-112 -112h210M-112 -66h120\"/>"), "#7CC6FF", "#2F8BF2", y: (-215, 215)),
+    "sheet": svg(card(412, 356, 0, "<rect x=\"-104\" y=\"-170\" width=\"208\" height=\"128\" rx=\"20\"/><path d=\"M-104 -106h208M-35 -170v128M35 -170v128\"/>", width: 13), "#7FE8C6", "#24BE94", y: (-215, 215)),
+    "photo": svg(card(572, 398, 15, "<circle cx=\"87\" cy=\"-153\" r=\"25\" fill=\"#fff\" stroke=\"none\"/><path d=\"M-10 -44L38 -106L68 -70L84 -88L116 -44\"/>"), "#FFB08A", "#F76B52", y: (-215, 215)),
+]
+for (name, text) in layers { try text.write(to: assets.appendingPathComponent(name + ".svg"), atomically: true, encoding: .utf8) }
+func group(_ names: [String], translucency: Double, dark: String? = nil) -> [String: Any] {
+    ["layers": names.map { name -> [String: Any] in
+        var layer: [String: Any] = ["image-name": name + ".svg", "name": name, "glass": true]
+        // 深色底板上换成浅色线条
+        if let dark { layer["fill-specializations"] = [["value": "none"], ["appearance": "dark", "value": ["solid": dark]]] as [[String: Any]] }
+        return layer
+    }, "shadow": ["kind": "neutral", "opacity": 0.5] as [String: Any], "translucency": ["enabled": true, "value": translucency] as [String: Any], "specular": true]
+}
+let icon: [String: Any] = [
+    "fill": ["linear-gradient": ["extended-srgb:1.00000,1.00000,1.00000,1.00000", "extended-srgb:0.86700,0.89000,0.92500,1.00000"]],
+    // 前面的组显示在上层
+    "groups": [group(["peak"], translucency: 0.1, dark: "extended-srgb:0.16000,0.42000,0.93000,1.00000"), group(["lens"], translucency: 0.45), group(["sheet", "photo", "document"], translucency: 0.3)],
+    "supported-platforms": ["squares": ["macOS"]],
+]
+try JSONSerialization.data(withJSONObject: icon, options: [.prettyPrinted, .sortedKeys]).write(to: bundle.appendingPathComponent("icon.json"))

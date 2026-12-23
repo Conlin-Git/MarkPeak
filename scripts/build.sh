@@ -21,7 +21,7 @@ if $INSTALL && pgrep -xq MarkPeak; then
 fi
 
 cd "$ROOT"
-[ -f Resources/AppIcon.icns ] || swift scripts/make-icon.swift Resources/AppIcon.icns
+[ -f Resources/AppIcon.icns ] || swift scripts/make-icon.swift Resources
 swift build -c release --product MarkPeak
 swift build -c release --product MarkPeakQuickLook
 BIN="$(swift build -c release --show-bin-path)/MarkPeak"
@@ -31,6 +31,18 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN" "$APP/Contents/MacOS/MarkPeak"
 cp Resources/Info.plist "$APP/Contents/Info.plist"
 cp Resources/AppIcon.icns "$APP/Contents/Resources/"
+cp -R Resources/*.lproj "$APP/Contents/Resources/"
+# macOS 26 的分层图标。没有 Xcode 26 时跳过，系统改用 AppIcon.icns
+if ACT=$(xcrun --find actool 2>/dev/null); then
+    ICONS=$(mktemp -d)
+    "$ACT" Resources/AppIcon.icon --compile "$ICONS" --platform macosx --minimum-deployment-target 26.0 --app-icon AppIcon \
+        --output-partial-info-plist "$ICONS/partial.plist" >/dev/null 2>&1 || true
+    if [ -f "$ICONS/Assets.car" ]; then
+        cp "$ICONS/Assets.car" "$APP/Contents/Resources/"
+        plutil -replace CFBundleIconName -string AppIcon "$APP/Contents/Info.plist"
+    fi
+    rm -rf "${ICONS:?}"
+fi
 cp -R Resources/web "$APP/Contents/Resources/web"
 printf 'APPL????' > "$APP/Contents/PkgInfo"
 # 访达空格预览扩展：版本号跟随主应用，网页模板直接用主应用里的那一份
@@ -41,6 +53,10 @@ cp Resources/QuickLook/Info.plist "$EXT/Contents/Info.plist"
 for key in CFBundleShortVersionString CFBundleVersion LSMinimumSystemVersion; do
     plutil -replace "$key" -string "$(plutil -extract "$key" raw Resources/Info.plist)" "$EXT/Contents/Info.plist"
 done
+# SwiftPM 把 SDK 版本记成最低系统版本，macOS 26 会按旧界面显示。改成实际使用的 SDK，最低系统版本不变
+SDK=$(xcrun --sdk macosx --show-sdk-version)
+MIN=$(plutil -extract LSMinimumSystemVersion raw Resources/Info.plist)
+xcrun vtool -set-build-version macos "$MIN" "$SDK" -replace -output "$APP/Contents/MacOS/MarkPeak" "$APP/Contents/MacOS/MarkPeak" 2>/dev/null
 # 去掉 SwiftPM 调试映射中的绝对路径，保留 .build 下的原始二进制。
 /usr/bin/strip -S "$APP/Contents/MacOS/MarkPeak" "$EXT/Contents/MacOS/MarkPeakQuickLook"
 # 固定品牌证书的公开指纹。缺少对应私钥时停止构建。

@@ -244,18 +244,18 @@ private struct CategoryBar: View {
     @Binding var category: FileCategory
     var body: some View {
         ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 4) {
+            HStack(spacing: 3) {
                 ForEach(FileCategory.allCases) { item in
                     Button(item.title) { category = item }
                         .buttonStyle(.plain)
                         .font(.system(size: 11, weight: category == item ? .semibold : .regular))
                         .foregroundStyle(category == item ? Color.accentColor : Color.secondary)
-                        .padding(.horizontal, 8).padding(.vertical, 3)
+                        .padding(.horizontal, 5).padding(.vertical, 3)
                         .background(Capsule().fill(category == item ? Color.accentColor.opacity(0.16) : Color.primary.opacity(0.05)))
                         .contentShape(Capsule())
                         .accessibilityAddTraits(category == item ? .isSelected : [])
                 }
-            }.padding(.horizontal, 10)
+            }.padding(.horizontal, 8)
         }
         .padding(.bottom, 7)
     }
