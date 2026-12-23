@@ -46,6 +46,8 @@ final class WebDocSession: ViewerSession, Suspendable {
     private let agent = PageAgent()
     private var token = ""
     private var loaded = false
+    /// 最近开始的一次载入。连续翻页时，上一页载入完的通知可能晚到，不能算到新页头上
+    private var current: WKNavigation?
     private var requested = false
     private var position = 0.0
     private var restoring = true
@@ -153,19 +155,32 @@ final class WebDocSession: ViewerSession, Suspendable {
         restoring = fragment.isEmpty
         var address = FileSchemeHandler.url(token, expected).absoluteString
         if !fragment.isEmpty { address += "#" + (fragment.addingPercentEncoding(withAllowedCharacters: .urlFragmentAllowed) ?? "") }
-        if let url = URL(string: address) { webView?.load(URLRequest(url: url)) }
+        if let url = URL(string: address) { current = webView?.load(URLRequest(url: url)) }
     }
 
     /// 网页进程意外退出：重新加载，回到原来的位置
     fileprivate func restart() { load() }
 
-    fileprivate func finished() async {
-        guard let webView else { return }
+    /// 点页内链接等也会重新载入，同样要等它完成
+    fileprivate func started(_ navigation: WKNavigation?) { current = navigation }
+
+    fileprivate func finished(_ navigation: WKNavigation?) async {
+        guard let webView, navigation === current else { return }
+        func replaced() -> Bool { navigation !== current || webView !== self.webView }
         // 不规范的 XHTML 严格解析会中断，换成普通网页再显示一次
-        if store.strict, await script("AP.broken()") as? Bool == true, store.loosen(expected) { load(); return }
-        guard webView === self.webView else { return }
+        let broken = store.strict ? await script("AP.broken()") as? Bool == true : false
+        guard !replaced() else { return }
+        if broken, store.loosen(expected) { load(); return }
         await applyTheme() // 版心和字号会改变正文高度，先应用再定位
-        if !restoring { position = min(0.999, await script("AP.position()") as? Double ?? 0) } else if position > 0 { await script("AP.restore(\(position))") }
+        guard !replaced() else { return }
+        if !restoring {
+            let place = await script("AP.position()") as? Double ?? 0
+            guard !replaced() else { return }
+            position = min(0.999, place)
+        } else if position > 0 {
+            await script("AP.restore(\(position))")
+            guard !replaced() else { return }
+        }
         loaded = true
         if find.visible, !find.query.isEmpty { await runFind() }
     }
@@ -420,7 +435,8 @@ private final class PageAgent: NSObject, WKNavigationDelegate, WKUIDelegate, WKS
     func webView(_ webView: WKWebView, decidePolicyFor response: WKNavigationResponse, decisionHandler: @escaping @MainActor (WKNavigationResponsePolicy) -> Void) {
         decisionHandler(response.canShowMIMEType ? .allow : .cancel) // 不触发下载
     }
-    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) { Task { await session?.finished() } }
+    func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) { session?.started(navigation) }
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) { Task { await session?.finished(navigation) } }
     func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration, for action: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? { nil }
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) { session?.restart() }
     func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) { (message.body as? [String: Any]).map { session?.received($0) } }

@@ -10,6 +10,10 @@ window.Sheet = (() => {
 
   // ---- 数据源 ----
 
+  // 行内用 \x1f 分隔各格，行之间用 \x1e。内容里碰巧有这些字符时，两端都写成 \x1d 加 0、1、2，免得错位
+  const pack = (cells) => cells.map((text) => text.replace(/[\x1d-\x1f]/g, (char) => `\x1d${char.charCodeAt(0) - 0x1d}`)).join('\x1f');
+  const unpack = (line) => { const cells = line.split('\x1f'); return line.includes('\x1d') ? cells.map((text) => text.replace(/\x1d([0-2])/g, (_, n) => String.fromCharCode(0x1d + +n))) : cells; };
+
   /** 文本表格：每行是一段用 \x1f 分隔的文字，显示到时才拆开 */
   class TextSource {
     constructor({ rows, columns }) {
@@ -22,7 +26,7 @@ window.Sheet = (() => {
       let cells = this.cache.get(r);
       if (!cells) {
         if (this.cache.size > 5000) this.cache.clear();
-        this.cache.set(r, cells = (this.lines[r] ?? '').split('\x1f'));
+        this.cache.set(r, cells = unpack(this.lines[r] ?? ''));
       }
       return cells;
     }
@@ -46,7 +50,7 @@ window.Sheet = (() => {
       const cells = this.cells(r);
       while (cells.length <= c) cells.push('');
       cells[c] = text;
-      this.lines[r] = cells.join('\x1f');
+      this.lines[r] = pack(cells);
       this.usedCols = Math.max(this.usedCols, cells.length);
     }
   }
@@ -54,6 +58,9 @@ window.Sheet = (() => {
   const ruler = document.createElement('canvas').getContext('2d');
   ruler.font = '13px -apple-system, "PingFang SC", sans-serif';
   const measure = (text) => ruler.measureText(text).width;
+
+  /** 工作表的范围和一格的字数。旧版 .xls 小得多，超出的写进去会绕回开头，损坏文件 */
+  const limits = (book) => (book.format === 'xls' ? { rows: 65536, cols: 256, length: 32767 } : { rows: 1048576, cols: 16384, length: Infinity });
 
   class BookSource {
     constructor(sheet, book) {
@@ -63,8 +70,8 @@ window.Sheet = (() => {
       data.forEach((row, r) => row?.forEach((cell, c) => { const look = book.styles[cell?.xf]; if (cell && (cell.t !== 'z' || look?.fill || Object.keys(look?.border ?? {}).length)) { this.usedRows = Math.max(this.usedRows, r + 1); this.usedCols = Math.max(this.usedCols, c + 1); } }));
       for (const { e } of sheet.merges) { this.usedRows = Math.max(this.usedRows, e.r + 1); this.usedCols = Math.max(this.usedCols, e.c + 1); }
     }
-    get rowCount() { return Math.min(1048576, Math.max(1, this.usedRows + (readonly ? 0 : SPARE.rows))); }
-    get colCount() { return Math.min(16384, Math.max(1, this.usedCols + (readonly ? 0 : SPARE.cols))); }
+    get rowCount() { return Math.min(limits(this.book).rows, Math.max(1, this.usedRows + (readonly ? 0 : SPARE.rows))); }
+    get colCount() { return Math.min(limits(this.book).cols, Math.max(1, this.usedCols + (readonly ? 0 : SPARE.cols))); }
     cell(r, c) { return this.sheet.data[r]?.[c]; }
     text(r, c) { return Workbook.display(this.cell(r, c)); }
     input(r, c) { return Workbook.editable(this.cell(r, c), this.book.date1904); }
@@ -221,7 +228,7 @@ window.Sheet = (() => {
     };
     const apply = () => {
       // 搜索时只保留搜到的
-      const kept = values.filter((value) => chosen.has(value) && (!box.value.trim() || matching().includes(value)));
+      const kept = matching().filter((value) => chosen.has(value));
       if (kept.length === values.length) columns.delete(c); else columns.set(c, new Set(kept));
       closeFilter(); applyFilter(); grid.paint(); grid.focus(); report();
     };
@@ -250,7 +257,7 @@ window.Sheet = (() => {
       const rows = step === current && grid.view ? grid.view : null, count = rows ? rows.length : data.usedRows;
       for (let i = 0; i < count && hits.length < LIMIT; i++) {
         const r = rows ? rows[i] : i;
-        if (data.lines && !data.lines[r]?.toLowerCase().includes(wanted)) continue;
+        if (data.lines && !data.lines[r]?.toLowerCase().includes(wanted) && !data.lines[r]?.includes('\x1d')) continue;
         for (let c = 0; c < data.usedCols; c++) if (data.text(r, c).toLowerCase().includes(wanted)) hits.push({ sheet: step, r, c });
       }
     }
@@ -282,6 +289,9 @@ window.Sheet = (() => {
     const sheet = sheets[current], data = sheet.source, size = [data.rowCount, data.colCount];
     if (book) {
       if (edits.some(([r, c]) => sheet.sheet.locked.some(({ s, e }) => s.r <= r && r <= e.r && s.c <= c && c <= e.c))) { post('flash', { text: '「表格」的标题行要在 Excel 里修改' }); return; }
+      const most = limits(book);
+      if (edits.some(([r, c]) => r >= most.rows || c >= most.cols)) { post('flash', { text: '超出了工作表的范围' }); return; }
+      if (edits.some(([, , text]) => text.length > most.length)) { post('flash', { text: `旧版 .xls 的一格最多 ${most.length} 个字，没有写入` }); return; }
       const changes = edits.map(([r, c, text]) => {
         const before = data.cell(r, c);
         return { r, c, before, after: Workbook.parse(text, before?.xf === undefined ? likeAbove(data, r, c) ?? before : before, book.date1904) };
@@ -332,18 +342,20 @@ window.Sheet = (() => {
   let saving = null;
   async function save() {
     grid.commit();
+    // 生成要一会儿，期间还可能继续编辑，所以按这一刻的修改写，写了什么才对得上
     const taken = book.sheets.map((sheet) => new Map([...sheet.edits].map(([r, row]) => [r, new Map(row)])));
-    const bytes = await Workbook.save(book);
+    const bytes = await Workbook.save({ ...book, sheets: book.sheets.map((sheet, index) => ({ ...sheet, edits: taken[index] })) });
     saving = { taken, bytes };
     return latin(bytes);
   }
-  /** 写盘成功后，以新文件为准；保存期间的新改动继续保留 */
+  /** 写盘成功后，以新文件为准；保存期间又改过或撤销过的格子和文件不一样，仍算未保存 */
   function saved() {
     book.base = saving.bytes;
-    book.sheets.forEach((sheet, index) => {
+    sheets.forEach(({ sheet, source: data }, index) => {
       for (const [r, row] of saving.taken[index]) for (const [c, cell] of row) {
-        const id = `${sheets.findIndex((s) => s.sheet === sheet)},${r},${c}`, now = sheet.edits.get(r);
-        if (now?.get(c) === cell) { now.delete(c); if (!now.size) sheet.edits.delete(r); book.original.delete(id); } else book.original.set(id, cell);
+        const id = `${index},${r},${c}`, written = cell.gone ? undefined : cell, now = data.cell(r, c), edits = sheet.edits.get(r) ?? new Map();
+        if (now === written) { edits.delete(c); book.original.delete(id); } else { edits.set(c, now ?? { t: 'z', gone: true }); book.original.set(id, written); }
+        if (edits.size) sheet.edits.set(r, edits); else sheet.edits.delete(r);
       }
     });
     saving = null;
@@ -407,7 +419,7 @@ window.Sheet = (() => {
     const fill = rows.length === 1 && rows[0].length === 1;
     if (fill) for (let r = top; r <= bottom; r++) for (let c = left; c <= right; c++) edits.push([grid.rowOf(r), c, rows[0][0]]);
     else rows.forEach((row, i) => { if (!grid.view || top + i < grid.view.length) row.forEach((value, k) => edits.push([grid.rowOf(top + i), left + k, value])); });
-    if (book && edits.some(([r, c]) => r >= 1048576 || c >= 16384)) { post('flash', { text: '超出了工作表的范围' }); return; }
+    if (book && edits.some(([r, c]) => r >= limits(book).rows || c >= limits(book).cols)) { post('flash', { text: '超出了工作表的范围' }); return; }
     edit(edits);
     if (!fill) grid.select(top, left, Math.min(top + rows.length - 1, grid.rows.count - 1), Math.min(left + Math.max(...rows.map((row) => row.length)) - 1, grid.cols.count - 1), false);
   }
@@ -437,11 +449,13 @@ window.Sheet = (() => {
       return numbers.get(style);
     };
     const at = new Map(columns.map((c, i) => [c, i])), line = new Map(rows.map((r, i) => [r, i]));
-    const merges = (grid.view ? [] : data.merges).map(({ s, e }) => [line.get(s.r), at.get(s.c), Math.min(e.r, rows.at(-1)) - s.r + 1, columns.filter((c) => s.c <= c && c <= e.c).length]).filter(([r, c, h, w]) => r !== undefined && c !== undefined && h > 0 && w > 0);
+    // 隐藏的行不画，合并区域的高度只算看得见的行
+    const tall = (from, to) => { let count = 0; for (let r = from; r <= Math.min(to, rows.at(-1)); r++) if (line.has(r)) count++; return count; };
+    const merges = (grid.view ? [] : data.merges).map(({ s, e }) => [line.get(s.r), at.get(s.c), tall(s.r, e.r), columns.filter((c) => s.c <= c && c <= e.c).length]).filter(([r, c, h, w]) => r !== undefined && c !== undefined && h > 0 && w > 0);
     const looks = rows.map((r) => columns.map((c) => look(data.style(r, c))).join(',')).join(';');
     return {
       looks, widths: columns.map((c) => grid.cols.size(c)), head: Math.min(rows.length - 1, Math.max(1, grid.data.freeze[0])), styles: JSON.stringify(styles), merges,
-      heights: rows.map((r) => data.rowHeight(r) ?? 0), text: rows.map((r) => columns.map((c) => data.text(r, c)).join('\x1f')).join('\x1e'),
+      heights: rows.map((r) => data.rowHeight(r) ?? 0), text: rows.map((r) => columns.map((c) => data.text(r, c).replace(/[\x1e\x1f]/g, ' ')).join('\x1f')).join('\x1e'),
     };
   }
 

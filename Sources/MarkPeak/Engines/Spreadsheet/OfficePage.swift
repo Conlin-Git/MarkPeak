@@ -11,8 +11,9 @@ final class OfficePage: NSObject {
 
     /// 自带的脚本和样式
     static var folder = Bundle.main.url(forResource: "office", withExtension: nil, subdirectory: "web")
-    /// 比默认策略更严：不允许行内脚本和 eval，文件里的 javascript: 链接和事件属性都不会执行
-    static let policy = FileSchemeHandler.policy.replacingOccurrences(of: "script-src anypeak-file: file: 'unsafe-inline' 'unsafe-eval' blob:", with: "script-src anypeak-file:")
+    /// 比默认策略更严：只运行自带目录里的脚本，不允许行内脚本和 eval，文件里的 javascript: 链接和事件属性都不会执行。
+    /// 按指令名替换，默认策略的写法调整后也不会失效
+    static let policy = FileSchemeHandler.policy.components(separatedBy: "; ").map { $0.hasPrefix("script-src ") ? "script-src 'self'" : $0.replacingOccurrences(of: " file:", with: "") }.joined(separator: "; ")
 
     /// 点击文件里的网页链接。测试时替换，不真正打开浏览器
     static var openLink: (URL) -> Void = { NSWorkspace.shared.open($0) }

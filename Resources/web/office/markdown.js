@@ -11,6 +11,9 @@ window.toMarkdown = (() => {
   const guard = (line) => line.replace(/^(\s*)(#{1,6}(?=\s|$)|[-+](?=\s|$)|>|={2,}\s*$|-{2,}\s*$)/, '$1\\$2').replace(/^(\s*\d{1,9})([.)])(?=\s|$)/, '$1\\$2');
   const address = (url) => (/[\s()<>]/.test(url) ? url.replace(/[\s()<>]/g, (c) => encodeURIComponent(c).replace('(', '%28').replace(')', '%29')) : url);
 
+  /** 图片是旁边的文件，名字里的 # ? % 等在地址里有特殊含义，要转义。网址里的这些字符不能动 */
+  const local = (path) => path.replace(/[\s()<>#?%[\]\\&]/g, (c) => (c === '(' ? '%28' : c === ')' ? '%29' : encodeURIComponent(c)));
+
   function inline(node, state) {
     let output = '';
     const children = Array.from(node.childNodes);
@@ -19,7 +22,7 @@ window.toMarkdown = (() => {
       if (child.nodeType !== 1) return;
       const tag = child.tagName;
       if (tag === 'BR') output += state.cell || state.heading ? (state.heading ? ' ' : '<br>') : '  \n';
-      else if (tag === 'IMG') { const src = state.image(child.getAttribute('src') ?? ''); if (src) output += `![${escape((child.getAttribute('alt') ?? '').replace(/\s+/g, ' ').trim())}](${address(src)})`; }
+      else if (tag === 'IMG') { const src = state.image(child.getAttribute('src') ?? ''); if (src) output += `![${escape((child.getAttribute('alt') ?? '').replace(/\s+/g, ' ').trim())}](${local(src)})`; }
       else if (tag === 'INPUT') output += child.checked || child.hasAttribute('checked') ? '[x] ' : '[ ] ';
       else if (tag === 'CODE') output += code(child.textContent);
       else if (tag === 'A') output += link(child, state);
@@ -127,7 +130,8 @@ window.toMarkdown = (() => {
   return (html, image) => {
     const { body } = new DOMParser().parseFromString(html, 'text/html'), state = { image }, notes = [];
     for (const item of Array.from(body.querySelectorAll('li[id^="footnote-"], li[id^="endnote-"]'))) {
-      const id = /note-(.+)$/.exec(item.id)[1];
+      const id = /note-(.+)$/.exec(item.id)?.[1];
+      if (!id) continue;
       item.querySelectorAll('a[href^="#footnote-ref"], a[href^="#endnote-ref"]').forEach((back) => back.remove());
       notes.push(`[^${id}]: ${blocks(item, state).join('\n\n').replace(/\n(?=.)/g, '\n    ')}`);
       const parent = item.parentElement;

@@ -65,7 +65,50 @@ final class DelimitedTextTests: XCTestCase {
         table.deleteRows(2..<3)
         XCTAssertEqual(table.text, "a\nb")
         table.insertRows(at: 2, count: 1)
-        XCTAssertEqual(table.text, "a\nb\n")
+        XCTAssertEqual(table.text, "a\nb\n\n")
+    }
+
+    /// 末尾没有换行时删掉最后一行，前面的空行要留下
+    func testDeletingLastRowKeepsBlankRowBefore() {
+        for (source, rows, expected) in [
+            ("a\n\nb", 2..<3, "a\n\n"), ("\nb", 1..<2, "\n"), ("a\n\n\nb", 3..<4, "a\n\n\n"), ("a\n\nb\nc", 2..<4, "a\n\n"), ("a,b\n\nc,d", 2..<3, "a,b\n\n"), ("a\r\n\r\nb", 2..<3, "a\r\n\r\n"),
+            ("a\nb", 1..<2, "a"), ("a,b\nc,d", 1..<2, "a,b"), ("a,b\n,\nc,d", 2..<3, "a,b\n,"), ("a\n\nb\n", 2..<3, "a\n\n"), ("a\n\nb", 1..<2, "a\nb"), ("a\n\nb", 1..<3, "a"), ("a", 0..<1, ""), ("\"\"\nb", 1..<2, "\"\""),
+        ] {
+            var table = DelimitedText(source)
+            let before = table.count
+            table.deleteRows(rows)
+            XCTAssertEqual(table.text, expected, source.debugDescription)
+            XCTAssertEqual(table.count, before - rows.count, source.debugDescription)
+        }
+    }
+
+    /// 只有一列时，末尾的空行要有自己的换行符才算一行
+    func testAppendingBlankRowsToSingleColumn() {
+        for (source, row, count, expected) in [
+            ("a\nb", 2, 1, "a\nb\n\n"), ("a\nb", 2, 3, "a\nb\n\n\n\n"), ("a\nb\n", 2, 1, "a\nb\n\n"), ("a", 1, 1, "a\n\n"), ("a", 0, 1, "\na"),
+            ("", 0, 1, "\n"), ("", 0, 2, "\n\n"), ("a\r\nb", 2, 1, "a\r\nb\r\n\r\n"), ("a\n\n", 2, 1, "a\n\n\n"), ("a\n\n", 1, 1, "a\n\n\n"), ("\n", 1, 1, "\n\n"),
+            ("a,b\nc,d", 2, 1, "a,b\nc,d\n,"), ("a,b\nc,d\n", 2, 2, "a,b\nc,d\n,\n,\n"),
+        ] {
+            var table = DelimitedText(source)
+            let before = table.count
+            table.insertRows(at: row, count: count)
+            XCTAssertEqual(table.text, expected, source.debugDescription)
+            XCTAssertEqual(table.count, before + count, source.debugDescription)
+            XCTAssertEqual(table.packed().filter { $0 == 0x1e }.count, table.count - 1, source.debugDescription)
+        }
+        // 直接在下方输入内容时，末尾有没有换行仍与原来一样
+        XCTAssertEqual(edit("a\nb", [(2, 0, "c")]), "a\nb\nc")
+        XCTAssertEqual(edit("a\nb", [(3, 0, "c")]), "a\nb\n\nc")
+        XCTAssertEqual(edit("a\nb\n", [(2, 0, "c")]), "a\nb\nc\n")
+        XCTAssertEqual(edit("", [(0, 0, "a")]), "a")
+    }
+
+    /// 内容里恰好有分隔用的控制字符时，行列不能错位
+    func testPackingEscapesControlCharacters() {
+        let table = DelimitedText("a\u{1e}1,b\u{1f}2\n\"c\u{1d}0\",d\n")
+        XCTAssertEqual(String(decoding: table.packed(), as: UTF8.self), "a\u{1d}11\u{1f}b\u{1d}22\u{1e}c\u{1d}00\u{1f}d")
+        XCTAssertEqual(String(decoding: table.packed(1..<2), as: UTF8.self), "c\u{1d}00\u{1f}d")
+        XCTAssertEqual(table.fields(0), ["a\u{1e}1", "b\u{1f}2"])
     }
 
     func testDifferenceCoversOnlyChangedRows() {
@@ -130,6 +173,21 @@ final class WorkbookTests: XCTestCase {
             return color.blueComponent > 0.6 && color.redComponent < 0.45
         } }
         XCTAssertTrue(blue)
+    }
+
+    /// 列比左右留白还窄时，数字也要缩小到完整显示，不能只露出几位
+    func testPDFShrinksNumbersInNarrowColumns() throws {
+        for width in [1, 8, 10, 11, 40] {
+            let info: [String: Any] = [
+                "widths": [width, 100], "heights": [20, 20], "head": 1, "merges": [[Int]](), "looks": "0,;0,", "styles": #"[{"number":true,"align":"right"}]"#,
+                "text": "12345678\u{1f}甲\u{1e}87654321\u{1f}乙",
+            ]
+            let page = try XCTUnwrap(PDFDocument(data: XCTUnwrap(SheetPDF(info)).draw(title: "窄"))?.page(at: 0)), string = page.string ?? ""
+            let found = (string as NSString).range(of: "87654321")
+            XCTAssertNotEqual(found.location, NSNotFound, "\(width)：\(string)")
+            guard found.location != NSNotFound, let box = page.selection(for: found)?.bounds(for: page) else { continue }
+            XCTAssertLessThanOrEqual(box.width, CGFloat(width) * 0.75 + 0.5, "\(width)")
+        }
     }
 
     private static let ns = "xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\""
@@ -217,6 +275,193 @@ final class WorkbookTests: XCTestCase {
         XCTAssertEqual(restored, "张三")
         session.canvas.redo(nil)
         try await wait { session.hasUnsavedChanges }
+    }
+
+    /// 页面里的检查工具：没有标记为未保存的格子，文件里必须和界面上一样；标记了的，文件里必须是记下的原值
+    private static let ledger = """
+    const book = Sheet.grid.source.book, look = (cell) => (Workbook.display(cell) === '' ? '' : `${cell.t}:${Workbook.display(cell)}`);
+    const dirty = () => book.sheets.some((sheet) => sheet.edits.size);
+    const check = async (step) => {
+      const disk = await Workbook.open(book.base);
+      book.sheets.forEach((sheet, index) => { for (let r = 0; r < 12; r++) for (let c = 0; c < 6; c++) {
+        const edited = sheet.edits.get(r)?.has(c), found = look(disk.sheets[index].data[r]?.[c]), wanted = look(edited ? book.original.get(`${index},${r},${c}`) : sheet.data[r]?.[c]);
+        if (found !== wanted) throw new Error(`${step}：第 ${index} 张表 ${r},${c} ${edited ? '记下的原值' : '界面上'}是 ${wanted}，文件里是 ${found}`);
+      } });
+    };
+    const store = async () => { await Sheet.save(); Sheet.saved(); };
+
+    """
+    /// 返回空字符串表示没有问题
+    private func audit(_ session: SheetSession, _ script: String) async throws -> String? {
+        try await run(session, "try {\n" + Self.ledger + script + "\nreturn ''; } catch (error) { return error.message; }") as? String
+    }
+
+    func testUndoWhileSavingStaysUnsaved() async throws {
+        let session = try await open(try await workbook("w.xlsx"))
+        let problem = try await audit(session, """
+        const steps = [], type = (text) => Sheet.grid.events.edit([[1, 0, text]]), note = async (step) => { await check(step); steps.push(`${dirty()}`); };
+        type('一'); await Sheet.save(); Sheet.undo(); Sheet.saved(); await note('写盘时撤销');
+        await store(); await note('再存一次'); steps.push(Sheet.grid.source.text(1, 0));
+        type('二'); await Sheet.save(); type('三'); Sheet.saved(); await note('写盘时继续改');
+        Sheet.undo(); await note('撤销到刚存的内容'); Sheet.undo(); await note('撤销到更早'); await store(); await note('再存');
+        type('四'); await Sheet.save(); Sheet.undo(); Sheet.redo(); Sheet.saved(); await note('撤销又重做');
+        type('五'); const work = Sheet.save(); type('六'); await work; Sheet.saved(); await note('生成时继续改'); Sheet.undo(); await note('撤销生成时的修改');
+        type('七'); await Sheet.save(); type('八'); await store(); await note('写盘失败后再存');
+        Sheet.grid.events.edit([[8, 2, '新格']]); await Sheet.save(); Sheet.undo(); Sheet.saved(); await note('撤销新增的格子'); await store(); await note('新格不留在文件里');
+        if (steps.join() !== 'true,false,张三,true,false,true,false,false,true,false,false,true,false') throw new Error(steps.join());
+        """)
+        XCTAssertEqual(problem, "")
+    }
+
+    /// 随机穿插编辑、撤销、重做和保存，任何时候都不能把没写进文件的内容当成已保存
+    func testRandomEditsAroundSavingNeverLoseData() async throws {
+        let error = Self.rows.replacingOccurrences(of: "<row r=\"4\">", with: "<row r=\"3\"><c r=\"A3\" t=\"e\"><v>#N/A</v></c><c r=\"B3\" t=\"b\"><v>1</v></c></row><row r=\"4\">")
+        let made = try await OfficePage.open("sheet.html").call("""
+        const wb = XLSX.utils.book_new(); XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([['甲', 1, true], ['乙', 2.5], [{ t: 'e', v: 42 }, '丙']]), '数据'); XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([['二']]), '第二张');
+        return XLSX.write(wb, { type: 'binary', bookType: 'biff8', bookSST: true });
+        """) as? String
+        let old = folder.appendingPathComponent("random.xls")
+        try XCTUnwrap(made?.data(using: .isoLatin1)).write(to: old)
+        for url in [try await workbook("random.xlsx", rows: error), old] {
+            let session = try await open(url)
+            XCTAssertFalse(session.readonly, session.reason)
+            let problem = try await audit(session, """
+            Sheet.grid.events.edit([[2, 0, '盖住错误值']]); await store(); Sheet.undo(); await store(); await check('撤销回错误值'); Sheet.redo(); Sheet.undo();
+            let seed = 11, saving = false, trail = [];
+            const random = (n) => (seed = seed * 48271 % 2147483647) % n;
+            for (let i = 0; i < 260; i++) {
+              const kind = random(10);
+              if (kind < 4) { if (random(5) === 0) Sheet.show(random(2)); Sheet.grid.events.edit([[random(4), random(3), ['', '7', '文' + i, 'TRUE'][random(4)]]]); trail.push('改'); }
+              else if (kind < 7) { Sheet.undo(); trail.push('撤销'); } else if (kind < 8) { Sheet.redo(); trail.push('重做'); }
+              else if (!saving) { const work = Sheet.save(); if (random(2)) Sheet.undo(); await work; saving = true; trail.push('写'); }
+              else { if (random(4)) Sheet.saved(); saving = false; trail.push('写完'); }
+              if (!saving || random(3) === 0) await check(`${i} ${trail.slice(-8)}`);
+            }
+            await store(); await check('最后');
+            if (dirty()) throw new Error('还有没保存的');
+            """)
+            XCTAssertEqual(problem, "", url.lastPathComponent)
+        }
+    }
+
+    /// 在页面里把一次保存停在写盘之前，做完 during 再继续
+    private func save(_ session: SheetSession, during: () async throws -> Void) async throws {
+        _ = try await run(session, "const real = Sheet.save; Sheet.save = async () => { Sheet.save = real; const text = await real(); await new Promise((go) => { window.go = go; }); return text; }")
+        let work = Task { try await session.save() }
+        try await wait { try await self.run(session, "return !!window.go") as? Bool == true }
+        try await during()
+        _ = try await run(session, "window.go(); delete window.go")
+        try await work.value
+    }
+
+    func testClosingStateWhileSaving() async throws {
+        let url = try await workbook("g.xlsx"), session = try await open(url)
+        _ = try await run(session, "Sheet.grid.events.edit([[1, 0, '甲']])")
+        try await wait { session.hasUnsavedChanges }
+        try await save(session) {
+            session.canvas.undo(nil)
+            try await self.wait { !session.dirty }
+            XCTAssertTrue(session.hasUnsavedChanges, "写完之前不能直接关掉窗口")
+            XCTAssertFalse(session.canSuspend)
+        }
+        XCTAssertTrue(session.hasUnsavedChanges, "文件里是甲，界面上已经撤销")
+        try await session.save()
+        XCTAssertFalse(session.hasUnsavedChanges)
+        let again = try await open(url), shown = try await run(again, "return Sheet.grid.source.text(1, 0)") as? String
+        XCTAssertEqual(shown, "张三")
+
+        // 写盘时开始在另一格输入，还没回车
+        _ = try await run(session, "Sheet.grid.events.edit([[1, 0, '乙']])")
+        try await wait { session.hasUnsavedChanges }
+        try await save(session) { _ = try await self.run(session, "Sheet.grid.select(5, 0); Sheet.grid.begin('type'); Sheet.grid.editor.value = '输入中'; Sheet.grid.changed(true)") }
+        XCTAssertFalse(session.dirty)
+        XCTAssertTrue(session.hasUnsavedChanges, "正在输入的内容还没保存")
+        try await session.save()
+        XCTAssertFalse(session.hasUnsavedChanges)
+        let last = try await open(url), typed = try await run(last, "return [Sheet.grid.source.text(1, 0), Sheet.grid.source.text(5, 0)]") as? [String]
+        XCTAssertEqual(typed, ["乙", "输入中"])
+    }
+
+    func testSavingTwiceAtOnce() async throws {
+        let url = try await workbook("twice.xlsx"), session = try await open(url)
+        for round in 0..<5 {
+            _ = try await run(session, "Sheet.grid.events.edit([[1, 0, '第 \(round) 次']])")
+            try await wait { session.hasUnsavedChanges }
+            async let first: Void = session.save()
+            async let second: Void = session.save()
+            async let third: Void = session.save()
+            _ = try await (first, second, third)
+            XCTAssertFalse(session.hasUnsavedChanges)
+        }
+        try await Task.sleep(for: .milliseconds(400))
+        XCTAssertFalse(session.conflict, "自己写盘不算外部修改")
+        XCTAssertEqual(session.phase, .ready)
+        let again = try await open(url), shown = try await run(again, "return Sheet.grid.source.text(1, 0)") as? String
+        XCTAssertEqual(shown, "第 4 次")
+    }
+
+    func testFailedSaveCanBeRetried() async throws {
+        let url = try await workbook("f.xlsx"), session = try await open(url), original = try Data(contentsOf: url)
+        _ = try await run(session, "Sheet.grid.events.edit([[1, 0, '甲']])")
+        try await wait { session.hasUnsavedChanges }
+        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: folder.path)
+        do { try await session.save(); XCTFail("目录不能写时应该失败") } catch {}
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: folder.path)
+        XCTAssertEqual(try Data(contentsOf: url), original)
+        XCTAssertTrue(session.hasUnsavedChanges)
+        XCTAssertFalse(session.conflict)
+        try await session.save()
+        XCTAssertFalse(session.hasUnsavedChanges)
+        let again = try await open(url), shown = try await run(again, "return Sheet.grid.source.text(1, 0)") as? String
+        XCTAssertEqual(shown, "甲")
+    }
+
+    func testExternalChangeWhileGeneratingIsNotOverwritten() async throws {
+        let url = try await workbook("e.xlsx"), session = try await open(url)
+        let other = try await workbook("other.xlsx", rows: "<row r=\"1\"><c r=\"A1\"><v>9</v></c></row>"), theirs = try Data(contentsOf: other)
+        _ = try await run(session, "Sheet.grid.events.edit([[1, 0, '我的']])")
+        try await wait { session.hasUnsavedChanges }
+        do {
+            try await save(session) { try theirs.write(to: url, options: .atomic) }
+            XCTFail("不应该覆盖")
+        } catch { XCTAssertTrue(session.conflict) }
+        XCTAssertEqual(try Data(contentsOf: url), theirs)
+        XCTAssertTrue(session.hasUnsavedChanges)
+        // 写完之后的外部修改照常发现
+        session.useDisk()
+        try await wait { session.phase == .ready }
+        _ = try await run(session, "Sheet.grid.events.edit([[1, 0, '再改']])")
+        try await wait { session.hasUnsavedChanges }
+        try await session.save()
+        try theirs.write(to: url, options: .atomic)
+        try await wait { guard session.phase == .ready, session.canvas.web != nil else { return false }; return try await self.run(session, "return Sheet.grid.source.text(1, 0)") as? String == "" }
+        XCTAssertFalse(session.conflict)
+    }
+
+    func testLegacyExcelLimits() async throws {
+        let made = try await OfficePage.open("sheet.html").call("""
+        const ws = XLSX.utils.aoa_to_sheet([['甲', '乙']]); ws.A65520 = { t: 's', v: '接近末尾' }; ws.IU1 = { t: 's', v: '最右' }; ws['!ref'] = 'A1:IU65520';
+        const wb = XLSX.utils.book_new(); XLSX.utils.book_append_sheet(wb, ws, '数据');
+        return XLSX.write(wb, { type: 'binary', bookType: 'biff8', bookSST: true });
+        """) as? String
+        let url = folder.appendingPathComponent("limit.xls")
+        try XCTUnwrap(made?.data(using: .isoLatin1)).write(to: url)
+        let session = try await open(url)
+        XCTAssertFalse(session.readonly, session.reason)
+        let size = try await run(session, "return [Sheet.grid.rows.count, Sheet.grid.cols.count]") as? [Int]
+        XCTAssertEqual(size, [65536, 256])
+        _ = try await run(session, "Sheet.grid.events.edit([[65536, 0, '超出']]); Sheet.grid.events.edit([[0, 256, '超出']]); Sheet.grid.events.edit([[1, 0, '长'.repeat(32768)]]); Sheet.grid.select(65535, 0); Sheet.paste('一\\n二'); Sheet.grid.select(0, 255); Sheet.paste('一\\t二')")
+        let edited = try await run(session, "return Sheet.grid.source.book.sheets[0].edits.size") as? Int
+        XCTAssertEqual(edited, 0)
+        _ = try await run(session, "Sheet.grid.events.edit([[65535, 255, '角落'], [1, 0, '长'.repeat(32767)]])")
+        try await wait { session.hasUnsavedChanges }
+        try await session.save()
+        let again = try await open(url), shown = try await run(again, "const s = Sheet.grid.source; return [s.text(0, 0), s.text(65519, 0), s.text(0, 254), s.text(65535, 255), String(s.text(1, 0).length)]") as? [String]
+        XCTAssertEqual(shown, ["甲", "接近末尾", "最右", "角落", "32767"])
+        // xlsx 的范围不变
+        let modern = try await open(try await workbook("limit.xlsx"))
+        _ = try await run(modern, "Sheet.grid.events.edit([[70000, 300, '远处']])")
+        try await wait { modern.hasUnsavedChanges }
     }
 
     func testContentThatCannotSurviveIsReadonly() async throws {
@@ -330,6 +575,183 @@ final class WorkbookTests: XCTestCase {
         XCTAssertFalse(session.hasUnsavedChanges, "文本表格由系统文稿保存")
     }
 
+    /// 结束网页进程，模拟内容太大时的崩溃
+    private func crash(_ session: SheetSession) { if let pid = session.canvas.web?.value(forKey: "_webProcessIdentifier") as? Int32, pid > 0 { kill(pid, SIGKILL) } }
+
+    /// 没载入完就关闭，或关闭后马上又打开：之前那次的结果不能算数
+    func testClosingWhileLoading() async throws {
+        let csv = folder.appendingPathComponent("close.csv")
+        try Data("甲,乙\n1,2\n".utf8).write(to: csv)
+        for url in [try await workbook("close.xlsx"), csv] {
+            let session = SheetSession(url: url)
+            session.start(nil)
+            try await wait { session.canvas.web != nil }
+            session.close()
+            try await Task.sleep(for: .milliseconds(300))
+            XCTAssertEqual(session.phase, .loading, "\(url.pathExtension) 已经关闭")
+            XCTAssertFalse(session.isSuspended)
+            session.start(nil)
+            try await wait { session.canvas.web != nil }
+            session.close()
+            session.start(nil)
+            try await wait { XCTAssertFalse(session.isSuspended, "显示为就绪，网页却还没有"); return session.phase == .ready }
+            let shown = try await run(session, "return Sheet.grid.source.text(0, 0)") as? String
+            XCTAssertEqual(shown, url == csv ? "甲" : "姓名")
+        }
+    }
+
+    func testCrashWhileLoadingRetriesOnce() async throws {
+        let url = try await workbook("crash.xlsx"), once = SheetSession(url: url)
+        once.start(nil)
+        try await wait { once.canvas.web != nil }
+        crash(once)
+        try await wait { once.phase == .ready }
+        // 显示出来之后崩溃，照常重新载入
+        crash(once)
+        try await wait { once.phase == .loading }
+        try await wait { once.phase == .ready }
+        let shown = try await run(once, "return Sheet.grid.source.text(1, 0)") as? String
+        XCTAssertEqual(shown, "张三")
+
+        let always = SheetSession(url: url)
+        always.start(nil)
+        var last: WKWebView?, crashes = 0
+        try await wait {
+            if let web = always.canvas.web, web !== last { last = web; crashes += 1; self.crash(always) }
+            return always.phase == .unreadable
+        }
+        try await Task.sleep(for: .milliseconds(500))
+        XCTAssertEqual(crashes, 2, "不反复重来")
+        XCTAssertEqual(always.phase, .unreadable)
+        XCTAssertNil(always.canvas.web)
+    }
+
+    func testReleasingRemovesEventMonitor() async throws {
+        let url = folder.appendingPathComponent("monitor.csv")
+        try Data("甲\n".utf8).write(to: url)
+        let method = try XCTUnwrap(class_getClassMethod(NSEvent.self, #selector(NSEvent.removeMonitor(_:)))), original = method_getImplementation(method)
+        typealias Remove = @convention(c) (AnyClass, Selector, Any) -> Void
+        var removed = 0
+        let counting: @convention(block) (AnyClass, Any) -> Void = { removed += 1; unsafeBitCast(original, to: Remove.self)($0, #selector(NSEvent.removeMonitor(_:)), $1) }
+        method_setImplementation(method, imp_implementationWithBlock(counting))
+        defer { method_setImplementation(method, original) }
+        weak var kept: SheetSession?
+        do { kept = try await open(url) }
+        try await wait { kept == nil }
+        XCTAssertEqual(removed, 1)
+    }
+
+    /// 表格部件写坏了的文件仍能查看，但弄不清标题行在哪里，不让修改
+    func testDamagedTableStillOpens() async throws {
+        let rels = { (body: String) in "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\(body)</Relationships>" }
+        let table = "<Relationship Id=\"rId1\" Type=\"\(Self.rels)/table\" Target=\"../tables/table1.xml\"/>", part = "xl/worksheets/_rels/sheet1.xml.rels"
+        let cases: [(String, [String: String], Bool)] = [
+            ("表格是空的", [part: rels(table), "xl/tables/table1.xml": "<x/>"], true),
+            ("表格没有范围", [part: rels(table), "xl/tables/table1.xml": "<table \(Self.ns) id=\"1\" name=\"a\"/>"], true),
+            ("表格正常", [part: rels(table), "xl/tables/table1.xml": "<table \(Self.ns) id=\"1\" name=\"a\" ref=\"A1:B2\"/>"], false),
+        ]
+        for (index, (name, extra, readonly)) in cases.enumerated() {
+            let session = try await open(try await workbook("d\(index).xlsx", extra: extra))
+            XCTAssertEqual(session.phase, .ready, name)
+            guard session.phase == .ready else { continue }
+            XCTAssertEqual(session.readonly, readonly, name)
+            let shown = try await run(session, "return [Sheet.grid.source.text(1, 0), String(Sheet.grid.source.sheet.locked.length)]") as? [String]
+            XCTAssertEqual(shown, ["张三", name == "表格正常" ? "1" : "0"], name)
+        }
+    }
+
+    /// 几万个不同的值里搜索后确认筛选，不能卡住
+    func testFilteringManyValuesIsFast() async throws {
+        let url = folder.appendingPathComponent("many.csv")
+        try Data((["编号"] + (0..<30_000).map { "订单 \($0)" }).joined(separator: "\n").utf8).write(to: url)
+        let session = try await open(url)
+        let result = try await run(session, """
+        Sheet.filter(true); Sheet.grid.events.filter(0, { left: 0, top: 0 });
+        const panel = document.querySelector('.filter-panel'), box = panel.querySelector('input'); box.value = '订单 1'; box.oninput();
+        const start = performance.now(); panel.querySelector('.main').click();
+        return [performance.now() - start, Sheet.grid.view.length, Sheet.grid.source.text(Sheet.grid.view[1], 0), Sheet.grid.source.text(Sheet.grid.view.at(-1), 0)];
+        """) as? [Any]
+        let time = try XCTUnwrap(result?[0] as? Double)
+        XCTAssertEqual(result?[1] as? Int, 11_112)
+        XCTAssertEqual(result?[2] as? String, "订单 1")
+        XCTAssertEqual(result?[3] as? String, "订单 19999")
+        XCTAssertLessThan(time, 1500)
+    }
+
+    private func lines(_ session: SheetSession) async throws -> [String] {
+        try await run(session, "const s = Sheet.grid.source; return s.lines.map((_, r) => Array.from({ length: s.usedCols }, (_, c) => s.text(r, c)).join('|'))") as? [String] ?? []
+    }
+
+    /// 连续撤销、撤销后马上再改：表格、界面和文稿始终是同一份内容
+    func testSyncingInQuickSuccession() async throws {
+        let url = folder.appendingPathComponent("sync.csv"), rows = (0..<3000).map { "\($0),值 \($0)" }, source = rows.joined(separator: "\n") + "\n"
+        try Data(source.utf8).write(to: url)
+        var text = source
+        let session = try await open(url, text: source) { text = $0 }
+        func changed(_ change: (inout [String]) -> Void) -> String { var next = rows; change(&next); return next.joined(separator: "\n") + "\n" }
+        let first = changed { $0.removeSubrange(10..<20) }, second = changed { $0.removeSubrange(2000..<2005); $0.removeSubrange(10..<20) }
+        session.sync(first)
+        session.sync(second)
+        try await wait { session.table?.text == second }
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertEqual(session.table?.text, second)
+        var shown = try await lines(session)
+        XCTAssertEqual(shown, second.split(separator: "\n").map { $0.replacingOccurrences(of: ",", with: "|") })
+
+        // 同步还没算完，用户又插了一行：以用户的操作为准，不能被旧结果盖掉
+        session.sync(source)
+        session.restructure(.rowAbove)
+        let mine = text
+        try await Task.sleep(for: .milliseconds(400))
+        XCTAssertEqual(session.table?.text, mine)
+        shown = try await lines(session)
+        XCTAssertEqual(shown, mine.split(separator: "\n").map { $0.replacingOccurrences(of: ",", with: "|") })
+        session.sync(source)
+        try await wait { session.table?.text == source }
+        // 撤销后马上重做，内容又回到现在这样
+        session.sync(first)
+        session.sync(source)
+        try await Task.sleep(for: .milliseconds(400))
+        XCTAssertEqual(session.table?.text, source)
+        shown = try await lines(session)
+        XCTAssertEqual(shown.count, rows.count)
+    }
+
+    func testControlCharactersInCells() async throws {
+        let url = folder.appendingPathComponent("control.csv"), source = "名称,值\n含\u{1e}记录,含\u{1f}单元\n末行,含\u{1d}1组\n"
+        try Data(source.utf8).write(to: url)
+        var text = source
+        let session = try await open(url, text: source) { text = $0 }
+        let shown = try await run(session, "const s = Sheet.grid.source; return [String(s.usedRows), s.text(1, 0), s.text(1, 1), s.text(2, 0), s.text(2, 1), String(Sheet.find('末行').count), String(Sheet.find('含\\x1f单').count)]") as? [String]
+        XCTAssertEqual(shown, ["3", "含\u{1e}记录", "含\u{1f}单元", "末行", "含\u{1d}1组", "1", "1"])
+        _ = try await run(session, "Sheet.grid.events.edit([[2, 0, '新\\x1f行']])")
+        try await wait { text != source }
+        XCTAssertEqual(text, source.replacingOccurrences(of: "末行", with: "新\u{1f}行"), "改的是对应的那一行")
+        let edited = try await run(session, "const s = Sheet.grid.source; s.cache.clear(); return [s.text(2, 0), s.text(2, 1)]") as? [String]
+        XCTAssertEqual(edited, ["新\u{1f}行", "含\u{1d}1组"])
+        session.sync(source)
+        try await wait { try await self.run(session, "return Sheet.grid.source.text(2, 0)") as? String == "末行" }
+        let csv = folder.appendingPathComponent("out.csv"), pdf = folder.appendingPathComponent("out.pdf")
+        try await session.writeCSV(to: csv)
+        XCTAssertEqual(String(decoding: try Data(contentsOf: csv).dropFirst(3), as: UTF8.self), source.replacingOccurrences(of: "\n", with: "\r\n"))
+        try await session.writePDF(to: pdf)
+        let printed = PDFTextRepair.plain(PDFDocument(url: pdf)?.string ?? "")
+        for part in ["记录", "单元", "末行"] { XCTAssertTrue(printed.contains(part), printed) }
+    }
+
+    /// 合并区域里有隐藏的行时，下面的行照常画出来
+    func testMergesSkipHiddenRowsInPDF() async throws {
+        let rows = (1...6).map { "<row r=\"\($0)\"\($0 == 3 || $0 == 4 ? " hidden=\"1\"" : "")><c r=\"A\($0)\"><v>\($0)00\($0)</v></c><c r=\"B\($0)\"><v>\($0)11\($0)</v></c></row>" }.joined()
+        let session = try await open(try await workbook("m.xlsx", rows: rows, tail: "<mergeCells count=\"1\"><mergeCell ref=\"A2:A4\"/></mergeCells>"))
+        let merges = try await run(session, "return Sheet.pages().merges") as? [[Int]]
+        XCTAssertEqual(merges, [[1, 0, 1, 1]])
+        let pdf = folder.appendingPathComponent("m.pdf")
+        try await session.writePDF(to: pdf)
+        let printed = PDFDocument(url: pdf)?.string ?? ""
+        for part in ["2002", "5005", "6006", "5115"] { XCTAssertTrue(printed.contains(part), "\(part)：\(printed)") }
+        XCTAssertFalse(printed.contains("3113"))
+    }
+
     func testFilterFindAndExport() async throws {
         let url = folder.appendingPathComponent("f.csv"), rows = (1...300).map { "\($0),\($0 % 3 == 0 ? "甲" : "乙"),第 \($0) 行" }
         try Data((["编号,组,说明"] + rows).joined(separator: "\n").utf8).write(to: url)
@@ -380,5 +802,19 @@ final class WorkbookTests: XCTestCase {
         return [await blocked(() => fetch('https://example.com')), image, await blocked(async () => new Function('return 1')()), window.hacked === undefined];
         """) as? [Bool]
         XCTAssertEqual(result, [true, true, true, true])
+    }
+
+    /// 只运行自带目录里的脚本，同一协议下其他地址给出的脚本也不行
+    func testOnlyBundledScriptsRun() async throws {
+        let page = try await OfficePage.open("sheet.html")
+        let token = page.files.register(.provider { _ in (Data("window.hacked = 1".utf8), "text/javascript") })
+        let result = try await page.call("""
+        const load = (src) => new Promise((done) => { const s = document.createElement('script'); s.src = src; s.onload = () => done(true); s.onerror = () => done(false); document.head.append(s); });
+        return [await load('markdown.js'), typeof window.toMarkdown === 'function', await load(foreign), window.hacked === undefined];
+        """, ["foreign": FileSchemeHandler.url(token, "a.js").absoluteString]) as? [Bool]
+        XCTAssertEqual(result, [true, true, false, true])
+        XCTAssertFalse(OfficePage.policy.contains(" file:"))
+        XCTAssertFalse(OfficePage.policy.contains("unsafe-eval"))
+        XCTAssertEqual(OfficePage.policy.components(separatedBy: "script-src").count, 2)
     }
 }

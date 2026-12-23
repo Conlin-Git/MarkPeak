@@ -13,8 +13,8 @@ window.Word = (() => {
         className: 'docx', ignoreLastRenderedPageBreak: false, renderAltChunks: false, experimental: true, renderComments: false,
       });
       clean(root);
-      // 有些软件生成的文档没写纸张大小，按 A4 显示
-      for (const page of root.querySelectorAll('section.docx')) if (!page.style.width) Object.assign(page.style, { width: '595.3pt', minHeight: '841.9pt', padding: page.style.padding || '72pt 90pt' });
+      // 有些软件生成的文档没写纸张大小，或写成 0，按 A4 显示
+      for (const page of root.querySelectorAll('section.docx')) if (!(parseFloat(page.style.width) > 0)) Object.assign(page.style, { width: '595.3pt', minHeight: '841.9pt', padding: page.style.padding || '72pt 90pt' });
       headings = outline(doc);
     } else {
       // 只取样式和正文，放进自己的纸面
@@ -38,8 +38,9 @@ window.Word = (() => {
     node.querySelectorAll('script, iframe, frame, object, embed, form, link, meta, base').forEach((el) => el.remove());
     for (const el of node.querySelectorAll('*')) for (const { name } of Array.from(el.attributes)) if (/^on|^srcdoc$/i.test(name)) el.removeAttribute(name);
     for (const el of node.querySelectorAll('a[href], [*|href]')) {
-      const href = (el.getAttribute('href') ?? el.getAttribute('xlink:href') ?? '').trim();
-      if (el.tagName.toLowerCase() === 'a' && !/^(https?:|mailto:|#.)/i.test(href)) el.removeAttribute('href');
+      if (el.tagName.toLowerCase() !== 'a') continue;
+      // SVG 里的链接还可以写成 xlink:href，两种都要查
+      for (const link of Array.from(el.attributes)) if (link.localName === 'href' && !/^(https?:|mailto:|#.)/i.test(link.value.trim())) el.removeAttributeNode(link);
     }
   }
 

@@ -52,7 +52,7 @@ final class WordSession: ViewerSession, Suspendable {
         guard work == nil else { return }
         watcher = FileWatcher(url) { [weak self] in self?.fileChanged() }
         WebViewPool.shared.add(self)
-        work = Task { await build() }
+        rebuild()
     }
 
     func close() {
@@ -64,6 +64,12 @@ final class WordSession: ViewerSession, Suspendable {
         canvas.show(nil)
     }
 
+    /// 重新载入网页。还没完成的那次作废，免得它的结果盖掉这一次
+    private func rebuild() {
+        work?.cancel()
+        work = Task { await build() }
+    }
+
     private func build() async {
         let url = url
         stamp = OfficeFiles.stamp(url)
@@ -72,6 +78,7 @@ final class WordSession: ViewerSession, Suspendable {
             if !isDocx {
                 // docx 加密后也是这种容器，系统读不出文字
                 legacy = await Task.detached(priority: .userInitiated) { LegacyDocument.read(url) }.value
+                guard !Task.isCancelled else { return }
                 guard legacy != nil else { phase = url.pathExtension.lowercased().hasPrefix("doc") && url.pathExtension.count == 4 ? .locked : .unreadable; return }
             }
             let page = try await OfficePage.open("word.html")
@@ -91,10 +98,13 @@ final class WordSession: ViewerSession, Suspendable {
             file = FileSchemeHandler.url(page.files.register(source)).absoluteString
             let options: [String: Any] = ["url": file, "kind": isDocx ? "docx" : "html"]
             let result = try await page.call("return await Word.load({ ...options, state: state ? JSON.parse(state) : null })", ["options": options, "state": state ?? ""]) as? [String: Any] ?? [:]
+            guard !Task.isCancelled else { return }
             outline = (result["outline"] as? [[String: Any]] ?? []).enumerated().map { Heading(id: $0, level: ($1["level"] as? NSNumber)?.intValue ?? 1, title: $1["text"] as? String ?? "") }
             phase = .ready
             if find.visible { find.run() } else if let window = canvas.window, window.firstResponder === window { window.makeFirstResponder(page.web) }
         } catch {
+            // 已经关闭或重新载入，这次的失败不算
+            guard !Task.isCancelled else { return }
             page = nil
             canvas.show(nil)
             phase = .unreadable
@@ -106,7 +116,7 @@ final class WordSession: ViewerSession, Suspendable {
         stamp = OfficeFiles.stamp(url)
         guard page != nil else { return }
         phase = .loading
-        work = Task { await build() }
+        rebuild()
     }
 
     private func ask(_ script: String, _ arguments: [String: Any] = [:]) async -> [String: Any]? {
@@ -177,16 +187,16 @@ final class WordSession: ViewerSession, Suspendable {
         panel.nameFieldStringValue = "\(name).md"
         panel.allowedContentTypes = [.markdownText]
         panel.message = "原文件所在的文件夹不能写入，请选择保存位置。图片会放在旁边的 assets 文件夹。"
-        panel.beginSheetModal(for: window) { [weak self] in if $0 == .OK, let target = panel.url { self?.convert(to: target) } }
+        panel.beginSheetModal(for: window) { [weak self] in if $0 == .OK, let target = panel.url { self?.convert(to: target, replacing: true) } }
     }
 
-    private func convert(to target: URL) {
+    private func convert(to target: URL, replacing: Bool = false) {
         converting = true
         shell.flash("正在转换…", keep: true)
         Task {
             defer { converting = false }
             do {
-                let count = try await writeMarkdown(to: target)
+                let count = try await writeMarkdown(to: target, replacing: replacing)
                 shell.flash(count == 0 ? "已转为「\(target.lastPathComponent)」" : "已转为「\(target.lastPathComponent)」，\(count) 张图片在 assets 文件夹")
                 Workspace.open(target, beside: shell.window)
             } catch {
@@ -196,9 +206,9 @@ final class WordSession: ViewerSession, Suspendable {
         }
     }
 
-    /// 返回写出的图片数量
+    /// 返回写出的图片数量。replacing：用户在存储面板里确认过替换已有的文件
     @discardableResult
-    func writeMarkdown(to target: URL) async throws -> Int {
+    func writeMarkdown(to target: URL, replacing: Bool = false) async throws -> Int {
         if isSuspended { resume(); await work?.value }
         guard let page else { throw OfficePage.Failure(message: "文档还没有打开。") }
         let name = target.deletingPathExtension().lastPathComponent
@@ -207,7 +217,7 @@ final class WordSession: ViewerSession, Suspendable {
             throw OfficePage.Failure(message: "没有可以转换的内容。")
         }
         let images = (result["images"] as? [[String: String]] ?? []).compactMap { item in item["src"].flatMap { src in item["data"]?.data(using: .isoLatin1).map { (src, $0) } } }
-        try await Task.detached(priority: .userInitiated) { try MarkdownDraft.write(markdown, images: images, to: target) }.value
+        try await Task.detached(priority: .userInitiated) { try MarkdownDraft.write(markdown, images: images, to: target, replacing: replacing) }.value
         return images.count
     }
 
@@ -223,11 +233,11 @@ final class WordSession: ViewerSession, Suspendable {
     func resume() {
         guard isSuspended else { return }
         phase = .loading
-        work = Task { await build() }
+        rebuild()
     }
 }
 
-/// 把转换结果写成 Markdown 文件和旁边的 assets 图片，不覆盖任何已有文件
+/// 把转换结果写成 Markdown 文件和旁边的 assets 图片。除了用户确认替换的文稿，不覆盖任何已有文件
 enum MarkdownDraft {
     /// 图片名的前半部分。assets 里已经有同名开头的图片时换一个
     static func prefix(_ name: String, in folder: URL) -> String {
@@ -238,7 +248,7 @@ enum MarkdownDraft {
         return prefix
     }
 
-    static func write(_ markdown: String, images: [(String, Data)], to target: URL) throws {
+    static func write(_ markdown: String, images: [(String, Data)], to target: URL, replacing: Bool = false) throws {
         let folder = target.deletingLastPathComponent()
         var written: [URL] = []
         do {
@@ -248,7 +258,7 @@ enum MarkdownDraft {
                 try data.write(to: file, options: .withoutOverwriting)
                 written.append(file)
             }
-            try Data(markdown.utf8).write(to: target, options: .withoutOverwriting)
+            try Data(markdown.utf8).write(to: target, options: replacing ? .atomic : .withoutOverwriting)
         } catch {
             written.forEach { try? FileManager.default.removeItem(at: $0) }
             throw error
