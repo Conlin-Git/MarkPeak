@@ -39,6 +39,7 @@ private struct AssetToolbar<Session: ViewerSession>: View {
         HStack(spacing: 4) {
             if session.capabilities.contains(.hasOutline) {
                 Button(action: session.toggleOutline) { Image(systemName: "list.bullet.indent") }
+                    .keyboardShortcut("o", modifiers: [.command, .shift])
                     .accessibilityLabel("目录").hint("目录（⇧⌘O）")
             }
             if session.capabilities.contains(.convertToMD) {
