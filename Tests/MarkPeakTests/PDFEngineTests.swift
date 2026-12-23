@@ -377,7 +377,159 @@ final class PDFEngineTests: XCTestCase {
         XCTAssertTrue(session.canEdit)
     }
 
+    /// 只设了权限密码的文件不输密码也能打开。解除限制后，固化要真的生效，重新读取后也不能退回只读
+    func testOwnerPasswordSurvivesFlattenAndDiscard() async throws {
+        let few = NSNumber(value: PDFAccessPermissions.allowsLowQualityPrinting.rawValue), sign = try signature()
+        for user in [nil, "open"] {
+            var options: [PDFDocumentWriteOption: Any] = [.ownerPasswordOption: "own", .accessPermissionsOption: few]
+            options[.userPasswordOption] = user
+            let file = try locked(options), session = await opened(file, password: user)
+            XCTAssertTrue(session.isRestricted)
+            XCTAssertTrue(session.unlockEditing("own"))
+            for index in 0..<4 {
+                let page = session.document!.page(at: index)!, crop = page.bounds(for: .cropBox)
+                session.place(sign, on: page, at: CGPoint(x: crop.midX, y: crop.midY))
+            }
+            let shown = (0..<4).map { region(session.document!.page(at: $0)!, isRed) }
+            try await session.save(flattens: true)
+            XCTAssertTrue(session.canEdit, "固化后仍可编辑")
+            session.rotate([session.document!.page(at: 0)!], by: 90)
+            session.discardChanges()
+            for _ in 0..<100 where session.document?.page(at: 0)?.rotation != 0 { try await Task.sleep(for: .milliseconds(20)) }
+            XCTAssertEqual(session.document?.page(at: 0)?.rotation, 0)
+            XCTAssertTrue(session.canEdit, "放弃修改后仍可编辑")
+            let plain = folder.appendingPathComponent("无密码-\(user ?? "").pdf")
+            try await session.write(to: plain, removesPassword: true)
+            XCTAssertEqual(PDFDocument(url: plain)?.isEncrypted, false)
+
+            // 别人打开时限制还在，签名已经画进页面
+            let saved = try XCTUnwrap(PDFDocument(url: file))
+            XCTAssertEqual(saved.isLocked, user != nil)
+            if let user { saved.unlock(withPassword: user) }
+            XCTAssertNotEqual(saved.permissionsStatus, .owner)
+            XCTAssertFalse(saved.allowsDocumentChanges)
+            for index in 0..<4 {
+                XCTAssertEqual(saved.page(at: index)?.annotations.compactMap(\.type), ["Link"], "第 \(index + 1) 页签名不再是批注")
+                XCTAssertEqual(saved.page(at: index)?.rotation, index * 90)
+                assertClose(region(saved.page(at: index)!, isRed), shown[index], "第 \(index + 1) 页签名位置")
+            }
+        }
+    }
+
+    /// 没有输过权限密码的，重新读取后限制照旧；打开密码就是权限密码的，一直可以编辑
+    func testReloadDoesNotLiftRestrictions() async throws {
+        let few = NSNumber(value: PDFAccessPermissions.allowsLowQualityPrinting.rawValue)
+        let cases: [(options: [PDFDocumentWriteOption: Any], password: String?, edits: Bool)] = [
+            ([:], nil, true),
+            ([.userPasswordOption: "open", .ownerPasswordOption: "open"], "open", true),
+            ([.ownerPasswordOption: "own", .accessPermissionsOption: few], nil, false),
+            ([.userPasswordOption: "open", .ownerPasswordOption: "own", .accessPermissionsOption: few], "open", false),
+        ]
+        for (index, item) in cases.enumerated() {
+            let session = await opened(try locked(item.options), password: item.password)
+            XCTAssertEqual(session.canEdit, item.edits, "第 \(index) 种")
+            if !item.edits { XCTAssertFalse(session.unlockEditing("nope")) }
+            await session.load()
+            guard case .ready = session.stage else { XCTFail("第 \(index) 种不应再问密码"); continue }
+            XCTAssertEqual(session.canEdit, item.edits, "重新读取后，第 \(index) 种")
+        }
+    }
+
     // MARK: 保存
+
+    /// 后台写盘时窗口还在读同一份文档，这期间后台不能改动它的批注
+    func testSavingNeverChangesLiveAnnotationsInBackground() async throws {
+        let name = NSSelectorFromString("_setVarious:forAnnotationKey:")
+        guard let method = class_getInstanceMethod(PDFAnnotation.self, name) else { throw XCTSkip("这个系统版本的 PDFKit 没有这个方法") }
+        typealias Original = @convention(c) (PDFAnnotation, Selector, AnyObject?, AnyObject) -> Bool
+        let original = method_getImplementation(method), call = unsafeBitCast(original, to: Original.self), log = ChangeLog()
+        let spy: @convention(block) (PDFAnnotation, AnyObject?, AnyObject) -> Bool = { annotation, value, key in
+            if !Thread.isMainThread { log.add(annotation.page?.document, "\(annotation.type ?? "") \(key)") }
+            return call(annotation, name, value, key)
+        }
+        method_setImplementation(method, imp_implementationWithBlock(spy))
+        defer { method_setImplementation(method, original) }
+
+        // 刚打开、链接还没读完就保存
+        let quick = PDFSession(url: try raw())
+        await quick.load()
+        XCTAssertFalse(quick.scanned)
+        quick.rotate([quick.document!.page(at: 0)!], by: 90)
+        var ready: Bool?
+        let watch = quick.$isBusy.dropFirst().sink { if $0 { ready = quick.scanned } }
+        try await quick.save()
+        watch.cancel()
+        XCTAssertEqual(ready, true, "写盘前要先读完链接")
+        XCTAssertEqual(log.changes(in: quick.document), [])
+        let links = PDFDocument(url: quick.fileURL!)!
+        XCTAssertEqual((0..<4).map { links.page(at: $0)!.annotations.first?.jump?.page.map(links.index(for:)) }, [1, 2, 3, 0])
+
+        // 带勾选框的表单
+        let draft = PDFDocument(url: try raw(rotates: [0, 0]))!, form = folder.appendingPathComponent("form.pdf")
+        for index in 0..<2 {
+            let box = PDFAnnotation(bounds: CGRect(x: 0, y: 200, width: 30, height: 30), forType: .widget, withProperties: nil)
+            box.widgetFieldType = .button
+            box.widgetControlType = .checkBoxControl
+            box.fieldName = "同意\(index)"
+            box.buttonWidgetStateString = "Yes"
+            box.buttonWidgetState = index == 0 ? .onState : .offState
+            draft.page(at: index)!.addAnnotation(box)
+        }
+        XCTAssertTrue(draft.write(to: form))
+        let session = await opened(form)
+        session.merge([try raw()], at: 2)
+        session.addNote(at: CGPoint(x: 100, y: 300), on: session.document!.page(at: 1)!)
+        for flattens in [false, true] {
+            let document = session.document
+            if flattens { session.place(try signature(), on: document!.page(at: 0)!, at: CGPoint(x: 200, y: 500)) }
+            try await session.save(flattens: flattens)
+            XCTAssertEqual(log.changes(in: document), [])
+            let saved = try XCTUnwrap(PDFDocument(url: form))
+            XCTAssertEqual(saved.pageCount, 6)
+            XCTAssertEqual((0..<2).map { index in saved.page(at: index)!.annotations.first { $0.type == "Widget" }?.buttonWidgetState }, [.onState, .offState], "勾选状态不变")
+            XCTAssertTrue(saved.page(at: 1)!.annotations.contains(where: \.isNote))
+        }
+    }
+    private final class ChangeLog: @unchecked Sendable {
+        private let lock = NSLock()
+        private var items: [(PDFDocument?, String)] = []
+        func add(_ document: PDFDocument?, _ text: String) { lock.withLock { items.append((document, text)) } }
+        func changes(in document: PDFDocument?) -> [String] { lock.withLock { items.filter { $0.0 === document }.map(\.1) } }
+    }
+
+    /// 正拖着签名时按 ⌘S：保存开始时停在哪里就存哪里，不能丢了位置还标成已保存
+    func testDraggingSignatureAcrossSave() async throws {
+        let file = try raw(rotates: Array(repeating: 0, count: 400), media: CGRect(x: 0, y: 0, width: 600, height: 800), crop: CGRect(x: 0, y: 0, width: 600, height: 800)), session = await opened(file)
+        let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 700, height: 900), styleMask: .borderless, backing: .buffered, defer: true)
+        window.isReleasedWhenClosed = false
+        let canvas = PDFCanvasView(session)
+        session.canvas = canvas
+        window.contentView = canvas
+        canvas.show(session.document, layout: .continuous, night: false)
+        canvas.layoutSubtreeIfNeeded()
+        let page = session.document!.page(at: 0)!, crop = page.bounds(for: .cropBox)
+        let stamp = try XCTUnwrap(session.place(try signature(), on: page, at: CGPoint(x: crop.midX, y: crop.midY)))
+        let overlay = try XCTUnwrap(canvas.subviews.compactMap { $0 as? PDFOverlay }.first), start = stamp.bounds
+        func event(_ type: NSEvent.EventType, _ offset: CGFloat) -> NSEvent {
+            let place = canvas.pdf.convert(canvas.pdf.convert(CGPoint(x: start.midX + offset, y: start.midY), from: page), to: nil)
+            return NSEvent.mouseEvent(with: type, location: place, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!
+        }
+        overlay.mouseDown(with: event(.leftMouseDown, 0))
+        overlay.mouseDragged(with: event(.leftMouseDragged, 30))
+        XCTAssertEqual(stamp.bounds.minX, start.minX + 30, accuracy: 0.5)
+        let saving = Task { try await session.save() }
+        while !session.isBusy { await Task.yield() }
+        try await Task.sleep(for: .milliseconds(25))
+        overlay.mouseDragged(with: event(.leftMouseDragged, 90))
+        overlay.mouseUp(with: event(.leftMouseUp, 90))
+        try await saving.value
+        let saved = try XCTUnwrap(PDFDocument(url: file)?.page(at: 0)?.annotations.first(where: \.isStamp))
+        XCTAssertTrue(session.hasUnsavedChanges || abs(saved.bounds.minX - stamp.bounds.minX) < 1, "文件里在 \(saved.bounds.minX)，窗口里在 \(stamp.bounds.minX)，却标成已保存")
+        XCTAssertEqual(saved.bounds.minX, start.minX + 30, accuracy: 1)
+        session.undo()
+        XCTAssertEqual(stamp.bounds.minX, start.minX, accuracy: 0.5, "这次拖动可以撤销")
+        XCTAssertTrue(session.hasUnsavedChanges)
+    }
 
     func testPendingChangesAndDiscard() async throws {
         let file = try raw(rotates: [0, 0]), original = try Data(contentsOf: file)
