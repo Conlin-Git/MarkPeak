@@ -43,6 +43,8 @@ final class ArchiveSession: ViewerSession {
     private let cache = ArchiveCache()
     private var files: [Int: URL] = [:]
     private var password: String?
+    /// 解锁时文件太大没有验完，密码仍可能不对
+    private var doubtful = false
     /// 输入密码后接着做的事
     private var pending: (() -> Void)?
     private var scan: Task<Void, Never>?
@@ -168,12 +170,15 @@ final class ArchiveSession: ViewerSession {
         preview = .password(wrong: wrong)
     }
 
-    /// 用最小的加密文件试一遍，对了才记住（只在本窗口内）
+    /// 用最小的加密文件试一遍，对了才记住（只在本窗口内）。压缩包写的大小不可信，解到预览上限还没出错就不再往下解
     func unlock(_ text: String) async {
         guard let listing, let sample = listing.entries.filter({ $0.encrypted && $0.kind == .file }).min(by: { $0.size ?? .max < $1.size ?? .max }), let slot = try? cache.slot() else { return }
         let url = url, action = pending
         do {
-            _ = try await Task.detached { try ArchiveReader.extract(url, [sample.index: ["sample"]], listing: listing, into: slot, password: text, limit: .max) }.value
+            doubtful = false
+            do {
+                _ = try await Task.detached { try ArchiveReader.extract(url, [sample.index: ["sample"]], listing: listing, into: slot, password: text, limit: Self.previewLimit) }.value
+            } catch ArchiveError.tooLarge { doubtful = true }
             password = text
             pending = nil
             action?()
@@ -257,7 +262,7 @@ final class ArchiveSession: ViewerSession {
             needPassword {}
             throw ArchiveError.passwordRequired
         }
-        let plan = root.plan(nodes), total = nodes.reduce(Int64(0)) { $0 + $1.size }
+        let plan = root.plan(nodes), total = ArchiveNode.total(nodes)
         let size = total.formatted(.byteCount(style: .file))
         if let free = try? folder.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]).volumeAvailableCapacityForImportantUsage, free > 0, total > free {
             throw ArchiveError.unreadable("磁盘空间不够：解压后有 \(size)，可用空间只有 \(free.formatted(.byteCount(style: .file)))。")
@@ -292,6 +297,7 @@ final class ArchiveSession: ViewerSession {
             return (stage, try await work.value)
         } catch {
             try? manager.removeItem(at: stage)
+            if doubtful, error as? ArchiveError == .wrongPassword { self.password = nil } // 下次重新问
             throw error
         }
     }

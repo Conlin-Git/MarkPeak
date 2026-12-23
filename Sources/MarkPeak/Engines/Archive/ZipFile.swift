@@ -43,7 +43,8 @@ final class ZipFile: @unchecked Sendable {
             start = Int64(truncatingIfNeeded: record.little(48, 8))
             stop = Int64(truncatingIfNeeded: locator.little(8, 8))
         }
-        guard size >= 0, size <= length, start >= 0 else { return nil }
+        // 这些数字都是压缩包自己写的。先确认在文件范围内，后面的加减才不会溢出；目录上限约合 170 万个文件
+        guard size >= 0, size <= min(length, 256 << 20), start >= 0, start <= length else { return nil }
         // 自解压文件前面多出一段程序，记录的位置要整体后移
         let shift = max(0, stop - size - start)
         guard let table = bytes(at: start + shift, count: Int(size)) else { return nil }
@@ -80,6 +81,7 @@ final class ZipFile: @unchecked Sendable {
         if item.method == 0 { return packed }
         guard item.method == 8 else { return nil }
         guard item.size > 0 else { return Data() }
+        guard item.packed > 0 else { return nil }
         var output = Data(count: Int(item.size))
         let count = output.withUnsafeMutableBytes { target in
             packed.withUnsafeBytes { source in

@@ -88,6 +88,30 @@ final class WebDocTests: XCTestCase {
         XCTAssertEqual(color, "rgb(1, 2, 3)")
     }
 
+    /// 样式、图片、字体和视频都从所在目录读；写成 file: 的地址一律不加载，哪怕就在同一个目录
+    func testPageResourcesAndFileAddresses() async throws {
+        let picture = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 3, pixelsHigh: 2, bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
+        try picture.representation(using: .png, properties: [:])!.write(to: folder.appendingPathComponent("图 1.png"))
+        try FileManager.default.copyItem(at: URL(fileURLWithPath: "/System/Library/Fonts/Monaco.ttf"), to: folder.appendingPathComponent("字.ttf"))
+        _ = try write("主题.css", "@import '次级.css'; @font-face{font-family:甲;src:url('字.ttf')} p{font-family:甲;color:rgb(1,2,3)}")
+        _ = try write("次级.css", "p{background-color:rgb(4,5,6)}")
+        _ = try write("矢量.svg", "<svg xmlns='http://www.w3.org/2000/svg' width='7' height='5'><rect width='7' height='5' fill='red'/></svg>")
+        let address = folder.absoluteString, png = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='9' height='9'/%3E"
+        let html = """
+        <link rel=stylesheet href='主题.css'><link rel=stylesheet href='\(address)绝对.css'><style>@font-face{font-family:乙;src:url('\(folder.appendingPathComponent("字.ttf").absoluteString)')}</style>
+        <p>x</p><img src='图 1.png'><img src='矢量.svg'><img src="\(png)"><img src='\(folder.appendingPathComponent("图 1.png").absoluteString)'>
+        """
+        _ = try write("绝对.css", "p{color:rgb(9,9,9)}")
+        let page = await opened(try write("首页.html", html), text: html)
+        let sizes = await value(page, "[...document.images].map((i) => i.naturalWidth).join()"), style = await value(page, "getComputedStyle(document.querySelector('p')).color + getComputedStyle(document.querySelector('p')).backgroundColor")
+        XCTAssertEqual(sizes, "3,7,9,0")
+        XCTAssertEqual(style, "rgb(1, 2, 3)rgb(4, 5, 6)")
+        for (name, state) in [("甲", "loaded"), ("乙", "error")] {
+            await page.script("[...document.fonts].find((f) => f.family.includes('\(name)')).load().catch(() => 0), 0")
+            await wait("字体 " + name) { await self.value(page, "[...document.fonts].find((f) => f.family.includes('\(name)')).status") == state }
+        }
+    }
+
     func testEditingShowsOnReturn() async throws {
         let page = await opened(try write("a.html", "<p>旧</p>"), text: "<p>旧</p>")
         page.mode = .source
