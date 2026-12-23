@@ -198,6 +198,8 @@ final class SignatureStore: ObservableObject {
 /// 把签名变成标准的印章批注
 enum SignatureStamp {
     private static var holder = 0
+    /// 写在批注说明里，用来认出自己的签名。改掉的话，以前放的就认不出了
+    static let mark = "签名"
 
     /// 先在一页临时文档里画出外观再读回来，得到带外观流的普通印章批注，和重新打开的文件里的一样。
     /// 直接在子类里画的话，MediaBox 原点不在 0 的页面写盘后位置会错。turn 是页面的旋转角度，让签名对读者保持正立
@@ -214,7 +216,7 @@ enum SignatureStamp {
         host.removeAnnotation(stamp)
         // 外观流在 ready 里，要和批注同时存在
         objc_setAssociatedObject(stamp, &holder, ready, .OBJC_ASSOCIATION_RETAIN)
-        stamp.contents = "签名"
+        stamp.contents = mark
         return stamp
     }
 

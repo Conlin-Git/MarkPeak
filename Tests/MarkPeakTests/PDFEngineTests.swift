@@ -189,6 +189,50 @@ final class PDFEngineTests: XCTestCase {
         XCTAssertEqual(saved.annotations.first { $0.type == "Widget" }?.widgetStringValue, "张三")
     }
 
+    /// 合同里原有的图章不是我们放的，固化签名时原样留着，还是能移动的批注
+    func testFlatteningLeavesStampsFromOtherAppsAlone() async throws {
+        let context = CGContext(data: nil, width: 60, height: 60, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+        context.setFillColor(CGColor(srgbRed: 1, green: 0, blue: 1, alpha: 1))
+        context.fill(CGRect(x: 0, y: 0, width: 60, height: 60))
+        let seal = folder.appendingPathComponent("seal.png")
+        try XCTUnwrap(SignatureImage.png(context.makeImage()!)).write(to: seal)
+        let isPurple = { (r: Int, g: Int, b: Int) in r > 200 && g < 90 && b > 200 }
+
+        let draft = PDFDocument(url: try raw())!, file = folder.appendingPathComponent("合同.pdf")
+        for index in 0..<4 {
+            let page = draft.page(at: index)!, crop = page.bounds(for: .cropBox), stamp = SignatureStamp.make(seal, turn: page.rotation)!
+            stamp.contents = index == 0 ? "公司公章" : nil
+            stamp.bounds = CGRect(x: crop.minX + 300, y: crop.minY + 80, width: 90, height: 90)
+            page.addAnnotation(stamp)
+        }
+        XCTAssertTrue(draft.write(to: file))
+
+        let session = await opened(file)
+        XCTAssertEqual(session.stampCount, 0, "原有的图章不算，不提示固化")
+        for index in [0, 1, 2] {
+            let page = session.document!.page(at: index)!, crop = page.bounds(for: .cropBox)
+            session.place(try signature(), on: page, at: CGPoint(x: crop.minX + 190, y: crop.minY + 450))
+        }
+        // 以前放的、存盘时没有固化的签名，重新打开后照样认得
+        try await session.save()
+        let again = await opened(file)
+        XCTAssertEqual(again.stampCount, 3)
+        let shown = (0..<4).map { (region(again.document!.page(at: $0)!, isRed), region(again.document!.page(at: $0)!, isPurple)) }
+        try await again.save(flattens: true)
+        XCTAssertEqual(again.stampCount, 0)
+        let saved = try XCTUnwrap(PDFDocument(url: file))
+        for index in 0..<4 {
+            let page = saved.page(at: index)!, stamps = page.annotations.filter(\.isStamp)
+            XCTAssertEqual(stamps.count, 1, "第 \(index + 1) 页只剩原有的图章")
+            XCTAssertEqual(stamps.first?.contents ?? "", index == 0 ? "公司公章" : "")
+            assertClose(region(page, isPurple), shown[index].1, "第 \(index + 1) 页图章")
+            if index < 3 { assertClose(region(page, isRed), shown[index].0, "第 \(index + 1) 页签名") }
+            page.removeAnnotation(stamps[0])
+            XCTAssertNil(region(page, isPurple), "图章没有画进页面")
+            XCTAssertEqual(region(page, isRed) != nil, index < 3, "签名画进了页面")
+        }
+    }
+
     // MARK: 批注
 
     func testMarkupFollowsTextOnRotatedPages() async throws {

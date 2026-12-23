@@ -310,7 +310,7 @@ final class PDFSession: SavableSession {
 
     private func countStamps() {
         guard let document else { return }
-        let count = (0..<document.pageCount).reduce(0) { $0 + (document.page(at: $1)?.annotations.filter(\.isStamp).count ?? 0) }
+        let count = (0..<document.pageCount).reduce(0) { $0 + (document.page(at: $1)?.annotations.filter(\.isSignature).count ?? 0) }
         if count != stampCount { stampCount = count }
     }
 
