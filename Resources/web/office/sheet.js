@@ -59,6 +59,9 @@ window.Sheet = (() => {
   ruler.font = '13px -apple-system, "PingFang SC", sans-serif';
   const measure = (text) => ruler.measureText(text).width;
 
+  /** 工作表的范围和一格的字数。旧版 .xls 小得多，超出的写进去会绕回开头，损坏文件 */
+  const limits = (book) => (book.format === 'xls' ? { rows: 65536, cols: 256, length: 32767 } : { rows: 1048576, cols: 16384, length: Infinity });
+
   class BookSource {
     constructor(sheet, book) {
       Object.assign(this, { sheet, book, merges: sheet.merges, freeze: sheet.freeze, looks: new Map() });
@@ -67,8 +70,8 @@ window.Sheet = (() => {
       data.forEach((row, r) => row?.forEach((cell, c) => { const look = book.styles[cell?.xf]; if (cell && (cell.t !== 'z' || look?.fill || Object.keys(look?.border ?? {}).length)) { this.usedRows = Math.max(this.usedRows, r + 1); this.usedCols = Math.max(this.usedCols, c + 1); } }));
       for (const { e } of sheet.merges) { this.usedRows = Math.max(this.usedRows, e.r + 1); this.usedCols = Math.max(this.usedCols, e.c + 1); }
     }
-    get rowCount() { return Math.min(1048576, Math.max(1, this.usedRows + (readonly ? 0 : SPARE.rows))); }
-    get colCount() { return Math.min(16384, Math.max(1, this.usedCols + (readonly ? 0 : SPARE.cols))); }
+    get rowCount() { return Math.min(limits(this.book).rows, Math.max(1, this.usedRows + (readonly ? 0 : SPARE.rows))); }
+    get colCount() { return Math.min(limits(this.book).cols, Math.max(1, this.usedCols + (readonly ? 0 : SPARE.cols))); }
     cell(r, c) { return this.sheet.data[r]?.[c]; }
     text(r, c) { return Workbook.display(this.cell(r, c)); }
     input(r, c) { return Workbook.editable(this.cell(r, c), this.book.date1904); }
@@ -286,6 +289,9 @@ window.Sheet = (() => {
     const sheet = sheets[current], data = sheet.source, size = [data.rowCount, data.colCount];
     if (book) {
       if (edits.some(([r, c]) => sheet.sheet.locked.some(({ s, e }) => s.r <= r && r <= e.r && s.c <= c && c <= e.c))) { post('flash', { text: '「表格」的标题行要在 Excel 里修改' }); return; }
+      const most = limits(book);
+      if (edits.some(([r, c]) => r >= most.rows || c >= most.cols)) { post('flash', { text: '超出了工作表的范围' }); return; }
+      if (edits.some(([, , text]) => text.length > most.length)) { post('flash', { text: `旧版 .xls 的一格最多 ${most.length} 个字，没有写入` }); return; }
       const changes = edits.map(([r, c, text]) => {
         const before = data.cell(r, c);
         return { r, c, before, after: Workbook.parse(text, before?.xf === undefined ? likeAbove(data, r, c) ?? before : before, book.date1904) };
@@ -413,7 +419,7 @@ window.Sheet = (() => {
     const fill = rows.length === 1 && rows[0].length === 1;
     if (fill) for (let r = top; r <= bottom; r++) for (let c = left; c <= right; c++) edits.push([grid.rowOf(r), c, rows[0][0]]);
     else rows.forEach((row, i) => { if (!grid.view || top + i < grid.view.length) row.forEach((value, k) => edits.push([grid.rowOf(top + i), left + k, value])); });
-    if (book && edits.some(([r, c]) => r >= 1048576 || c >= 16384)) { post('flash', { text: '超出了工作表的范围' }); return; }
+    if (book && edits.some(([r, c]) => r >= limits(book).rows || c >= limits(book).cols)) { post('flash', { text: '超出了工作表的范围' }); return; }
     edit(edits);
     if (!fill) grid.select(top, left, Math.min(top + rows.length - 1, grid.rows.count - 1), Math.min(left + Math.max(...rows.map((row) => row.length)) - 1, grid.cols.count - 1), false);
   }

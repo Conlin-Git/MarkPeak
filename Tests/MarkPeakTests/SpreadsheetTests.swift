@@ -409,6 +409,32 @@ final class WorkbookTests: XCTestCase {
         XCTAssertFalse(session.conflict)
     }
 
+    func testLegacyExcelLimits() async throws {
+        let made = try await OfficePage.open("sheet.html").call("""
+        const ws = XLSX.utils.aoa_to_sheet([['甲', '乙']]); ws.A65520 = { t: 's', v: '接近末尾' }; ws.IU1 = { t: 's', v: '最右' }; ws['!ref'] = 'A1:IU65520';
+        const wb = XLSX.utils.book_new(); XLSX.utils.book_append_sheet(wb, ws, '数据');
+        return XLSX.write(wb, { type: 'binary', bookType: 'biff8', bookSST: true });
+        """) as? String
+        let url = folder.appendingPathComponent("limit.xls")
+        try XCTUnwrap(made?.data(using: .isoLatin1)).write(to: url)
+        let session = try await open(url)
+        XCTAssertFalse(session.readonly, session.reason)
+        let size = try await run(session, "return [Sheet.grid.rows.count, Sheet.grid.cols.count]") as? [Int]
+        XCTAssertEqual(size, [65536, 256])
+        _ = try await run(session, "Sheet.grid.events.edit([[65536, 0, '超出']]); Sheet.grid.events.edit([[0, 256, '超出']]); Sheet.grid.events.edit([[1, 0, '长'.repeat(32768)]]); Sheet.grid.select(65535, 0); Sheet.paste('一\\n二'); Sheet.grid.select(0, 255); Sheet.paste('一\\t二')")
+        let edited = try await run(session, "return Sheet.grid.source.book.sheets[0].edits.size") as? Int
+        XCTAssertEqual(edited, 0)
+        _ = try await run(session, "Sheet.grid.events.edit([[65535, 255, '角落'], [1, 0, '长'.repeat(32767)]])")
+        try await wait { session.hasUnsavedChanges }
+        try await session.save()
+        let again = try await open(url), shown = try await run(again, "const s = Sheet.grid.source; return [s.text(0, 0), s.text(65519, 0), s.text(0, 254), s.text(65535, 255), String(s.text(1, 0).length)]") as? [String]
+        XCTAssertEqual(shown, ["甲", "接近末尾", "最右", "角落", "32767"])
+        // xlsx 的范围不变
+        let modern = try await open(try await workbook("limit.xlsx"))
+        _ = try await run(modern, "Sheet.grid.events.edit([[70000, 300, '远处']])")
+        try await wait { modern.hasUnsavedChanges }
+    }
+
     func testContentThatCannotSurviveIsReadonly() async throws {
         let formula = Self.rows.replacingOccurrences(of: "<v>12.5</v>", with: "<f>A1+1</f><v>12.5</v>")
         let cases: [(String, String, String, [String: String])] = [
