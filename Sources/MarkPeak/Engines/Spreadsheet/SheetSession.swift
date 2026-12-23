@@ -49,6 +49,8 @@ final class SheetSession: SavableSession, Suspendable {
     private var watcher: FileWatcher?
     private var clicks: Any?
     private var work: Task<Void, Never>?
+    /// 载入时崩溃过，已经重试了一次
+    private var retried = false
     private var syncing: Task<Void, Never>?
     /// 上一次保存，新的保存排在它后面
     private var queue: Task<Void, Error>?
@@ -64,6 +66,8 @@ final class SheetSession: SavableSession, Suspendable {
         find.clear = { [weak self] in self?.page?.send("Sheet.clearFind()") }
     }
 
+    deinit { if let clicks { NSEvent.removeMonitor(clicks) } }
+
     // MARK: 载入
 
     /// text：文本表格的内容，nil 时从文件读取
@@ -73,9 +77,11 @@ final class SheetSession: SavableSession, Suspendable {
         let url = url, isText = isText, tabs = url.pathExtension.lowercased() == "tsv"
         work = Task {
             if isText {
-                table = await Task.detached(priority: .userInitiated) {
+                let read = await Task.detached(priority: .userInitiated) {
                     (text ?? (try? EditableTextDocument(data: Data(contentsOf: url)))?.text).map { DelimitedText($0, tabs: tabs) }
                 }.value
+                guard !Task.isCancelled else { return }
+                table = read
                 guard let table else { phase = .unreadable; return }
                 saved = table.text
             }
@@ -107,6 +113,12 @@ final class SheetSession: SavableSession, Suspendable {
         canvas.show(nil)
     }
 
+    /// 重新载入网页。还没完成的那次作废，免得它的结果盖掉这一次
+    private func rebuild() {
+        work?.cancel()
+        work = Task { await build() }
+    }
+
     private func build() async {
         do {
             let page = try await OfficePage.open("sheet.html")
@@ -130,12 +142,16 @@ final class SheetSession: SavableSession, Suspendable {
             options["url"] = FileSchemeHandler.url(token).absoluteString
             page.send("Sheet.theme(p)", ["p": palette])
             let result = try await page.call("return await Sheet.load({ ...options, state: state ? JSON.parse(state) : null })", ["options": options, "state": state ?? ""]) as? [String: Any] ?? [:]
+            guard !Task.isCancelled else { return }
+            retried = false
             sheets = result["sheets"] as? [String] ?? []
             readonly = result["readonly"] as? Bool ?? true
             reason = readonly ? Self.reason(result, writable: options["editable"] as? Bool == true, text: isText) : ""
             phase = .ready
             if find.visible { find.run() } else if let window = canvas.window, window.firstResponder === window { window.makeFirstResponder(page.web) }
         } catch {
+            // 已经关闭或重新载入，这次的失败不算
+            guard !Task.isCancelled else { return }
             page = nil
             canvas.show(nil)
             phase = error.localizedDescription.lowercased().contains("password") ? .locked : .unreadable
@@ -154,9 +170,12 @@ final class SheetSession: SavableSession, Suspendable {
     private func crashed() {
         page = nil
         canvas.show(nil)
-        guard !dirty else { phase = .unreadable; return }
+        // 载入时崩溃的只再试一次，内容太大时会一直崩下去
+        let again = phase == .ready || !retried
+        retried = phase != .ready
+        guard !dirty, again else { phase = .unreadable; return }
         phase = .loading
-        work = Task { await build() }
+        rebuild()
     }
 
     private func reload() {
@@ -164,7 +183,7 @@ final class SheetSession: SavableSession, Suspendable {
         conflict = false
         phase = .loading
         UnsavedChanges.update(self)
-        work = Task { await build() }
+        rebuild()
     }
 
     // MARK: 网页消息
@@ -355,7 +374,7 @@ final class SheetSession: SavableSession, Suspendable {
 
     private func revert() {
         conflict = false
-        guard write != nil else { table = nil; work = nil; phase = .loading; start(nil); return }
+        guard write != nil else { table = nil; work?.cancel(); work = nil; phase = .loading; start(nil); return }
         guard let document, let type = document.fileType else { return }
         do {
             try document.revert(toContentsOf: url, ofType: type)
@@ -472,7 +491,7 @@ final class SheetSession: SavableSession, Suspendable {
     func resume() {
         guard isSuspended else { return }
         phase = .loading
-        work = Task { await build() }
+        rebuild()
     }
 }
 

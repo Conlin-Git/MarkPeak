@@ -191,6 +191,28 @@ final class WordTests: XCTestCase {
         XCTAssertEqual(left, ["", "href=https://example.com", "xlink:href=https://example.com", "xlink:href=data:image/png;base64,AA==", "", "href=#here", "href=mailto:a@example.com"])
     }
 
+    /// 没载入完就关闭，或关闭后马上又打开：之前那次的结果不能算数
+    func testClosingWhileLoading() async throws {
+        let rtf = folder.appendingPathComponent("a.rtf"), rich = NSAttributedString(string: "旧文档")
+        try rich.data(from: NSRange(location: 0, length: rich.length), documentAttributes: [.documentType: NSAttributedString.DocumentType.rtf]).write(to: rtf)
+        for url in [try await sample("close.docx"), rtf] {
+            let session = WordSession(url: url)
+            session.start()
+            try await wait { session.canvas.web != nil }
+            session.close()
+            try await Task.sleep(for: .milliseconds(300))
+            XCTAssertEqual(session.phase, .loading, "\(url.pathExtension) 已经关闭")
+            XCTAssertFalse(session.isSuspended)
+            session.start()
+            try await wait { session.canvas.web != nil }
+            session.close()
+            session.start()
+            try await wait { XCTAssertFalse(session.isSuspended, "显示为就绪，网页却还没有"); return session.phase == .ready }
+            let characters = try await run(session, "return document.getElementById('document').textContent.trim().length") as? Int
+            XCTAssertGreaterThan(characters ?? 0, 0)
+        }
+    }
+
     func testMarkdownEdgeCases() async throws {
         let page = try await OfficePage.open("word.html")
         let cases = [

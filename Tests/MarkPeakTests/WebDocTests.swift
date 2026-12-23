@@ -219,6 +219,30 @@ final class WebDocTests: XCTestCase {
         XCTAssertEqual(restored, place, accuracy: 30)
     }
 
+    /// 上一页刚载入完就又翻页：晚到的通知不能算到新页头上，也不能让新页打不开
+    func testTurningPagesQuickly() async throws {
+        let url = try epub("quick.epub")
+        for delay in [0, 0.2, 0.5, 1, 2, 3, 4, 6, 9] {
+            ReadingPositions.save(0, for: url)
+            let page = await opened(url), web = try XCTUnwrap(page.webView)
+            var turned = false
+            let watch = web.observe(\.isLoading) { _, _ in MainActor.assumeIsolated {
+                guard !turned, !web.isLoading, page.chapter == 1 else { return }
+                turned = true
+                if delay == 0 { page.turn(1) } else { DispatchQueue.main.asyncAfter(deadline: .now() + delay / 1000) { page.turn(1) } }
+            } }
+            page.turn(1)
+            await wait("第三章 \(delay)") { page.chapter == 2 && page.canSuspend }
+            watch.invalidate()
+            let shown = await value(page, "document.URL.split('/').pop() + ' ' + document.contentType")
+            XCTAssertEqual(shown, "c3.xhtml application/xhtml+xml", "\(delay)")
+            page.turn(-1)
+            await wait("翻回第二章 \(delay)") { page.chapter == 1 && page.canSuspend }
+            let count = await page.script("document.querySelectorAll('p').length") as? Int
+            XCTAssertGreaterThanOrEqual(count ?? 0, 280, "\(delay)")
+        }
+    }
+
     func testFindThroughTheBook() async throws {
         let page = await opened(try epub("a.epub"))
         page.showFind()

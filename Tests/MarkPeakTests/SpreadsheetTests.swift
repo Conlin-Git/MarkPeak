@@ -575,6 +575,72 @@ final class WorkbookTests: XCTestCase {
         XCTAssertFalse(session.hasUnsavedChanges, "文本表格由系统文稿保存")
     }
 
+    /// 结束网页进程，模拟内容太大时的崩溃
+    private func crash(_ session: SheetSession) { if let pid = session.canvas.web?.value(forKey: "_webProcessIdentifier") as? Int32, pid > 0 { kill(pid, SIGKILL) } }
+
+    /// 没载入完就关闭，或关闭后马上又打开：之前那次的结果不能算数
+    func testClosingWhileLoading() async throws {
+        let csv = folder.appendingPathComponent("close.csv")
+        try Data("甲,乙\n1,2\n".utf8).write(to: csv)
+        for url in [try await workbook("close.xlsx"), csv] {
+            let session = SheetSession(url: url)
+            session.start(nil)
+            try await wait { session.canvas.web != nil }
+            session.close()
+            try await Task.sleep(for: .milliseconds(300))
+            XCTAssertEqual(session.phase, .loading, "\(url.pathExtension) 已经关闭")
+            XCTAssertFalse(session.isSuspended)
+            session.start(nil)
+            try await wait { session.canvas.web != nil }
+            session.close()
+            session.start(nil)
+            try await wait { XCTAssertFalse(session.isSuspended, "显示为就绪，网页却还没有"); return session.phase == .ready }
+            let shown = try await run(session, "return Sheet.grid.source.text(0, 0)") as? String
+            XCTAssertEqual(shown, url == csv ? "甲" : "姓名")
+        }
+    }
+
+    func testCrashWhileLoadingRetriesOnce() async throws {
+        let url = try await workbook("crash.xlsx"), once = SheetSession(url: url)
+        once.start(nil)
+        try await wait { once.canvas.web != nil }
+        crash(once)
+        try await wait { once.phase == .ready }
+        // 显示出来之后崩溃，照常重新载入
+        crash(once)
+        try await wait { once.phase == .loading }
+        try await wait { once.phase == .ready }
+        let shown = try await run(once, "return Sheet.grid.source.text(1, 0)") as? String
+        XCTAssertEqual(shown, "张三")
+
+        let always = SheetSession(url: url)
+        always.start(nil)
+        var last: WKWebView?, crashes = 0
+        try await wait {
+            if let web = always.canvas.web, web !== last { last = web; crashes += 1; self.crash(always) }
+            return always.phase == .unreadable
+        }
+        try await Task.sleep(for: .milliseconds(500))
+        XCTAssertEqual(crashes, 2, "不反复重来")
+        XCTAssertEqual(always.phase, .unreadable)
+        XCTAssertNil(always.canvas.web)
+    }
+
+    func testReleasingRemovesEventMonitor() async throws {
+        let url = folder.appendingPathComponent("monitor.csv")
+        try Data("甲\n".utf8).write(to: url)
+        let method = try XCTUnwrap(class_getClassMethod(NSEvent.self, #selector(NSEvent.removeMonitor(_:)))), original = method_getImplementation(method)
+        typealias Remove = @convention(c) (AnyClass, Selector, Any) -> Void
+        var removed = 0
+        let counting: @convention(block) (AnyClass, Any) -> Void = { removed += 1; unsafeBitCast(original, to: Remove.self)($0, #selector(NSEvent.removeMonitor(_:)), $1) }
+        method_setImplementation(method, imp_implementationWithBlock(counting))
+        defer { method_setImplementation(method, original) }
+        weak var kept: SheetSession?
+        do { kept = try await open(url) }
+        try await wait { kept == nil }
+        XCTAssertEqual(removed, 1)
+    }
+
     private func lines(_ session: SheetSession) async throws -> [String] {
         try await run(session, "const s = Sheet.grid.source; return s.lines.map((_, r) => Array.from({ length: s.usedCols }, (_, c) => s.text(r, c)).join('|'))") as? [String] ?? []
     }
