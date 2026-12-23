@@ -1,0 +1,264 @@
+import XCTest
+@testable import MarkPeak
+
+final class ArchiveTests: XCTestCase {
+    private var folder: URL!
+
+    override func setUpWithError() throws {
+        folder = FileManager.default.temporaryDirectory.appendingPathComponent("anypeak-archive-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    }
+    override func tearDown() { try? FileManager.default.removeItem(at: folder) }
+
+    private func file(_ name: String) -> URL { folder.appendingPathComponent(name) }
+
+    private func run(_ tool: String, _ arguments: [String], in directory: URL? = nil) throws {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: tool)
+        process.arguments = arguments
+        process.currentDirectoryURL = directory ?? folder
+        process.standardError = FileHandle.nullDevice
+        process.standardOutput = FileHandle.nullDevice
+        try process.run()
+        process.waitUntilExit()
+        XCTAssertEqual(process.terminationStatus, 0, "\(tool) \(arguments)")
+    }
+
+    private func source() throws -> URL {
+        let root = file("src")
+        try FileManager.default.createDirectory(at: root.appendingPathComponent("资料/深层"), withIntermediateDirectories: true)
+        try "第一行\n".write(to: root.appendingPathComponent("资料/深层/文本.txt"), atomically: true, encoding: .utf8)
+        try "# 标题\n".write(to: root.appendingPathComponent("资料/说明.md"), atomically: true, encoding: .utf8)
+        try Data(repeating: 65, count: 200_000).write(to: root.appendingPathComponent("a.bin"))
+        try FileManager.default.createSymbolicLink(atPath: root.appendingPathComponent("链接").path, withDestinationPath: "资料/说明.md")
+        return root
+    }
+
+    /// 最小的 zip（只存储）：可以放任意字节的文件名和符号链接
+    static func zip(_ items: [(name: Data, data: Data, mode: UInt32)]) -> Data {
+        func number(_ value: Int, _ count: Int) -> Data { Data((0..<count).map { UInt8(truncatingIfNeeded: value >> (8 * $0)) }) }
+        func crc(_ data: Data) -> Int {
+            var value: UInt32 = 0xFFFF_FFFF
+            for byte in data { value ^= UInt32(byte); for _ in 0..<8 { value = value & 1 == 1 ? value >> 1 ^ 0xEDB8_8320 : value >> 1 } }
+            return Int(~value)
+        }
+        var body = Data(), table = Data()
+        for item in items {
+            let common = number(20, 2) + number(0, 2) + number(0, 2) + number(0x7000, 2) + number(0x58A6, 2) + number(crc(item.data), 4) + number(item.data.count, 4) + number(item.data.count, 4) + number(item.name.count, 2) + number(0, 2)
+            table += number(0x0201_4b50, 4) + number(3 << 8 | 20, 2) + common + number(0, 2) + number(0, 2) + number(0, 2) + number(Int(item.mode) << 16, 4) + number(body.count, 4) + item.name
+            body += number(0x0403_4b50, 4) + common + item.name + item.data
+        }
+        return body + table + number(0x0605_4b50, 4) + number(0, 4) + number(items.count, 2) + number(items.count, 2) + number(table.count, 4) + number(body.count, 4) + number(0, 2)
+    }
+    private static func text(_ name: String, _ content: String = "x") -> (name: Data, data: Data, mode: UInt32) { (Data(name.utf8), Data(content.utf8), 0o100644) }
+    private static func link(_ name: String, _ target: String) -> (name: Data, data: Data, mode: UInt32) { (Data(name.utf8), Data(target.utf8), 0o120777) }
+
+    @discardableResult
+    private func extractAll(_ url: URL, to name: String, password: String? = nil, limit: Int64 = .max) throws -> (URL, ArchiveReport) {
+        let listing = try ArchiveReader.list(url), root = ArchiveNode.tree(listing.entries), target = file(name)
+        try FileManager.default.createDirectory(at: target, withIntermediateDirectories: true)
+        return (target, try ArchiveReader.extract(url, root.plan(root.children), listing: listing, into: target, password: password, limit: limit))
+    }
+    private func read(_ url: URL, _ path: String) -> String? { try? String(contentsOf: url.appendingPathComponent(path), encoding: .utf8) }
+
+    func testFormatsListAndExtract() throws {
+        let root = try source()
+        try run("/usr/bin/zip", ["-qry", "../a.zip", "."], in: root)
+        for (name, flags) in [("a.7z", ["--format", "7zip"]), ("a.tar", []), ("a.tgz", ["-z"]), ("a.tar.bz2", ["-j"]), ("a.tar.xz", ["-J"])] {
+            try run("/usr/bin/bsdtar", flags + ["-cf", "../" + name, "."], in: root)
+        }
+        for name in ["a.zip", "a.7z", "a.tar", "a.tgz", "a.tar.bz2", "a.tar.xz"] {
+            let listing = try ArchiveReader.list(file(name)), tree = ArchiveNode.tree(listing.entries)
+            XCTAssertNil(listing.problem, name)
+            XCTAssertEqual(tree.count, 4, name)
+            XCTAssertEqual(tree.children.first?.name, "资料", name) // 文件夹排在前面
+            let text = try XCTUnwrap(tree.find(["资料", "深层", "文本.txt"]), name)
+            XCTAssertEqual(text.size, 10, name)
+            XCTAssertNotNil(text.entry?.modified, name)
+            XCTAssertEqual(tree.target(of: try XCTUnwrap(tree.find(["链接"])))?.name, "说明.md", name)
+            let (out, report) = try extractAll(file(name), to: "out-" + name)
+            XCTAssertEqual(read(out, "资料/深层/文本.txt"), "第一行\n", name)
+            XCTAssertEqual(read(out, "链接"), "# 标题\n", name)
+            XCTAssertEqual(report.written, 4, name)
+            XCTAssertEqual(try Data(contentsOf: out.appendingPathComponent("a.bin")).count, 200_000, name)
+        }
+        // zip 能给出每个文件压缩后的大小
+        let big = ArchiveNode.tree(try ArchiveReader.list(file("a.zip")).entries).find(["a.bin"])
+        XCTAssertLessThan(try XCTUnwrap(big?.packed), 2_000)
+    }
+
+    func testOnlyRequestedFileIsWritten() throws {
+        let root = try source()
+        try run("/usr/bin/bsdtar", ["-czf", "../a.tgz", "."], in: root)
+        let listing = try ArchiveReader.list(file("a.tgz")), tree = ArchiveNode.tree(listing.entries), out = file("one")
+        try FileManager.default.createDirectory(at: out, withIntermediateDirectories: true)
+        let node = try XCTUnwrap(tree.find(["资料", "说明.md"]))
+        _ = try ArchiveReader.extract(file("a.tgz"), tree.plan([node]), listing: listing, into: out, password: nil, limit: .max)
+        XCTAssertEqual(try FileManager.default.subpathsOfDirectory(atPath: out.path), ["说明.md"])
+    }
+
+    func testSingleCompressedFile() throws {
+        try "a,b\n1,2\n".write(to: file("报表.csv"), atomically: true, encoding: .utf8)
+        try run("/usr/bin/gzip", ["-k", "报表.csv"])
+        let listing = try ArchiveReader.list(file("报表.csv.gz"))
+        XCTAssertEqual(listing.entries.map(\.path), [["报表.csv"]])
+        XCTAssertEqual(listing.entries.first?.size, 8)
+        XCTAssertEqual(read(try extractAll(file("报表.csv.gz"), to: "gz").0, "报表.csv"), "a,b\n1,2\n")
+    }
+
+    func testChineseNamesWithoutEncodingFlag() throws {
+        let names = ["合同/甲方资料/合同正文.txt", "合同/报价单.csv"]
+        try Self.zip(names.map { ($0.data(using: EditableTextDocument.chinese)!, Data("x".utf8), 0o100644) }).write(to: file("gbk.zip"))
+        XCTAssertEqual(try ArchiveReader.list(file("gbk.zip")).entries.map { $0.path.joined(separator: "/") }, names)
+        XCTAssertEqual(read(try extractAll(file("gbk.zip"), to: "gbk").0, names[0]), "x")
+    }
+
+    func testNothingEscapesTheFolder() throws {
+        try Self.zip([Self.text("../../escape.txt"), Self.text("\(folder.path)/absolute.txt"), Self.text("ok/../../nested.txt"), Self.text("..\\windows.txt"),
+                      Self.link("abs", "/tmp"), Self.link("up", ".."), Self.link("dot", "."), Self.link("chain", "dot/.."), Self.text("up/through.txt"), Self.text("chain/deep.txt"),
+                      Self.text("good/a.txt", "good"), Self.link("good/inner", "a.txt")]).write(to: file("evil.zip"))
+        let before = Set(try FileManager.default.contentsOfDirectory(atPath: folder.path))
+        let (out, report) = try extractAll(file("evil.zip"), to: "box")
+        XCTAssertEqual(Set(try FileManager.default.contentsOfDirectory(atPath: folder.path)), before.union(["box"]))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: folder.deletingLastPathComponent().appendingPathComponent("escape.txt").path))
+        XCTAssertGreaterThan(report.links, 0)
+        // 留下的每个文件和链接，实际位置都在目录里
+        let root = String(cString: realpath(out.path, nil))
+        for path in try FileManager.default.subpathsOfDirectory(atPath: out.path) {
+            let real = try XCTUnwrap(realpath(out.appendingPathComponent(path).path, nil), path)
+            XCTAssertTrue(String(cString: real).hasPrefix(root), path)
+        }
+        XCTAssertEqual(read(out, "good/inner"), "good")
+        XCTAssertEqual(try ArchiveReader.list(file("evil.zip")).entries.filter(\.escapes).count, 4)
+    }
+
+    func testHardlinks() throws {
+        let root = file("hard")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        try "same".write(to: root.appendingPathComponent("a.txt"), atomically: true, encoding: .utf8)
+        try FileManager.default.linkItem(at: root.appendingPathComponent("a.txt"), to: root.appendingPathComponent("b.txt"))
+        try run("/usr/bin/bsdtar", ["-cf", "../h.tar", "a.txt", "b.txt"], in: root)
+        let listing = try ArchiveReader.list(file("h.tar")), tree = ArchiveNode.tree(listing.entries)
+        let (out, _) = try extractAll(file("h.tar"), to: "both")
+        XCTAssertEqual(read(out, "a.txt"), "same")
+        XCTAssertEqual(read(out, "b.txt"), "same")
+        // 只要第二个名字时，取的是第一个的内容
+        let only = file("only")
+        try FileManager.default.createDirectory(at: only, withIntermediateDirectories: true)
+        _ = try ArchiveReader.extract(file("h.tar"), tree.plan([try XCTUnwrap(tree.find(["b.txt"]))]), listing: listing, into: only, password: nil, limit: .max)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: only.path), ["b.txt"])
+        XCTAssertEqual(read(only, "b.txt"), "same")
+    }
+
+    func testPasswords() throws {
+        let root = try source()
+        try run("/usr/bin/zip", ["-qr", "-P", "fixture", "../old.zip", "a.bin", "资料"], in: root)
+        try run("/usr/bin/bsdtar", ["--format", "zip", "--options", "zip:encryption=aes256", "--passphrase", "fixture", "-cf", "../aes.zip", "资料"], in: root)
+        for name in ["old.zip", "aes.zip"] {
+            XCTAssertTrue(try ArchiveReader.list(file(name)).isEncrypted, name)
+            XCTAssertThrowsError(try extractAll(file(name), to: "none-" + name), name) { XCTAssertEqual($0 as? ArchiveError, .passwordRequired, name) }
+            XCTAssertThrowsError(try extractAll(file(name), to: "bad-" + name, password: "nope"), name) { XCTAssertEqual($0 as? ArchiveError, .wrongPassword, name) }
+            XCTAssertEqual(read(try extractAll(file(name), to: "good-" + name, password: "fixture").0, "资料/说明.md"), "# 标题\n", name)
+        }
+    }
+
+    func testSizeLimitCountsRealBytes() throws {
+        try Data(count: 5_000_000).write(to: file("zero.bin"))
+        try run("/usr/bin/gzip", ["-k", "zero.bin"])
+        XCTAssertThrowsError(try extractAll(file("zero.bin.gz"), to: "limited", limit: 1_000_000)) { XCTAssertEqual($0 as? ArchiveError, .tooLarge(1_000_000)) }
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: file("limited").path), [])
+    }
+
+    func testNotAnArchive() throws {
+        try "just text".write(to: file("fake.zip"), atomically: true, encoding: .utf8)
+        XCTAssertThrowsError(try ArchiveReader.list(file("fake.zip")))
+        let root = try source()
+        try run("/usr/bin/zip", ["-qr", "../cut.zip", "."], in: root)
+        try Data(contentsOf: file("cut.zip")).prefix(300).write(to: file("cut.zip"))
+        // 断掉的压缩包：能解的先解出来，并说明不完整
+        XCTAssertNotNil(try ArchiveReader.list(file("cut.zip")).problem)
+    }
+
+    func testDuplicateNamesAndQuarantine() throws {
+        try Self.zip([Self.text("A.txt", "1"), Self.text("a.txt", "2"), Self.text("x/same.txt", "3"), Self.text("y/same.txt", "4")]).write(to: file("dup.zip"))
+        setxattr(file("dup.zip").path, "com.apple.quarantine", "0081;0;Test;", 12, 0, 0)
+        let (out, _) = try extractAll(file("dup.zip"), to: "dup")
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: out.path).count, 4)
+        XCTAssertGreaterThan(getxattr(out.appendingPathComponent("A.txt").path, "com.apple.quarantine", nil, 0, 0, 0), 0)
+        let listing = try ArchiveReader.list(file("dup.zip")), tree = ArchiveNode.tree(listing.entries)
+        XCTAssertEqual(Set(tree.plan(tree.search("same")).values), [["same.txt"], ["same 2.txt"]])
+        XCTAssertEqual(ArchiveReader.freeName("A.txt", in: out).lastPathComponent, "A 3.txt")
+    }
+
+    func testManyEntries() throws {
+        try Self.zip((0..<50_000).map { Self.text("dir\($0 / 500)/file-\($0).txt", "") }).write(to: file("many.zip"))
+        let start = Date(), listing = try ArchiveReader.list(file("many.zip")), read = Date(), tree = ArchiveNode.tree(listing.entries)
+        XCTAssertEqual(tree.count, 50_000)
+        print("五万项：读取 \(read.timeIntervalSince(start)) 建树 \(Date().timeIntervalSince(read))")
+        XCTAssertLessThan(Date().timeIntervalSince(start), 8) // 调试构建
+    }
+
+    func testZipFileReadsByPath() throws {
+        let root = try source()
+        try run("/usr/bin/zip", ["-qr", "../a.zip", "."], in: root)
+        let zip = try XCTUnwrap(ZipFile(file("a.zip")))
+        let item = try XCTUnwrap(zip.items.first { String(decoding: $0.name, as: UTF8.self) == "a.bin" })
+        XCTAssertEqual(zip.read(item), Data(repeating: 65, count: 200_000))
+        XCTAssertNil(zip.read(item, limit: 1_000))
+        XCTAssertNil(ZipFile(root.appendingPathComponent("a.bin")))
+    }
+
+    /// 手工拼一个用 AES 加密的 7z：能列出文件名，取内容时说明不支持
+    func testEncrypted7zExplainsWhy() throws {
+        func crc(_ data: Data) -> Data {
+            var value: UInt32 = 0xFFFF_FFFF
+            for byte in data { value ^= UInt32(byte); for _ in 0..<8 { value = value & 1 == 1 ? value >> 1 ^ 0xEDB8_8320 : value >> 1 } }
+            return withUnsafeBytes(of: (~value).littleEndian) { Data($0) }
+        }
+        let name = Data("密.txt".utf16.flatMap { [UInt8($0 & 255), UInt8($0 >> 8)] } + [0, 0])
+        let header = Data([1, 4, 6, 0, 1, 9, 16, 0, 7, 11, 1, 0, 1, 0x24, 6, 0xF1, 7, 1, 2, 0, 0, 12, 16, 0, 8, 0, 0, 5, 1, 17, UInt8(name.count + 1), 0]) + name + Data([0, 0])
+        let place = withUnsafeBytes(of: UInt64(16).littleEndian) { Data($0) } + withUnsafeBytes(of: UInt64(header.count).littleEndian) { Data($0) } + crc(header)
+        try (Data([0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C, 0, 4]) + crc(place) + place + Data(repeating: 9, count: 16) + header).write(to: file("locked.7z"))
+        let listing = try ArchiveReader.list(file("locked.7z"))
+        XCTAssertEqual(listing.entries.map(\.path), [["密.txt"]])
+        XCTAssertTrue(listing.isEncrypted)
+        XCTAssertFalse(listing.acceptsPassword)
+        XCTAssertThrowsError(try extractAll(file("locked.7z"), to: "locked", password: "x")) { XCTAssertEqual($0 as? ArchiveError, .encryptionUnsupported) }
+    }
+
+    @MainActor func testSessionPreviewsAndCleansUp() async throws {
+        let root = try source()
+        try run("/usr/bin/zip", ["-qr", "-P", "fixture", "../a.zip", "."], in: root)
+        var session: ArchiveSession? = ArchiveSession(url: file("a.zip"))
+        func wait(_ check: () -> Bool) async { for _ in 0..<200 where !check() { try? await Task.sleep(for: .milliseconds(20)) } }
+        await wait { session?.listing != nil }
+        session!.select([try XCTUnwrap(session!.root.find(["资料", "说明.md"]))])
+        guard case .password(false) = session!.preview else { return XCTFail("应当要密码") }
+        await session!.unlock("fixture")
+        var opened: URL?
+        await wait { if case .file(let url) = session!.preview { opened = url }; return opened != nil }
+        let preview = try XCTUnwrap(opened)
+        XCTAssertEqual(preview.lastPathComponent, "说明.md")
+        XCTAssertEqual(try String(contentsOf: preview, encoding: .utf8), "# 标题\n")
+        let first = await session!.extract(session!.root.children, to: folder), second = await session!.extract(session!.root.children, to: folder)
+        XCTAssertEqual((first + second).map(\.lastPathComponent), ["a", "a 2"])
+        session = nil
+        await wait { !FileManager.default.fileExists(atPath: preview.path) }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: preview.path))
+    }
+
+    func testChangedArchiveIsRefused() throws {
+        try Self.zip([Self.text("a.txt", "1"), Self.text("b.txt", "2")]).write(to: file("c.zip"))
+        let listing = try ArchiveReader.list(file("c.zip")), out = file("changed")
+        try FileManager.default.createDirectory(at: out, withIntermediateDirectories: true)
+        try Self.zip([Self.text("别的.txt", "3"), Self.text("b.txt", "2")]).write(to: file("c.zip"), options: .atomic)
+        XCTAssertThrowsError(try ArchiveReader.extract(file("c.zip"), [0: ["a.txt"]], listing: listing, into: out, password: nil, limit: .max)) { XCTAssertEqual($0 as? ArchiveError, .missing) }
+    }
+
+    func testSuspiciousSizes() {
+        XCTAssertFalse(ArchiveSession.suspicious(total: 400 << 20, archive: 1 << 20))
+        XCTAssertTrue(ArchiveSession.suspicious(total: 600 << 20, archive: 1 << 20))
+        XCTAssertFalse(ArchiveSession.suspicious(total: 3 << 30, archive: 2 << 30))
+        XCTAssertTrue(ArchiveSession.suspicious(total: 5 << 30, archive: 5 << 30))
+    }
+}
