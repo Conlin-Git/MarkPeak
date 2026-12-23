@@ -86,7 +86,8 @@ struct SheetPDF: @unchecked Sendable {
             guard !covered.contains(column) else { return nil }
             let look = numbers.indices.contains(column) ? Int(numbers[column]).flatMap { styles.indices.contains($0) ? styles[$0] : nil } ?? styles.last! : styles.last!
             let merge = corners[column], width = widths[column..<min(widths.count, column + (merge?.width ?? 1))].reduce(0, +)
-            return Cell(column: column, look: look, lines: lines(texts.indices.contains(column) ? texts[column] : "", look, width: width - Self.pad * 2), merge: merge)
+            // 列比留白还窄时宽度会是负数，数字就缩小不了，只露出后几位
+            return Cell(column: column, look: look, lines: lines(texts.indices.contains(column) ? texts[column] : "", look, width: max(1, width - Self.pad * 2)), merge: merge)
         }
     }
 

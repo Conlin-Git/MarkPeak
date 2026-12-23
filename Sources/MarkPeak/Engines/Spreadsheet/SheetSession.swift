@@ -37,7 +37,8 @@ final class SheetSession: SavableSession, Suspendable {
     let isText: Bool
     /// 文本表格写回文稿的方法；没有文稿（如压缩包里的文件）时只读
     var write: ((String) -> Void)?
-    private(set) var table: DelimitedText?
+    /// 内容一变，正在计算的同步就作废，免得旧结果盖掉新内容
+    private(set) var table: DelimitedText? { didSet { syncing?.cancel() } }
     private var page: OfficePage?
     private var state: String?
     private var typing = false
@@ -48,6 +49,10 @@ final class SheetSession: SavableSession, Suspendable {
     private var watcher: FileWatcher?
     private var clicks: Any?
     private var work: Task<Void, Never>?
+    private var syncing: Task<Void, Never>?
+    /// 上一次保存，新的保存排在它后面
+    private var queue: Task<Void, Error>?
+    private var saving = false
 
     init(url: URL) {
         self.url = url
@@ -216,13 +221,15 @@ final class SheetSession: SavableSession, Suspendable {
 
     /// 撤销、重做或文件被外部修改后，文稿内容变了：只更新不同的几行
     func sync(_ text: String) {
+        syncing?.cancel() // 文稿又变了，之前的还没算完也不用了
         guard isText, let old = table, text.utf8.count != old.bytes.count || !text.utf8.elementsEqual(old.bytes) else { return }
         let tabs = url.pathExtension.lowercased() == "tsv"
-        Task {
+        syncing = Task {
             let (next, change) = await Task.detached(priority: .userInitiated) {
                 let next = DelimitedText(text, tabs: tabs)
                 return (next, next.separator == old.separator ? next.difference(from: old) : (0..<old.count, 0..<next.count))
             }.value
+            guard !Task.isCancelled else { return }
             table = next
             replace(change.0, with: change.1)
         }
@@ -267,25 +274,55 @@ final class SheetSession: SavableSession, Suspendable {
 
     // MARK: Excel 保存
 
-    var hasUnsavedChanges: Bool { !isText && (dirty || typing) }
+    /// 写盘期间也算未保存：这时撤销，界面和正在写的内容就不一样了
+    var hasUnsavedChanges: Bool { !isText && (dirty || typing || saving) }
 
+    /// 一次只写一份。连按两次时后一次等前一次写完，还有没写进去的修改才再写
     func save() async throws {
-        guard let page, !isText else { return }
-        if conflict || stamp != OfficeFiles.stamp(url) {
-            conflict = true
-            throw OfficePage.Failure(message: "「\(url.lastPathComponent)」已被其他应用修改。请在提示条里选择保留哪一份。")
+        let previous = queue
+        let task = Task {
+            if let previous {
+                _ = await previous.result
+                guard hasUnsavedChanges else { return }
+            }
+            try await write()
         }
+        queue = task
+        defer { if queue == task { queue = nil } }
+        try await task.value
+    }
+
+    private func write() async throws {
+        guard let page, !isText else { return }
+        saving = true
+        defer {
+            saving = false
+            UnsavedChanges.update(self)
+            fileChanged() // 写盘期间没理会的外部修改
+        }
+        try checkConflict()
         guard let content = try await page.call("return await Sheet.save()") as? String, let data = content.data(using: .isoLatin1), !data.isEmpty else {
             throw OfficePage.Failure(message: "没有生成要保存的内容，原文件没有改动。")
         }
+        // 生成内容可能要几秒，期间文件也可能被改
+        try checkConflict()
         let url = url
-        try await Task.detached(priority: .userInitiated) { try OfficeFiles.replace(url, with: data) }.value
-        stamp = OfficeFiles.stamp(url)
-        typing = false
+        let written = try await Task.detached(priority: .userInitiated) {
+            try OfficeFiles.replace(url, with: data)
+            return OfficeFiles.stamp(url)
+        }.value
+        // 期间放弃修改、重新载入过的，由新页面自己记
+        if self.page === page { stamp = written }
         try await page.call("Sheet.saved()")
     }
 
-    func discardChanges() { typing = false; reload() }
+    private func checkConflict() throws {
+        guard conflict || stamp != OfficeFiles.stamp(url) else { return }
+        conflict = true
+        throw OfficePage.Failure(message: "「\(url.lastPathComponent)」已被其他应用修改。请在提示条里选择保留哪一份。")
+    }
+
+    func discardChanges() { typing = false; saving = false; reload() }
 
     // MARK: 外部修改
 
@@ -294,7 +331,8 @@ final class SheetSession: SavableSession, Suspendable {
     private func fileChanged() {
         guard phase == .ready, FileManager.default.fileExists(atPath: url.path) else { return }
         if isText { textChanged(); return }
-        guard let stamp, stamp != OfficeFiles.stamp(url) else { return }
+        // 自己写盘也会触发，写完再统一检查
+        guard !saving, let stamp, stamp != OfficeFiles.stamp(url) else { return }
         if hasUnsavedChanges { conflict = true } else if page != nil { reload() }
     }
 

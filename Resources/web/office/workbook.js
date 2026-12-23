@@ -221,6 +221,7 @@ globalThis.Workbook = (() => {
       const style = cell.xf ?? attributes(old).s;
       const head = `<${p}c r="${colName(c)}${r + 1}"${style === undefined ? '' : ` s="${style}"`}`;
       if (cell.t === 'z') return style === undefined ? '' : head + '/>';
+      if (cell.t === 'e') return `${head} t="e"><${p}v>${xmlText(display(cell))}</${p}v></${p}c>`; // 撤销回原来的 #N/A 等错误值
       if (cell.t === 's') return `${head} t="inlineStr"><${p}is><${p}t xml:space="preserve">${xmlText(cell.v)}</${p}t></${p}is></${p}c>`;
       return `${head}${cell.t === 'b' ? ' t="b"' : ''}><${p}v>${cell.t === 'b' ? +cell.v : cell.v}</${p}v></${p}c>`;
     };
@@ -394,10 +395,10 @@ globalThis.Workbook = (() => {
     let pending = [], inCells = false, afterCell = false, globals = true, inTable = false;
     const cellRecord = (r, c, cell) => {
       if (cell.gone) return;
-      const data = new Uint8Array(cell.t === 'n' ? 14 : cell.t === 's' ? 10 : cell.t === 'b' ? 8 : 6), view = new DataView(data.buffer);
+      const data = new Uint8Array(cell.t === 'n' ? 14 : cell.t === 's' ? 10 : cell.t === 'b' || cell.t === 'e' ? 8 : 6), view = new DataView(data.buffer);
       view.setUint16(0, r, true); view.setUint16(2, c, true); view.setUint16(4, cell.xf ?? 15, true);
-      if (cell.t === 'n') view.setFloat64(6, cell.v, true); else if (cell.t === 's') view.setUint32(6, index.get(cell), true); else if (cell.t === 'b') data[6] = +cell.v;
-      emit({ n: 0x203, s: 0xfd, b: 0x205, z: 0x201 }[cell.t], data);
+      if (cell.t === 'n') view.setFloat64(6, cell.v, true); else if (cell.t === 's') view.setUint32(6, index.get(cell), true); else if (cell.t === 'b') data[6] = +cell.v; else if (cell.t === 'e') { data[6] = cell.v; data[7] = 1; }
+      emit({ n: 0x203, s: 0xfd, b: 0x205, e: 0x205, z: 0x201 }[cell.t], data);
     };
     const flush = (r, c) => { while (pending.length && (pending[0][0] < r || pending[0][0] === r && pending[0][1] < c)) cellRecord(...pending.shift()); };
     for (const { type, at, data, view } of all) {

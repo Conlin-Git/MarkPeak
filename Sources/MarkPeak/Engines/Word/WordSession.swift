@@ -177,16 +177,16 @@ final class WordSession: ViewerSession, Suspendable {
         panel.nameFieldStringValue = "\(name).md"
         panel.allowedContentTypes = [.markdownText]
         panel.message = "原文件所在的文件夹不能写入，请选择保存位置。图片会放在旁边的 assets 文件夹。"
-        panel.beginSheetModal(for: window) { [weak self] in if $0 == .OK, let target = panel.url { self?.convert(to: target) } }
+        panel.beginSheetModal(for: window) { [weak self] in if $0 == .OK, let target = panel.url { self?.convert(to: target, replacing: true) } }
     }
 
-    private func convert(to target: URL) {
+    private func convert(to target: URL, replacing: Bool = false) {
         converting = true
         shell.flash("正在转换…", keep: true)
         Task {
             defer { converting = false }
             do {
-                let count = try await writeMarkdown(to: target)
+                let count = try await writeMarkdown(to: target, replacing: replacing)
                 shell.flash(count == 0 ? "已转为「\(target.lastPathComponent)」" : "已转为「\(target.lastPathComponent)」，\(count) 张图片在 assets 文件夹")
                 Workspace.open(target, beside: shell.window)
             } catch {
@@ -196,9 +196,9 @@ final class WordSession: ViewerSession, Suspendable {
         }
     }
 
-    /// 返回写出的图片数量
+    /// 返回写出的图片数量。replacing：用户在存储面板里确认过替换已有的文件
     @discardableResult
-    func writeMarkdown(to target: URL) async throws -> Int {
+    func writeMarkdown(to target: URL, replacing: Bool = false) async throws -> Int {
         if isSuspended { resume(); await work?.value }
         guard let page else { throw OfficePage.Failure(message: "文档还没有打开。") }
         let name = target.deletingPathExtension().lastPathComponent
@@ -207,7 +207,7 @@ final class WordSession: ViewerSession, Suspendable {
             throw OfficePage.Failure(message: "没有可以转换的内容。")
         }
         let images = (result["images"] as? [[String: String]] ?? []).compactMap { item in item["src"].flatMap { src in item["data"]?.data(using: .isoLatin1).map { (src, $0) } } }
-        try await Task.detached(priority: .userInitiated) { try MarkdownDraft.write(markdown, images: images, to: target) }.value
+        try await Task.detached(priority: .userInitiated) { try MarkdownDraft.write(markdown, images: images, to: target, replacing: replacing) }.value
         return images.count
     }
 
@@ -227,7 +227,7 @@ final class WordSession: ViewerSession, Suspendable {
     }
 }
 
-/// 把转换结果写成 Markdown 文件和旁边的 assets 图片，不覆盖任何已有文件
+/// 把转换结果写成 Markdown 文件和旁边的 assets 图片。除了用户确认替换的文稿，不覆盖任何已有文件
 enum MarkdownDraft {
     /// 图片名的前半部分。assets 里已经有同名开头的图片时换一个
     static func prefix(_ name: String, in folder: URL) -> String {
@@ -238,7 +238,7 @@ enum MarkdownDraft {
         return prefix
     }
 
-    static func write(_ markdown: String, images: [(String, Data)], to target: URL) throws {
+    static func write(_ markdown: String, images: [(String, Data)], to target: URL, replacing: Bool = false) throws {
         let folder = target.deletingLastPathComponent()
         var written: [URL] = []
         do {
@@ -248,7 +248,7 @@ enum MarkdownDraft {
                 try data.write(to: file, options: .withoutOverwriting)
                 written.append(file)
             }
-            try Data(markdown.utf8).write(to: target, options: .withoutOverwriting)
+            try Data(markdown.utf8).write(to: target, options: replacing ? .atomic : .withoutOverwriting)
         } catch {
             written.forEach { try? FileManager.default.removeItem(at: $0) }
             throw error

@@ -38,8 +38,9 @@ window.Word = (() => {
     node.querySelectorAll('script, iframe, frame, object, embed, form, link, meta, base').forEach((el) => el.remove());
     for (const el of node.querySelectorAll('*')) for (const { name } of Array.from(el.attributes)) if (/^on|^srcdoc$/i.test(name)) el.removeAttribute(name);
     for (const el of node.querySelectorAll('a[href], [*|href]')) {
-      const href = (el.getAttribute('href') ?? el.getAttribute('xlink:href') ?? '').trim();
-      if (el.tagName.toLowerCase() === 'a' && !/^(https?:|mailto:|#.)/i.test(href)) el.removeAttribute('href');
+      if (el.tagName.toLowerCase() !== 'a') continue;
+      // SVG 里的链接还可以写成 xlink:href，两种都要查
+      for (const link of Array.from(el.attributes)) if (link.localName === 'href' && !/^(https?:|mailto:|#.)/i.test(link.value.trim())) el.removeAttributeNode(link);
     }
   }
 

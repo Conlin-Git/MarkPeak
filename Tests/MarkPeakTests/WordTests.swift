@@ -147,6 +147,50 @@ final class WordTests: XCTestCase {
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder.appendingPathComponent("assets").path).count, 2, "失败时不留下图片")
     }
 
+    /// 文件名里的特殊字符要写成地址里的转义，链接才指得到图片
+    func testImageLinksForSpecialNames() async throws {
+        let session = try await open(try await sample())
+        for name in ["中文 名", "a#b", "问?号", "50%", "100%25", "[草稿]", "a&amp;b", "a%23b", "反\\斜", "a+b=c", "引'\"号"] {
+            let target = folder.appendingPathComponent(name + ".md")
+            try await session.writeMarkdown(to: target)
+            let markdown = try String(contentsOf: target, encoding: .utf8)
+            let found = try XCTUnwrap(markdown.firstMatch(of: #/!\[示意图\]\((.+?)\)/#)?.1, name)
+            XCTAssertEqual(String(found).removingPercentEncoding, "assets/\(name)-1.png")
+            // 按网址规则解析，得到的正是那个文件
+            let resolved = try XCTUnwrap(URL(string: XCTUnwrap(String(found).addingPercentEncoding(withAllowedCharacters: .urlFragmentAllowed.union(.init(charactersIn: "#%")))), relativeTo: folder.appendingPathComponent("", isDirectory: true)), name)
+            XCTAssertNil(resolved.fragment, name)
+            XCTAssertNil(resolved.query, name)
+            XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: resolved.path)), Self.png, name)
+        }
+    }
+
+    /// 在存储面板里确认过替换才覆盖，图片仍然另取名字
+    func testReplacesConfirmedMarkdown() async throws {
+        let session = try await open(try await sample("a.docx")), target = folder.appendingPathComponent("旧.md")
+        try Data("原来的内容".utf8).write(to: target)
+        do { try await session.writeMarkdown(to: target); XCTFail("没有确认时不应该覆盖") } catch {}
+        XCTAssertEqual(try String(contentsOf: target, encoding: .utf8), "原来的内容")
+        try await session.writeMarkdown(to: target, replacing: true)
+        XCTAssertTrue(try String(contentsOf: target, encoding: .utf8).hasPrefix("# 一、概述"))
+        try await session.writeMarkdown(to: target, replacing: true)
+        XCTAssertTrue(try String(contentsOf: target, encoding: .utf8).contains("assets/旧-2-1.png"))
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder.appendingPathComponent("assets").path).sorted(), ["旧-1.png", "旧-2-1.png"])
+        // 写不进去时原来的文稿还在，也不留下图片
+        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: folder.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: folder.path) }
+        do { try await session.writeMarkdown(to: target, replacing: true); XCTFail("目录不能写时应该失败") } catch {}
+        XCTAssertTrue(try String(contentsOf: target, encoding: .utf8).contains("assets/旧-2-1.png"))
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder.appendingPathComponent("assets").path).count, 2)
+    }
+
+    func testCleaningRemovesNamespacedLinks() async throws {
+        let page = try await OfficePage.open("word.html")
+        let html = "<svg><a xlink:href=\"javascript:window.hacked=1\"><text>一</text></a><a href=\"https://example.com\" xlink:href=\"javascript:window.hacked=1\"><text>二</text></a><a xlink:href=\"https://example.com\"><text>三</text></a><image xlink:href=\"data:image/png;base64,AA==\"/></svg><a href=\"javascript:window.hacked=1\">四</a><a href=\"#here\">五</a><a href=\" mailto:a@example.com\">六</a>"
+        let token = page.files.register(.provider { _ in (Data(html.utf8), "text/html; charset=utf-8") })
+        let left = try await page.call("await Word.load({ url, kind: 'html' }); return Array.from(document.querySelectorAll('#document a, #document image'), (el) => Array.from(el.attributes, (a) => `${a.name}=${a.value.trim()}`).join())", ["url": FileSchemeHandler.url(token).absoluteString]) as? [String]
+        XCTAssertEqual(left, ["", "href=https://example.com", "xlink:href=https://example.com", "xlink:href=data:image/png;base64,AA==", "", "href=#here", "href=mailto:a@example.com"])
+    }
+
     func testMarkdownEdgeCases() async throws {
         let page = try await OfficePage.open("word.html")
         let cases = [
