@@ -228,7 +228,7 @@ window.Sheet = (() => {
     };
     const apply = () => {
       // 搜索时只保留搜到的
-      const kept = values.filter((value) => chosen.has(value) && (!box.value.trim() || matching().includes(value)));
+      const kept = matching().filter((value) => chosen.has(value));
       if (kept.length === values.length) columns.delete(c); else columns.set(c, new Set(kept));
       closeFilter(); applyFilter(); grid.paint(); grid.focus(); report();
     };

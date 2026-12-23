@@ -641,6 +641,24 @@ final class WorkbookTests: XCTestCase {
         XCTAssertEqual(removed, 1)
     }
 
+    /// 几万个不同的值里搜索后确认筛选，不能卡住
+    func testFilteringManyValuesIsFast() async throws {
+        let url = folder.appendingPathComponent("many.csv")
+        try Data((["编号"] + (0..<30_000).map { "订单 \($0)" }).joined(separator: "\n").utf8).write(to: url)
+        let session = try await open(url)
+        let result = try await run(session, """
+        Sheet.filter(true); Sheet.grid.events.filter(0, { left: 0, top: 0 });
+        const panel = document.querySelector('.filter-panel'), box = panel.querySelector('input'); box.value = '订单 1'; box.oninput();
+        const start = performance.now(); panel.querySelector('.main').click();
+        return [performance.now() - start, Sheet.grid.view.length, Sheet.grid.source.text(Sheet.grid.view[1], 0), Sheet.grid.source.text(Sheet.grid.view.at(-1), 0)];
+        """) as? [Any]
+        let time = try XCTUnwrap(result?[0] as? Double)
+        XCTAssertEqual(result?[1] as? Int, 11_112)
+        XCTAssertEqual(result?[2] as? String, "订单 1")
+        XCTAssertEqual(result?[3] as? String, "订单 19999")
+        XCTAssertLessThan(time, 1500)
+    }
+
     private func lines(_ session: SheetSession) async throws -> [String] {
         try await run(session, "const s = Sheet.grid.source; return s.lines.map((_, r) => Array.from({ length: s.usedCols }, (_, c) => s.text(r, c)).join('|'))") as? [String] ?? []
     }
