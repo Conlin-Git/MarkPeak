@@ -249,4 +249,32 @@ final class PlainTextTests: XCTestCase {
         for _ in 0..<200 where !colored() { try await Task.sleep(for: .milliseconds(10)) }
         XCTAssertTrue(colored())
     }
+
+    // MARK: 大日志
+
+    /// 日志在看的时候被截断或轮转：仍显示打开时的内容，不崩溃
+    func testLogSurvivesTruncationAndRotation() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("log-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let text = (0..<200_000).map { "第 \($0) 行 \($0 % 1_000 == 0 ? "Error" : "ok")" }.joined(separator: "\n")
+        for rotates in [false, true] {
+            let url = folder.appendingPathComponent("a.log")
+            try Data(text.utf8).write(to: url)
+            let index = LineIndex(url)
+            if rotates {
+                try FileManager.default.moveItem(at: url, to: folder.appendingPathComponent("a.log.1"))
+                try Data("新日志\n".utf8).write(to: url)
+            } else {
+                let handle = try FileHandle(forWritingTo: url)
+                try handle.truncate(atOffset: 0)
+                try handle.write(contentsOf: Data("重新开始\n".utf8))
+                try handle.close()
+            }
+            XCTAssertEqual(index.count, 200_000)
+            XCTAssertEqual(index.line(0), "第 0 行 Error")
+            XCTAssertEqual(index.line(199_999), "第 199999 行 ok")
+            XCTAssertEqual(index.lines(containing: "error").count, 200)
+        }
+    }
 }
