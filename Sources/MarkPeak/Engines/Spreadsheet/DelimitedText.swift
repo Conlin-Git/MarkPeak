@@ -11,8 +11,8 @@ struct DelimitedText: Sendable {
     private(set) var columns: Int
 
     private static let quote = UInt8(ascii: "\""), lf: UInt8 = 10, cr: UInt8 = 13
-    /// 传给网页时字段之间、记录之间用这两个控制字符分隔
-    private static let unit: UInt8 = 0x1f, record: UInt8 = 0x1e
+    /// 传给网页时字段之间、记录之间用这两个控制字符分隔。内容里碰巧有它们时写成 escape 加数字，与 sheet.js 一致
+    private static let unit: UInt8 = 0x1f, record: UInt8 = 0x1e, escape: UInt8 = 0x1d
 
     var count: Int { starts.count - 1 }
     var text: String { String(decoding: bytes, as: UTF8.self) }
@@ -137,14 +137,18 @@ struct DelimitedText: Sendable {
     func packed(_ rows: Range<Int>? = nil) -> Data {
         let rows = rows ?? 0..<count
         var output: [UInt8] = []
-        output.reserveCapacity(rows.isEmpty ? 0 : starts[rows.upperBound] - starts[rows.lowerBound])
+        let from = starts[rows.lowerBound], length = starts[rows.upperBound] - from
+        output.reserveCapacity(length)
         bytes.withUnsafeBufferPointer { p in
+            let special = length > 0 && (Self.escape...Self.unit).contains { memchr(p.baseAddress! + from, Int32($0), length) != nil }
             for row in rows {
                 if row > rows.lowerBound { output.append(Self.record) }
                 var at = starts[row]
                 while true {
                     let (stop, quoted) = Self.end(p, at, separator)
-                    if quoted { output.append(contentsOf: Self.value(bytes[at..<stop])) } else { output.append(contentsOf: UnsafeBufferPointer(rebasing: p[at..<stop])) }
+                    if special {
+                        for byte in quoted ? Self.value(bytes[at..<stop]) : Array(p[at..<stop]) { if (Self.escape...Self.unit).contains(byte) { output += [Self.escape, UInt8(ascii: "0") + byte - Self.escape] } else { output.append(byte) } }
+                    } else if quoted { output.append(contentsOf: Self.value(bytes[at..<stop])) } else { output.append(contentsOf: UnsafeBufferPointer(rebasing: p[at..<stop])) }
                     guard stop < p.count, p[stop] == separator else { break }
                     output.append(Self.unit)
                     at = stop + 1
@@ -209,7 +213,13 @@ struct DelimitedText: Sendable {
     }
 
     mutating func insertRows(at row: Int, count rows: Int) {
-        guard row < count else { append(rows); return }
+        guard row < count else {
+            let open = !endsWithNewline
+            append(rows)
+            // 只有一列时空行就是一个换行符，末尾不补上就等于没有这一行
+            if columns == 1, open { replace(bytes + newline) }
+            return
+        }
         let line = blank(columns) + newline
         bytes.insert(contentsOf: Array(repeating: line, count: rows).joined(), at: starts[row])
         replace(bytes)

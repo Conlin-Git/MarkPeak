@@ -10,6 +10,10 @@ window.Sheet = (() => {
 
   // ---- 数据源 ----
 
+  // 行内用 \x1f 分隔各格，行之间用 \x1e。内容里碰巧有这些字符时，两端都写成 \x1d 加 0、1、2，免得错位
+  const pack = (cells) => cells.map((text) => text.replace(/[\x1d-\x1f]/g, (char) => `\x1d${char.charCodeAt(0) - 0x1d}`)).join('\x1f');
+  const unpack = (line) => { const cells = line.split('\x1f'); return line.includes('\x1d') ? cells.map((text) => text.replace(/\x1d([0-2])/g, (_, n) => String.fromCharCode(0x1d + +n))) : cells; };
+
   /** 文本表格：每行是一段用 \x1f 分隔的文字，显示到时才拆开 */
   class TextSource {
     constructor({ rows, columns }) {
@@ -22,7 +26,7 @@ window.Sheet = (() => {
       let cells = this.cache.get(r);
       if (!cells) {
         if (this.cache.size > 5000) this.cache.clear();
-        this.cache.set(r, cells = (this.lines[r] ?? '').split('\x1f'));
+        this.cache.set(r, cells = unpack(this.lines[r] ?? ''));
       }
       return cells;
     }
@@ -46,7 +50,7 @@ window.Sheet = (() => {
       const cells = this.cells(r);
       while (cells.length <= c) cells.push('');
       cells[c] = text;
-      this.lines[r] = cells.join('\x1f');
+      this.lines[r] = pack(cells);
       this.usedCols = Math.max(this.usedCols, cells.length);
     }
   }
@@ -250,7 +254,7 @@ window.Sheet = (() => {
       const rows = step === current && grid.view ? grid.view : null, count = rows ? rows.length : data.usedRows;
       for (let i = 0; i < count && hits.length < LIMIT; i++) {
         const r = rows ? rows[i] : i;
-        if (data.lines && !data.lines[r]?.toLowerCase().includes(wanted)) continue;
+        if (data.lines && !data.lines[r]?.toLowerCase().includes(wanted) && !data.lines[r]?.includes('\x1d')) continue;
         for (let c = 0; c < data.usedCols; c++) if (data.text(r, c).toLowerCase().includes(wanted)) hits.push({ sheet: step, r, c });
       }
     }
@@ -443,7 +447,7 @@ window.Sheet = (() => {
     const looks = rows.map((r) => columns.map((c) => look(data.style(r, c))).join(',')).join(';');
     return {
       looks, widths: columns.map((c) => grid.cols.size(c)), head: Math.min(rows.length - 1, Math.max(1, grid.data.freeze[0])), styles: JSON.stringify(styles), merges,
-      heights: rows.map((r) => data.rowHeight(r) ?? 0), text: rows.map((r) => columns.map((c) => data.text(r, c)).join('\x1f')).join('\x1e'),
+      heights: rows.map((r) => data.rowHeight(r) ?? 0), text: rows.map((r) => columns.map((c) => data.text(r, c).replace(/[\x1e\x1f]/g, ' ')).join('\x1f')).join('\x1e'),
     };
   }
 

@@ -65,7 +65,36 @@ final class DelimitedTextTests: XCTestCase {
         table.deleteRows(2..<3)
         XCTAssertEqual(table.text, "a\nb")
         table.insertRows(at: 2, count: 1)
-        XCTAssertEqual(table.text, "a\nb\n")
+        XCTAssertEqual(table.text, "a\nb\n\n")
+    }
+
+    /// 只有一列时，末尾的空行要有自己的换行符才算一行
+    func testAppendingBlankRowsToSingleColumn() {
+        for (source, row, count, expected) in [
+            ("a\nb", 2, 1, "a\nb\n\n"), ("a\nb", 2, 3, "a\nb\n\n\n\n"), ("a\nb\n", 2, 1, "a\nb\n\n"), ("a", 1, 1, "a\n\n"), ("a", 0, 1, "\na"),
+            ("", 0, 1, "\n"), ("", 0, 2, "\n\n"), ("a\r\nb", 2, 1, "a\r\nb\r\n\r\n"), ("a\n\n", 2, 1, "a\n\n\n"), ("a\n\n", 1, 1, "a\n\n\n"), ("\n", 1, 1, "\n\n"),
+            ("a,b\nc,d", 2, 1, "a,b\nc,d\n,"), ("a,b\nc,d\n", 2, 2, "a,b\nc,d\n,\n,\n"),
+        ] {
+            var table = DelimitedText(source)
+            let before = table.count
+            table.insertRows(at: row, count: count)
+            XCTAssertEqual(table.text, expected, source.debugDescription)
+            XCTAssertEqual(table.count, before + count, source.debugDescription)
+            XCTAssertEqual(table.packed().filter { $0 == 0x1e }.count, table.count - 1, source.debugDescription)
+        }
+        // 直接在下方输入内容时，末尾有没有换行仍与原来一样
+        XCTAssertEqual(edit("a\nb", [(2, 0, "c")]), "a\nb\nc")
+        XCTAssertEqual(edit("a\nb", [(3, 0, "c")]), "a\nb\n\nc")
+        XCTAssertEqual(edit("a\nb\n", [(2, 0, "c")]), "a\nb\nc\n")
+        XCTAssertEqual(edit("", [(0, 0, "a")]), "a")
+    }
+
+    /// 内容里恰好有分隔用的控制字符时，行列不能错位
+    func testPackingEscapesControlCharacters() {
+        let table = DelimitedText("a\u{1e}1,b\u{1f}2\n\"c\u{1d}0\",d\n")
+        XCTAssertEqual(String(decoding: table.packed(), as: UTF8.self), "a\u{1d}11\u{1f}b\u{1d}22\u{1e}c\u{1d}00\u{1f}d")
+        XCTAssertEqual(String(decoding: table.packed(1..<2), as: UTF8.self), "c\u{1d}00\u{1f}d")
+        XCTAssertEqual(table.fields(0), ["a\u{1e}1", "b\u{1f}2"])
     }
 
     func testDifferenceCoversOnlyChangedRows() {
@@ -528,6 +557,28 @@ final class WorkbookTests: XCTestCase {
         XCTAssertEqual(session.table?.text, source)
         shown = try await lines(session)
         XCTAssertEqual(shown.count, rows.count)
+    }
+
+    func testControlCharactersInCells() async throws {
+        let url = folder.appendingPathComponent("control.csv"), source = "名称,值\n含\u{1e}记录,含\u{1f}单元\n末行,含\u{1d}1组\n"
+        try Data(source.utf8).write(to: url)
+        var text = source
+        let session = try await open(url, text: source) { text = $0 }
+        let shown = try await run(session, "const s = Sheet.grid.source; return [String(s.usedRows), s.text(1, 0), s.text(1, 1), s.text(2, 0), s.text(2, 1), String(Sheet.find('末行').count), String(Sheet.find('含\\x1f单').count)]") as? [String]
+        XCTAssertEqual(shown, ["3", "含\u{1e}记录", "含\u{1f}单元", "末行", "含\u{1d}1组", "1", "1"])
+        _ = try await run(session, "Sheet.grid.events.edit([[2, 0, '新\\x1f行']])")
+        try await wait { text != source }
+        XCTAssertEqual(text, source.replacingOccurrences(of: "末行", with: "新\u{1f}行"), "改的是对应的那一行")
+        let edited = try await run(session, "const s = Sheet.grid.source; s.cache.clear(); return [s.text(2, 0), s.text(2, 1)]") as? [String]
+        XCTAssertEqual(edited, ["新\u{1f}行", "含\u{1d}1组"])
+        session.sync(source)
+        try await wait { try await self.run(session, "return Sheet.grid.source.text(2, 0)") as? String == "末行" }
+        let csv = folder.appendingPathComponent("out.csv"), pdf = folder.appendingPathComponent("out.pdf")
+        try await session.writeCSV(to: csv)
+        XCTAssertEqual(String(decoding: try Data(contentsOf: csv).dropFirst(3), as: UTF8.self), source.replacingOccurrences(of: "\n", with: "\r\n"))
+        try await session.writePDF(to: pdf)
+        let printed = PDFTextRepair.plain(PDFDocument(url: pdf)?.string ?? "")
+        for part in ["记录", "单元", "末行"] { XCTAssertTrue(printed.contains(part), printed) }
     }
 
     func testFilterFindAndExport() async throws {
