@@ -23,14 +23,15 @@ enum PDFToMarkdown {
     static func markdown(_ pages: [[Line]]) -> String {
         let all = pages.flatMap { $0 }
         guard !all.isEmpty else { return "" }
+        func rounded(_ size: CGFloat) -> CGFloat { (size * 2).rounded() / 2 }
         var weights: [CGFloat: Int] = [:]
-        for line in all { weights[(line.size * 2).rounded() / 2, default: 0] += line.text.count }
-        let body = weights.max { ($0.value, $1.key) < ($1.value, $0.key) }!.key
+        for line in all { weights[rounded(line.size), default: 0] += line.text.count }
+        let body = weights.max { ($0.value, $1.key) < ($1.value, $0.key) }!.key, least = body * 1.15
         // 比正文明显大的字号，从大到小依次是一到三级标题。相差不到一成的算同一级
         var levels: [CGFloat] = []
-        for size in weights.keys.filter({ $0 >= body * 1.18 }).sorted(by: >) where levels.last.map({ size < $0 * 0.9 }) ?? true { levels.append(size) }
+        for size in Set(all.map(\.size).filter { $0 >= least }.map(rounded)).sorted(by: >) where levels.last.map({ size < $0 * 0.9 }) ?? true { levels.append(size) }
         func level(_ line: Line) -> Int? {
-            guard line.size >= body * 1.15, line.text.count <= 80 else { return nil }
+            guard line.size >= least, line.text.count <= 80 else { return nil }
             return min(3, (levels.firstIndex { line.size > $0 * 0.9 } ?? levels.count - 1) + 1)
         }
 

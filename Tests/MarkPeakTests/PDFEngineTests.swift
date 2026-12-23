@@ -893,6 +893,25 @@ final class PDFEngineTests: XCTestCase {
         XCTAssertEqual(PDFToMarkdown.markdown([[], []]), "")
     }
 
+    /// 正文 12 磅、标题 14 磅很常见，以前会得到没有 # 的标题
+    func testSmallHeadingsHaveLevels() {
+        func draft(_ sizes: [CGFloat]) -> [Int] {
+            var y: CGFloat = 800
+            let lines = sizes.flatMap { size in
+                [("标题", size, CGFloat(60)), ("甲方委托乙方完成下列工作，双方应当按照约定履行各自的义务。", 12, 480)].map { text, size, width in
+                    y -= size + 20
+                    return PDFToMarkdown.Line(text: text, frame: CGRect(x: 50, y: y, width: width, height: size))
+                }
+            }
+            return PDFToMarkdown.markdown([lines]).components(separatedBy: "\n").filter { $0.hasSuffix("标题") }.map { $0.hasPrefix("标题") ? 0 : $0.prefix { $0 == "#" }.count == 0 ? -1 : $0.prefix { $0 == "#" }.count }
+        }
+        for size in stride(from: CGFloat(13.8), through: 14.6, by: 0.1) { XCTAssertEqual(draft([size]), [1], "\(size) 磅") }
+        XCTAssertEqual(draft([13.6]), [0], "只大一点的不算标题")
+        XCTAssertEqual(draft([16, 14]), [1, 2])
+        XCTAssertEqual(draft([24, 18, 14, 18]), [1, 2, 3, 2])
+        XCTAssertEqual(draft([28, 20, 16, 14]), [1, 2, 3, 3])
+    }
+
     func testMarkdownDraftReportsScans() async throws {
         let text = await opened(try raw())
         let draft = await text.markdownDraft()
