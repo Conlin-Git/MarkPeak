@@ -15,10 +15,19 @@ struct AssetShell<Session: ViewerSession, Content: View>: View {
         } else {
             WorkspaceShell(fileURL: url, shell: session.shell) { content }
                 .viewer(session)
+                .onAppear { DispatchQueue.main.async(execute: reveal) }
+                .onReceive(NotificationCenter.default.publisher(for: OpenTarget.arrived)) { if $0.object as? URL == OpenTarget.key(url) { reveal() } }
                 .toolbar {
                     ToolbarItem(placement: .primaryAction) { AssetToolbar(url: url, session: session).buttonStyle(ToolButtonStyle(size: 15)) }
                 }
         }
+    }
+}
+
+private extension AssetShell {
+    func reveal() {
+        guard let found = OpenTarget.take(for: url) else { return }
+        session.reveal(found.target, query: found.query)
     }
 }
 

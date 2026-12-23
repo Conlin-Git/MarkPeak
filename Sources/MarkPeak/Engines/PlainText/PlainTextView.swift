@@ -22,13 +22,6 @@ struct PlainTextView: View {
             }
         }
         .onChange(of: fileURL) { session.fileURL = $1 }
-        .onAppear { DispatchQueue.main.async(execute: jump) }
-        .onReceive(NotificationCenter.default.publisher(for: OpenTarget.arrived)) { if $0.object as? URL == fileURL.map(OpenTarget.key) { jump() } }
-    }
-
-    private func jump() {
-        guard let fileURL, let found = OpenTarget.take(for: fileURL), case .line(let line) = found.target else { return }
-        session.go(toLine: line + 1)
     }
 
     private var content: some View {

@@ -39,7 +39,8 @@ enum SearchableText {
         guard let document = PDFDocument(url: url), !document.isLocked else { return [] }
         return (0..<document.pageCount).compactMap { index in
             guard !Task.isCancelled else { return nil }
-            return autoreleasepool { document.page(at: index)?.string.map { Part(target: .page(index), label: "第 \(index + 1) 页", text: $0) } }
+            return autoreleasepool { // 系统生成的 PDF 常把「工」记成同形的部首「⼯」，还原后才搜得到
+                document.page(at: index)?.string.map { Part(target: .page(index), label: "第 \(index + 1) 页", text: PDFTextRepair.plain($0)) } }
         }
     }
 

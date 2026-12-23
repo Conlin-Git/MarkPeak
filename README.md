@@ -10,14 +10,15 @@
 | --- | --- |
 | Markdown | 所见即所得与源码双向编辑、简历排版、导出 PDF / Word / HTML / 长图 |
 | 文本、代码、配置 | 编辑并保持原编码和换行符、高亮、正则查找替换、JSON 排版与校验。超过 5 MB 只读浏览 |
-| PDF | ENGINE_PDF |
-| 照片 | ENGINE_IMAGE |
-| 表格 | ENGINE_SHEET |
-| Word | ENGINE_WORD |
-| 压缩包 | ENGINE_ARCHIVE |
-| 音视频 | ENGINE_MEDIA |
-| 网页、电子书 | ENGINE_WEB |
-| plist、SQLite、JSON Lines | ENGINE_DATA |
+| PDF | 单页、连续、双页，缩略图、目录、全文查找，深色纸面反色。高亮、下划线、删除线、便签。手写签名和印章（可去白底），固化后不能再被移动。页面旋转、删除、重排、插入、导出，提取全文为 Markdown。加密文件可输入密码并移除密码另存 |
+| 照片 | PNG、JPG、HEIC、WebP、GIF、AVIF、TIFF、BMP、PSD、SVG、相机 RAW 和实况照片。←/→ 切换同目录图片，拍摄信息，划选图中文字，一键抠图。裁剪、旋转、拉直、翻转、改尺寸、压缩、转格式。实况照片导出 GIF、视频和静态图。系统不能写 WebP，另存时不提供 |
+| 表格 | CSV、TSV 完全可编辑，没改的内容逐字节不变。xlsx、xls 的纯数据表可改单元格，含公式、宏、图表等会丢失的内容时自动只读。冻结标题行、筛选、跨工作表查找、复制为 Markdown 表格、导出 CSV 和 PDF |
+| Word | docx 还原版面，目录、查找、打印，一键转为 Markdown（图片存到 `assets/`）。doc、rtf、rtfd 可看可搜 |
+| 压缩包 | zip、7z、tar、gz、tgz、bz2、xz、rar。不解压直接看里面的文件，支持 GBK 文件名和加密 zip。可单独拖出或解压 |
+| 音视频 | mp4、mov、m4v、mp3、m4a、wav、flac 等。0.5–2 倍速、逐帧、截帧存 PNG、显示分辨率、帧率、编码和码率 |
+| 网页、电子书 | html 可在页面和源码之间切换并编辑，webarchive、mhtml 离线显示。epub 有目录、全书查找，记住读到哪里 |
+| plist、SQLite、JSON Lines | plist 键值树与 XML。SQLite 只读浏览、排序、筛选、看建表语句、导出 CSV。JSON Lines 树状和表格两种看法，标出坏行 |
+| 字体、邮件、日程、名片 | 字形网格与试打，邮件正文和附件，日程与名片卡片 |
 | 演示文稿、iWork 等 | 交给系统预览。mkv、webm、avi 等系统播不了的格式提示用其他应用打开 |
 
 - 从访达或侧栏打开的文件合并到同一窗口的标签页，拖出去就成为独立窗口。

@@ -287,6 +287,7 @@ final class WebDocSession: ViewerSession, Suspendable {
 
     // MARK: 查找
 
+    func reveal(_ target: OpenTarget, query: String) { find.query = query; showFind() }
     func showFind() {
         guard mode == .page else { source.showFind(); return }
         find.visible = true

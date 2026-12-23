@@ -30,6 +30,10 @@ final class LargeTextSession: ViewerSession {
     func zoomOut() { zoom = max(0.7, zoom - 0.1) }
     func zoomReset() { zoom = 1 }
     func showFind() { findVisible = true }
+    func reveal(_ target: OpenTarget, query: String) {
+        findVisible = true
+        self.query = query
+    }
     func findNext() { step(1) }
     func findPrevious() { step(-1) }
 

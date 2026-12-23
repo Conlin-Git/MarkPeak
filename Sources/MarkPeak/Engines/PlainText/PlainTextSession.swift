@@ -84,6 +84,10 @@ final class PlainTextSession: ViewerSession {
         textView.window?.makeFirstResponder(textView)
     }
 
+    func reveal(_ target: OpenTarget, query: String) {
+        if case .line(let line) = target { go(toLine: line + 1) }
+    }
+
     func rewriteJSON(_ change: (String) throws -> String) {
         guard let textView else { return }
         do {

@@ -573,6 +573,21 @@ final class PDFSession: SavableSession {
         canvas?.focus()
     }
 
+    func reveal(_ target: OpenTarget, query: String) {
+        guard case .page(let page) = target else { return }
+        Task { [weak self] in
+            // 刚打开时等画布就绪；加密文件要等用户输入密码
+            for _ in 0..<200 where self?.canvas == nil || self?.document == nil { try? await Task.sleep(for: .milliseconds(50)) }
+            guard let self, let canvas, let found = document?.page(at: page) else { return }
+            canvas.go(to: found)
+            guard !query.isEmpty else { return }
+            search.preferredPage = page
+            search.query = query
+            search.visible = true
+            find()
+        }
+    }
+
     func find() {
         guard search.visible, let document else { return }
         search.start(document) { [weak self] in
@@ -689,6 +704,8 @@ final class PDFSearch: ObservableObject {
     private var update: (() -> Void)?
     private var pending = false
     private var listener: Listener?
+    /// 从这一页开始找，查完后停在它的第一处
+    var preferredPage: Int?
 
     var current: PDFSelection? { matches.indices.contains(index) ? matches[index] : nil }
 
@@ -747,6 +764,7 @@ final class PDFSearch: ObservableObject {
 
     private func add(_ selection: PDFSelection) {
         matches.append(selection)
+        guard preferredPage == nil else { return }
         // 第一处马上显示，其余攒一批再刷新
         guard matches.count > 1 else { update?(); return }
         guard !pending else { return }
@@ -773,6 +791,10 @@ final class PDFSearch: ObservableObject {
             }
             // 用户还没往下翻时回到第一处
             index = index == 0 ? 0 : matches.firstIndex { $0 === shown } ?? 0
+        }
+        if let page = preferredPage {
+            index = matches.firstIndex { $0.pages.first.map { document.index(for: $0) >= page } == true } ?? 0
+            preferredPage = nil
         }
         update?()
     }

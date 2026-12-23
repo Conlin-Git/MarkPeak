@@ -123,6 +123,7 @@ final class WordSession: ViewerSession, Suspendable {
     // MARK: 查找、目录、缩放
 
     func showFind() { find.show() }
+    func reveal(_ target: OpenTarget, query: String) { find.query = query; find.show() }
     func findNext() { find.next(1) }
     func findPrevious() { find.next(-1) }
     func toggleOutline() { outlineVisible.toggle() }

@@ -68,6 +68,8 @@ protocol ViewerSession: ObservableObject where ObjectWillChangePublisher == Obse
     func printDocument()
     func toggleOutline()
     func convertToMarkdown()
+    /// 从全文搜索结果打开：定位到那一处并标出查找的文字
+    func reveal(_ target: OpenTarget, query: String)
 }
 
 extension ViewerSession {
@@ -80,6 +82,7 @@ extension ViewerSession {
     func printDocument() {}
     func toggleOutline() {}
     func convertToMarkdown() {}
+    func reveal(_ target: OpenTarget, query: String) {}
     func flash(_ message: String) { shell.flash(message) }
 }
 
