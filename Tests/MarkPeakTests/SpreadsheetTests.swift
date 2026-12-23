@@ -686,4 +686,18 @@ final class WorkbookTests: XCTestCase {
         """) as? [Bool]
         XCTAssertEqual(result, [true, true, true, true])
     }
+
+    /// 只运行自带目录里的脚本，同一协议下其他地址给出的脚本也不行
+    func testOnlyBundledScriptsRun() async throws {
+        let page = try await OfficePage.open("sheet.html")
+        let token = page.files.register(.provider { _ in (Data("window.hacked = 1".utf8), "text/javascript") })
+        let result = try await page.call("""
+        const load = (src) => new Promise((done) => { const s = document.createElement('script'); s.src = src; s.onload = () => done(true); s.onerror = () => done(false); document.head.append(s); });
+        return [await load('markdown.js'), typeof window.toMarkdown === 'function', await load(foreign), window.hacked === undefined];
+        """, ["foreign": FileSchemeHandler.url(token, "a.js").absoluteString]) as? [Bool]
+        XCTAssertEqual(result, [true, true, false, true])
+        XCTAssertFalse(OfficePage.policy.contains(" file:"))
+        XCTAssertFalse(OfficePage.policy.contains("unsafe-eval"))
+        XCTAssertEqual(OfficePage.policy.components(separatedBy: "script-src").count, 2)
+    }
 }

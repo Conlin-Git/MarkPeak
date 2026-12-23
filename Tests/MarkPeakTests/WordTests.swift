@@ -147,6 +147,14 @@ final class WordTests: XCTestCase {
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder.appendingPathComponent("assets").path).count, 2, "失败时不留下图片")
     }
 
+    func testCleaningRemovesNamespacedLinks() async throws {
+        let page = try await OfficePage.open("word.html")
+        let html = "<svg><a xlink:href=\"javascript:window.hacked=1\"><text>一</text></a><a href=\"https://example.com\" xlink:href=\"javascript:window.hacked=1\"><text>二</text></a><a xlink:href=\"https://example.com\"><text>三</text></a><image xlink:href=\"data:image/png;base64,AA==\"/></svg><a href=\"javascript:window.hacked=1\">四</a><a href=\"#here\">五</a><a href=\" mailto:a@example.com\">六</a>"
+        let token = page.files.register(.provider { _ in (Data(html.utf8), "text/html; charset=utf-8") })
+        let left = try await page.call("await Word.load({ url, kind: 'html' }); return Array.from(document.querySelectorAll('#document a, #document image'), (el) => Array.from(el.attributes, (a) => `${a.name}=${a.value.trim()}`).join())", ["url": FileSchemeHandler.url(token).absoluteString]) as? [String]
+        XCTAssertEqual(left, ["", "href=https://example.com", "xlink:href=https://example.com", "xlink:href=data:image/png;base64,AA==", "", "href=#here", "href=mailto:a@example.com"])
+    }
+
     func testMarkdownEdgeCases() async throws {
         let page = try await OfficePage.open("word.html")
         let cases = [
