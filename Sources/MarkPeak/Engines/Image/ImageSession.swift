@@ -43,11 +43,16 @@ final class ImageSession: SavableSession {
     private var drawing: Task<Void, Never>?
     private var reading: Task<Void, Never>?
     private var naming: Task<Void, Never>?
+    /// 画面变了，画好后要重新识别文字
+    private var unread = false
     /// 由这里写进窗口文稿的地址，收到同样的变化时不必理会
     private var named: URL?
     private var shown = 0
     private var animation = 0
     private var frame = 0
+    /// 播放时等着画的一帧
+    private var pending: (image: CGImage, edit: Edit, size: CGSize, turn: Int)?
+    private var painting = false
     /// 已另存过的编辑，关闭时不再询问
     private var exported: Edit?
     private var overwriting: URL?
@@ -134,11 +139,14 @@ final class ImageSession: SavableSession {
         var info = loaded.info
         info.showsHDR = info.isHDR && hdr
         let wanted = LoadedPicture(url: loaded.url, content: loaded.content, live: loaded.live, image: loaded.image, info: info, isFull: false)
-        guard let image = await Task.detached(priority: .userInitiated, operation: { ImageDecoder.full(wanted) }).value, !Task.isCancelled, url == loaded.url else { return }
+        let image = await Task.detached(priority: .userInitiated) { ImageDecoder.full(wanted) }.value
+        guard !Task.isCancelled, url == loaded.url else { return }
+        guard let image else { if !loaded.isFull { refresh() }; return }
         // RAW 冲洗后的尺寸可能与文件里登记的略有出入
         info.size = CGSize(width: image.width, height: image.height)
-        picture = LoadedPicture(url: loaded.url, content: loaded.content, live: loaded.live, image: image, info: info, isFull: true)
-        refresh()
+        picture = LoadedPicture(url: loaded.url, content: loaded.content, live: loaded.live, image: image, info: info, isFull: true, modified: loaded.modified)
+        // 换屏幕时重新解码的是同一张图，已识别的文字和选中的内容都留着
+        refresh(reads: !loaded.isFull)
     }
 
     private var hdr: Bool { ((stage.window?.screen ?? NSScreen.main)?.maximumPotentialExtendedDynamicRangeColorComponentValue ?? 1) > 1 }
@@ -168,7 +176,8 @@ final class ImageSession: SavableSession {
         stage.canvas.show(loaded.image, size: loaded.info.size, alpha: PictureCrop.hasAlpha(loaded.image), keepsView: false)
         playing = loaded.info.isAnimated
         animate()
-        readText(loaded.image)
+        // 大图等换成全分辨率再识别，只识别一次，抠出的主体也清楚
+        readText(loaded.isFull ? loaded.image : nil)
     }
 
     private func showVector(_ target: URL) async {
@@ -305,9 +314,29 @@ final class ImageSession: SavableSession {
             MainActor.assumeIsolated {
                 guard let self, self.animation == current else { stop.pointee = true; return }
                 self.frame = index
-                guard let turned = PictureCrop.apply(edit, to: image) else { return }
-                self.stage.canvas.picture.image = NSImage(cgImage: turned, size: edit.output(picture.info.size))
+                self.pending = (image, edit, edit.output(picture.info.size), current)
+                self.paint()
             }
+        }
+    }
+
+    /// 带着旋转、裁剪播放时每帧都要重画，大图一帧要十几毫秒，放到后台画。画不过来时只画最新的一帧
+    private func paint() {
+        guard !painting else { return }
+        if let next = pending, next.edit.isIdentity {
+            pending = nil
+            stage.canvas.picture.image = NSImage(cgImage: next.image, size: next.size)
+            return
+        }
+        painting = true
+        Task { [weak self] in
+            while let next = self?.pending {
+                self?.pending = nil
+                let turned = await Task.detached(priority: .userInitiated) { PictureCrop.apply(next.edit, to: next.image) }.value
+                guard let self else { return }
+                if let turned, animation == next.turn { stage.canvas.picture.image = NSImage(cgImage: turned, size: next.size) }
+            }
+            self?.painting = false
         }
     }
 
@@ -345,12 +374,13 @@ final class ImageSession: SavableSession {
 
     // MARK: 图中文字和主体
 
-    private func readText(_ image: CGImage) {
+    private func readText(_ image: CGImage?) {
+        unread = false
         reading?.cancel()
         text?.clear()
         hasText = false
         highlightsText = false
-        guard let text, picture?.info.isAnimated != true else { return }
+        guard let image, let text, picture?.info.isAnimated != true else { return }
         reading = Task { [weak self] in
             // 连续翻看时不识别
             try? await Task.sleep(for: .milliseconds(450))
@@ -382,7 +412,12 @@ final class ImageSession: SavableSession {
     private func withSubject(_ use: @escaping (NSImage) -> Void) {
         guard let text else { return }
         shell.flash("正在识别主体…", keep: true)
+        let current = shown
         Task {
+            if picture?.isFull != true { await work?.value }
+            await drawing?.value
+            await reading?.value
+            guard current == shown else { shell.notice.message = nil; return }
             guard let image = await text.subject() else { flash("没有识别到明显的主体"); return }
             flash("已识别主体")
             use(image)
@@ -436,8 +471,9 @@ final class ImageSession: SavableSession {
     }
 
     /// 按当前编辑重画。连续操作只画最后一次
-    private func refresh() {
+    private func refresh(reads: Bool = true) {
         guard let picture, !isVector else { return }
+        unread = unread || reads
         drawing?.cancel()
         let base = picture.image, edit = edit, source = picture.info.size
         if picture.info.isAnimated, playing { animate(); fitEdited(); return }
@@ -445,7 +481,7 @@ final class ImageSession: SavableSession {
             let image: CGImage? = edit.isIdentity ? base : await Task.detached(priority: .userInitiated) { PictureCrop.apply(edit, to: base, scale: Double(base.width) / source.width) }.value
             guard let self, let image, !Task.isCancelled else { return }
             stage.canvas.show(image, size: edit.output(source), alpha: PictureCrop.hasAlpha(image), keepsView: true)
-            readText(image)
+            if unread { readText(image) }
         }
     }
     private func fitEdited() {
@@ -508,7 +544,7 @@ final class ImageSession: SavableSession {
         if overwriting != url {
             let alert = NSAlert()
             alert.messageText = "要覆盖原图「\(url.lastPathComponent)」吗？"
-            alert.informativeText = "覆盖后不能恢复成原来的样子。另存为新文件会保留原图。"
+            alert.informativeText = overwriteNote
             alert.addButton(withTitle: "另存为…")
             alert.addButton(withTitle: "取消")
             alert.addButton(withTitle: "覆盖原图").hasDestructiveAction = true
@@ -523,9 +559,20 @@ final class ImageSession: SavableSession {
         try await overwrite()
     }
 
+    /// 实况照片的视频是旁边的另一个文件，裁剪和旋转不会改到它
+    var overwriteNote: String {
+        let note = "覆盖后不能恢复成原来的样子。另存为新文件会保留原图。"
+        guard isLive, let movie = picture?.live?.movie else { return note }
+        return note + "\n\n实况视频「\(movie.lastPathComponent)」会原样保留，播放实况时仍是修改前的画面。"
+    }
+
     func overwrite() async throws {
         guard let picture, let format, canOverwrite else { return }
         let target = url, edit = edit
+        if let now = ImageDecoder.date(target), now != picture.modified {
+            cache[target] = nil
+            throw PictureWriter.Failure(errorDescription: "「\(target.lastPathComponent)」已被其他应用修改，没有覆盖。请重新打开这张图片再编辑。")
+        }
         try await Task.detached(priority: .userInitiated) { try PictureWriter.write(picture.content, info: picture.info, edit: edit, format: format, quality: nil, to: target) }.value
         overwriting = target
         await reload(page: picture.info.page)
@@ -564,17 +611,29 @@ final class ImageSession: SavableSession {
     private func exportSource() async throws -> LoadedPicture {
         guard let picture else { throw PictureWriter.Failure.read }
         guard isVector else { return picture }
-        if let raster { return raster }
+        if let raster, raster.source === picture { return raster.image }
         guard let image = await VectorView.rasterize(picture.content) else { throw PictureWriter.Failure.read }
-        let file = try ImageScratch.folder().appendingPathComponent("picture.png")
-        try Self.writePNG(image, to: file)
-        guard let loaded = ImageDecoder.load(file) else { throw PictureWriter.Failure.read }
-        raster = loaded
-        return loaded
+        // 等待时另一次导出可能已经转好了
+        if let raster, raster.source === picture { return raster.image }
+        let folder = try ImageScratch.folder()
+        do {
+            let file = folder.appendingPathComponent("picture.png")
+            try Self.writePNG(image, to: file)
+            guard let loaded = ImageDecoder.load(file) else { throw PictureWriter.Failure.read }
+            raster = (picture, loaded)
+            return loaded
+        } catch {
+            try? FileManager.default.removeItem(at: folder)
+            throw error
+        }
     }
-    /// SVG 转成的位图，放在临时目录
-    private var raster: LoadedPicture? { didSet { if let old = oldValue?.url { try? FileManager.default.removeItem(at: old.deletingLastPathComponent()) } } }
-    deinit { if let file = raster?.url { try? FileManager.default.removeItem(at: file.deletingLastPathComponent()) } }
+    /// SVG 转成的位图，放在临时目录。记着是哪张图的，转换途中可能已切到别的图
+    private var raster: (source: LoadedPicture, image: LoadedPicture)? { didSet { if let old = oldValue?.image.url { try? FileManager.default.removeItem(at: old.deletingLastPathComponent()) } } }
+    deinit {
+        [work, drawing, reading, naming].forEach { $0?.cancel() }
+        cache.values.forEach { $0.cancel() }
+        if let file = raster?.image.url { try? FileManager.default.removeItem(at: file.deletingLastPathComponent()) }
+    }
 
     private func ask(name: String, types: [UTType], options: ExportOptions? = nil) async -> URL? {
         let panel = NSSavePanel()

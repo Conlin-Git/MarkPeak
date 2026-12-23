@@ -75,7 +75,10 @@ final class LineIndex: @unchecked Sendable {
     var count: Int { starts.count }
 
     init(_ url: URL) {
-        let data = (try? Data(contentsOf: url, options: .alwaysMapped)) ?? Data()
+        // 本机磁盘上映射是安全的，日志被截断或轮转后仍读到打开时的内容。移动硬盘和网络盘断开时，读映射的内容会让应用崩溃，
+        // mappedIfSafe 遇到这类磁盘会读进内存。特别大的读不起，仍用映射
+        let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+        let data = (try? Data(contentsOf: url, options: size > 1 << 30 ? .alwaysMapped : .mappedIfSafe)) ?? Data()
         var starts: [UInt64] = [0]
         data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
             guard let base = raw.baseAddress else { return }

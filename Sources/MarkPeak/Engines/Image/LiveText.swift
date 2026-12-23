@@ -34,9 +34,21 @@ final class LiveText: NSObject, ImageAnalysisOverlayViewDelegate {
         overlay.analysis = nil
     }
 
+    /// 系统只识别长边小于 8192 的图，长截图、全景和一亿像素的照片会直接报错，先缩小再给它。
+    /// 其余原样给：系统自己会缩到约 1258 万像素，提前缩小不省内存，缩多了抠出的主体还会变糊
+    nonisolated static func fitted(_ image: CGImage, limit: Int = 8191) -> CGImage {
+        let scale = Double(limit) / Double(max(image.width, image.height))
+        let size = CGSize(width: max(1, (Double(image.width) * scale).rounded(.down)), height: max(1, (Double(image.height) * scale).rounded(.down)))
+        guard scale < 1, let context = PictureCrop.canvas(like: image, size) else { return image }
+        context.interpolationQuality = .high
+        context.draw(image, in: CGRect(origin: .zero, size: size))
+        return context.makeImage() ?? image
+    }
+
     /// 返回图中有没有可选的文字或二维码
     func read(_ image: CGImage) async -> Bool {
-        guard let analysis = try? await analyzer.analyze(image, orientation: .up, configuration: .init([.text, .machineReadableCode])), !Task.isCancelled else { return false }
+        let input = await Task.detached(priority: .userInitiated) { Self.fitted(image) }.value
+        guard !Task.isCancelled, let analysis = try? await analyzer.analyze(input, orientation: .up, configuration: .init([.text, .machineReadableCode])), !Task.isCancelled else { return false }
         overlay.analysis = analysis
         overlay.setContentsRectNeedsUpdate()
         return analysis.hasResults(for: [.text, .machineReadableCode])
@@ -45,6 +57,8 @@ final class LiveText: NSObject, ImageAnalysisOverlayViewDelegate {
     var transcript: String { overlay.analysis?.transcript ?? "" }
 
     func subject() async -> NSImage? {
+        // 还没有识别结果就去问，系统会一直不回
+        guard overlay.analysis != nil else { return nil }
         let subjects = await overlay.subjects
         guard !subjects.isEmpty else { return nil }
         return try? await overlay.image(for: subjects)

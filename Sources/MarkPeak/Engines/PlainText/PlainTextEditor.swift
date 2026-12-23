@@ -2,8 +2,17 @@ import AppKit
 import SwiftUI
 
 /// 带行号的文本视图
-final class PlainTextEditor: NSTextView {
+final class PlainTextEditor: NSTextView, NSTextStorageDelegate {
     private var matches: [NSRange] = []
+    /// 正文用的字体。以汉字开头的文件里 font 返回的是系统替换上的汉字字体，不能用来判断要不要重设
+    var codeFont: NSFont? {
+        didSet { if codeFont != oldValue { font = codeFont } }
+    }
+    /// 接在汉字后面输入时，系统会沿用替换上的汉字字体。新写入的文字一律先用正文字体，缺的字再由系统替换
+    func textStorage(_ storage: NSTextStorage, willProcessEditing mask: NSTextStorageEditActions, range: NSRange, changeInLength delta: Int) {
+        guard mask.contains(.editedCharacters), range.length > 0, let codeFont else { return }
+        storage.addAttribute(.font, value: codeFont, range: range)
+    }
 
     static func make() -> (NSScrollView, PlainTextEditor) {
         let storage = NSTextStorage(), layout = NSLayoutManager()
@@ -14,6 +23,7 @@ final class PlainTextEditor: NSTextView {
         container.lineFragmentPadding = 8
         layout.addTextContainer(container)
         let view = PlainTextEditor(frame: .zero, textContainer: container)
+        storage.delegate = view
         view.isVerticallyResizable = true
         view.autoresizingMask = [.width]
         view.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
@@ -115,12 +125,8 @@ private final class LineNumbers: NSRulerView {
     private func rebuild(_ text: NSString) {
         stale = false
         starts = [0]
-        var location = 0
-        while location < text.length {
-            let range = text.range(of: "\n", range: NSRange(location: location, length: text.length - location))
-            guard range.location != NSNotFound else { break }
-            location = NSMaxRange(range)
-            starts.append(location)
+        text.eachBlock(upTo: text.length) { offset, block in
+            for (index, unit) in block.enumerated() where unit == 10 { starts.append(offset + index + 1) }
         }
         let digits = max(2, String(starts.count).count)
         let width = ceil(CGFloat(digits) * 7.5 + 18)
@@ -167,6 +173,7 @@ struct PlainTextCanvas: NSViewRepresentable {
     func makeNSView(context: Context) -> NSScrollView {
         let (scroll, view) = PlainTextEditor.make()
         view.string = text
+        context.coordinator.synced = Coordinator.contiguous(text)
         view.delegate = context.coordinator
         context.coordinator.view = view
         session.textView = view
@@ -180,10 +187,11 @@ struct PlainTextCanvas: NSViewRepresentable {
         context.coordinator.parent = self
         guard let view = context.coordinator.view else { return }
         apply(view)
-        guard !view.hasMarkedText(), !view.string.utf8.elementsEqual(text.utf8) else { return }
+        guard !view.hasMarkedText(), !Coordinator.same(context.coordinator.synced, text) else { return }
         // 磁盘上的文件被改写或还原到旧版本
         let selection = view.selectedRange()
         view.string = text
+        context.coordinator.synced = Coordinator.contiguous(text)
         view.setSelectedRange(NSRange(location: min(selection.location, (text as NSString).length), length: 0))
         context.coordinator.undo.removeAllActions()
         context.coordinator.recolor(now: true)
@@ -195,7 +203,7 @@ struct PlainTextCanvas: NSViewRepresentable {
         let family = settings.style.codeFont
         let size = 13 * session.zoom
         let font = (family.isEmpty ? nil : NSFont(name: family, size: size)) ?? .monospacedSystemFont(ofSize: size, weight: .regular)
-        if view.font != font { view.font = font }
+        view.codeFont = font
         view.isEditable = editable
         view.backgroundColor = .markpeakPaper
         view.enclosingScrollView?.backgroundColor = .markpeakPaper
@@ -209,15 +217,41 @@ struct PlainTextCanvas: NSViewRepresentable {
         /// 与文稿的撤销记录分开，外部改动后清空
         let undo = UndoManager()
         private var coloring: Task<Void, Never>?
+        /// 视图里现在的文字。视图给出的字符串逐字节读取很慢，转成连续存放后留一份，比较和 JSON 解析都快几十倍
+        var synced = ""
+
+        static func contiguous(_ text: String) -> String {
+            guard !text.isContiguousUTF8 else { return text }
+            // makeContiguousUTF8 逐字取，2 MB 要 30 毫秒，让 Foundation 整块转
+            let source = text as NSString, room = source.maximumLengthOfBytes(using: String.Encoding.utf8.rawValue)
+            var left = NSRange()
+            let quick = String(unsafeUninitializedCapacity: room) { buffer in
+                var used = 0
+                source.getBytes(buffer.baseAddress, maxLength: room, usedLength: &used, encoding: String.Encoding.utf8.rawValue, range: NSRange(location: 0, length: source.length), remaining: &left)
+                return used
+            }
+            if left.length == 0 { return quick }
+            // 含有不成对的代理字符，整块转不了
+            var slow = text
+            slow.makeContiguousUTF8()
+            return slow
+        }
+        static func same(_ first: String, _ second: String) -> Bool {
+            let quick = first.utf8.withContiguousStorageIfAvailable { left in
+                second.utf8.withContiguousStorageIfAvailable { right in left.count == right.count && (left.isEmpty || memcmp(left.baseAddress!, right.baseAddress!, left.count) == 0) }
+            }
+            return (quick ?? nil) ?? first.utf8.elementsEqual(second.utf8)
+        }
 
         init(_ parent: PlainTextCanvas) { self.parent = parent }
         func undoManager(for view: NSTextView) -> UndoManager? { undo }
 
         func textDidChange(_ notification: Notification) {
             guard let view, !view.hasMarkedText() else { return }
-            parent.text = view.string
+            synced = Self.contiguous(view.string)
+            parent.text = synced
             recolor(now: false)
-            parent.session.validate(view.string)
+            parent.session.validate(synced)
             if parent.session.search.visible { parent.session.find(from: view.selectedRange().location) }
         }
 
@@ -228,15 +262,16 @@ struct PlainTextCanvas: NSViewRepresentable {
 
         func recolor(now: Bool) {
             coloring?.cancel()
-            guard let view, let language = parent.session.language, view.string.utf16.count <= SyntaxHighlighter.limit else { return }
-            let text = view.string
+            guard let view, let language = parent.session.language, (view.textStorage?.length ?? 0) <= SyntaxHighlighter.limit else { return }
+            let text = synced
             coloring = Task { [weak self] in
                 if !now { try? await Task.sleep(for: .milliseconds(180)) }
                 guard !Task.isCancelled else { return }
                 let spans = await SyntaxHighlighter.shared.spans(text, language: language)
-                guard !Task.isCancelled, let view = self?.view, view.string.utf8.elementsEqual(text.utf8), let layout = view.layoutManager else { return }
-                layout.removeTemporaryAttribute(.foregroundColor, forCharacterRange: NSRange(location: 0, length: (text as NSString).length))
-                for span in spans { if let color = SyntaxHighlighter.color(span.scope) { layout.addTemporaryAttribute(.foregroundColor, value: color, forCharacterRange: span.range) } }
+                guard !Task.isCancelled, let self, let view = self.view, !view.hasMarkedText(), Self.same(synced, text), let layout = view.layoutManager else { return }
+                let length = view.textStorage?.length ?? 0
+                layout.removeTemporaryAttribute(.foregroundColor, forCharacterRange: NSRange(location: 0, length: length))
+                for span in spans where NSMaxRange(span.range) <= length { if let color = SyntaxHighlighter.color(span.scope) { layout.addTemporaryAttribute(.foregroundColor, value: color, forCharacterRange: span.range) } }
             }
         }
     }
