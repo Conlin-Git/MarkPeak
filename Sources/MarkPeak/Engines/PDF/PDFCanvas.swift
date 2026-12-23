@@ -205,6 +205,12 @@ final class PDFCanvasView: NSView, NSPopoverDelegate, PDFViewDelegate {
         popover = created
     }
 
+    /// 写盘前把正在拖动的签名和正在输入的说明都落实
+    func commitChanges() {
+        overlay.endDrag()
+        finishEditing()
+    }
+
     /// 关闭说明框，把输入的文字写进批注。整段输入算一步撤销
     func finishEditing() {
         guard let draft else { return }
@@ -415,7 +421,10 @@ final class PDFOverlay: NSView {
         needsDisplay = true
     }
 
-    override func mouseUp(with event: NSEvent) {
+    override func mouseUp(with event: NSEvent) { endDrag() }
+
+    /// 拖到哪里算哪里。保存前也要调用，否则保存期间才松手的话，这一步没写进文件却会标成已保存
+    func endDrag() {
         guard let drag else { return }
         self.drag = nil
         if let selected = session.selected { session.move(selected, from: drag.start, to: selected.bounds) }

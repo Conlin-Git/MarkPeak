@@ -20,11 +20,30 @@ enum PDFFiles {
     /// 先写到同一磁盘的临时位置，确认能重新打开再替换，中途失败时原文件不受影响。
     /// 加密文件默认沿用原来的密码和权限
     static func save(_ document: PDFDocument, to url: URL, options: Options = Options()) throws {
+        try finish(draft(document, for: url), to: url, options: options)
+    }
+
+    /// 写在临时位置、还没有替换原文件的一份。写成后不再用到窗口里的文档
+    struct Draft {
+        let folder: URL
+        let pageCount: Int
+        var file: URL { folder.appendingPathComponent("1.pdf") }
+    }
+
+    static func draft(_ document: PDFDocument, for url: URL) throws -> Draft {
         let files = FileManager.default
-        let folder = try files.url(for: .itemReplacementDirectory, in: .userDomainMask, appropriateFor: url, create: true)
+        let draft = Draft(folder: try files.url(for: .itemReplacementDirectory, in: .userDomainMask, appropriateFor: url, create: true), pageCount: document.pageCount)
+        guard document.write(to: draft.file) else {
+            try? files.removeItem(at: draft.folder)
+            throw Failure.write
+        }
+        return draft
+    }
+
+    static func finish(_ draft: Draft, to url: URL, options: Options) throws {
+        let files = FileManager.default, folder = draft.folder
         defer { try? files.removeItem(at: folder) }
-        var output = folder.appendingPathComponent("1.pdf")
-        guard document.write(to: output) else { throw Failure.write }
+        var output = draft.file
         if options.flattens || options.removesPassword {
             // 在另一份文档上处理，窗口里正在显示的那份不变
             var copy = try reopen(output, password: options.password)
@@ -34,13 +53,15 @@ enum PDFFiles {
             output = folder.appendingPathComponent("2.pdf")
             guard withExtendedLifetime(used, { copy.write(to: output) }) else { throw Failure.write }
         }
-        guard try reopen(output, password: options.password).pageCount == document.pageCount else { throw Failure.write }
+        guard try reopen(output, password: options.password).pageCount == draft.pageCount else { throw Failure.write }
         if files.fileExists(atPath: url.path) { _ = try files.replaceItemAt(url, withItemAt: output) } else { try files.moveItem(at: output, to: url) }
     }
 
     private static func reopen(_ url: URL, password: String?) throws -> PDFDocument {
         guard let document = PDFDocument(url: url) else { throw Failure.write }
-        if document.isLocked { guard document.unlock(withPassword: password ?? "") else { throw Failure.write } }
+        // 只设了权限密码的文件不解锁也能打开，但改不了，固化会悄悄失效
+        if document.isEncrypted, let password { document.unlock(withPassword: password) }
+        guard !document.isLocked else { throw Failure.write }
         return document
     }
 
@@ -160,6 +181,11 @@ enum PDFFiles {
         for (index, page) in copies(pages).enumerated() { result.insert(page, at: index) }
         try save(result, to: url)
     }
+}
+
+extension PDFDocument {
+    /// 带有勾选框、单选框或按钮
+    var hasButtons: Bool { (0..<pageCount).contains { page(at: $0)?.annotations.contains { $0.type == "Widget" && $0.widgetFieldType == .button } == true } }
 }
 
 extension PDFAnnotation {
