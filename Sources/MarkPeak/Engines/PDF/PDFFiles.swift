@@ -67,10 +67,10 @@ enum PDFFiles {
 
     // MARK: 固化
 
-    /// 含有签名或印章的页面重画一遍：原内容照抄，签名画在上面，文字仍可选中。其余批注和链接移到新页。
+    /// 含有签名或印章的页面重画一遍：原内容照抄，签名画在上面，文字仍可选中。其余批注和链接移到新页，文件原有的图章也不固化。
     /// 返回的文档要保留到写盘结束，新页面的内容在它们里面
     static func flatten(_ document: PDFDocument) throws -> [PDFDocument] {
-        let signed = (0..<document.pageCount).filter { document.page(at: $0)?.annotations.contains(where: \.isStamp) == true }
+        let signed = (0..<document.pageCount).filter { document.page(at: $0)?.annotations.contains(where: \.isSignature) == true }
         guard !signed.isEmpty else { return [] }
         let jumps = jumps(document)
         var used: [PDFDocument] = []
@@ -78,10 +78,10 @@ enum PDFFiles {
             guard let page = document.page(at: index) else { continue }
             let turn = page.rotation
             page.rotation = 0 // 批注绘制时会带上页面旋转，而页面内容是按未旋转的坐标写的
-            guard let holder = burned(page, page.annotations.filter(\.isStamp)), let flat = holder.page(at: 0) else { throw Failure(message: "第 \(index + 1) 页无法固化签名，原文件没有改动。") }
+            guard let holder = burned(page, page.annotations.filter(\.isSignature)), let flat = holder.page(at: 0) else { throw Failure(message: "第 \(index + 1) 页无法固化签名，原文件没有改动。") }
             used.append(holder)
             flat.rotation = turn
-            for annotation in page.annotations where !annotation.isStamp && annotation.type != "Popup" { transfer(annotation, from: page, to: flat) }
+            for annotation in page.annotations where !annotation.isSignature && annotation.type != "Popup" { transfer(annotation, from: page, to: flat) }
             document.removePage(at: index)
             document.insert(flat, at: index)
         }

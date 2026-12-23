@@ -96,6 +96,8 @@ enum PDFMarkup: String, CaseIterable {
 
 extension PDFAnnotation {
     var isStamp: Bool { type == "Stamp" }
+    /// 本应用放上去的签名和印章，1.9.0 起都带着这句说明，存盘再打开也在。文件里原有的图章不算
+    var isSignature: Bool { isStamp && contents == SignatureStamp.mark }
     var isNote: Bool { type == "Text" }
     /// 由我们管理的批注：能选中、改颜色、写说明和删除。链接和表单仍由系统处理
     var isMarkup: Bool { ["Highlight", "Underline", "StrikeOut", "Squiggly", "Text"].contains(type ?? "") }
