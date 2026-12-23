@@ -1,9 +1,36 @@
-# MarkPeak
+# AnyPeak
 
-轻量的 macOS Markdown 阅读与编辑器。
+原生轻量的 macOS 万能文件预览编辑器，原名 MarkPeak。一个窗口里用标签页打开 Markdown、代码、PDF、照片、表格、Word、音视频、压缩包和数据文件。
+
+为了让旧版本能继续自动更新，应用文件名、Bundle ID（`com.conlin.MarkPeak`）、签名和安装包名称仍沿用 MarkPeak，访达和界面里显示为 AnyPeak。
+
+## 能打开什么
+
+| 格式 | 能做什么 |
+| --- | --- |
+| Markdown | 所见即所得与源码双向编辑、简历排版、导出 PDF / Word / HTML / 长图 |
+| 文本、代码、配置 | 编辑并保持原编码和换行符、高亮、正则查找替换、JSON 排版与校验。超过 5 MB 只读浏览 |
+| PDF | ENGINE_PDF |
+| 照片 | ENGINE_IMAGE |
+| 表格 | ENGINE_SHEET |
+| Word | ENGINE_WORD |
+| 压缩包 | ENGINE_ARCHIVE |
+| 音视频 | ENGINE_MEDIA |
+| 网页、电子书 | ENGINE_WEB |
+| plist、SQLite、JSON Lines | ENGINE_DATA |
+| 演示文稿、iWork 等 | 交给系统预览。mkv、webm、avi 等系统播不了的格式提示用其他应用打开 |
+
+- 从访达或侧栏打开的文件合并到同一窗口的标签页，拖出去就成为独立窗口。
+- 文件夹侧栏（⌃⌘S）可按「全部、文档、表格、图片、媒体/压缩包」筛选。⇧⌘F 搜索文件名和正文，正文包括代码、PDF、Word 和 PPT。
+- 对比两个文件：侧栏里按住 ⌘ 选两个，或右键「与当前文件对比」，也可以把第二个文件拖进窗口的右半边。支持文本、代码、PDF、Word、PPT 和照片。
+- ⇧⌘V 预览剪贴板：JSON 自动排版，Base64 自动解码，图片和 PDF 直接打开。
+- 设置里可以按格式设为默认打开方式，也可以改回原来的应用。
+- 打开的网页、SVG、Word 和电子书都不联网，也不运行文件里的脚本。
+
+## Markdown
 
 - 访达中选中 Markdown 文件按空格即可预览，效果与应用内一致（启动过一次 MarkPeak 后生效）。
-- 文件夹侧栏（⌃⌘S）列出文件夹里的 Markdown 文稿，可搜索文件名和正文（⇧⌘F）。⌥⌘O 快速打开，⌃⌘O 打开其他文件夹。没有选定文件夹时跟随当前文稿所在的位置。
+- ⌥⌘O 快速打开，⌃⌘O 打开其他文件夹。没有选定文件夹时，侧栏跟随当前文稿所在的位置。
 - 设置（⌘,）：6 套主题，正文和代码字体、字号、行距、正文宽度，阅读与写作选项，富文本样式。
 - 文稿被其他应用修改后自动刷新并保持阅读位置，有未保存的修改时由你选择保留哪一份。
 - 预览支持脚注、`[!NOTE]` 等提示块、`[TOC]`、`==高亮==` 和 YAML 文首信息，编辑时显示源码。
@@ -54,14 +81,22 @@ base: 简历.md          # 岗位版本对应的主简历，由「为岗位另�
 - 一级标题是姓名，第一个二级标题之前的内容是页头。二到四级标题里最后一个竖线后的文字靠右，如 `### 公司 · 职位 | 2022.03 - 至今`。
 - 形象照在简历设置栏的「形象照…」里调整，编辑时也可以点选页面上的照片直接拖动取景、滚动缩放。缩放、旋转和取景只发生在相框里，正文只避让相框的大小；原图不改动，参数写在文首信息里。
 - 屏幕上的每张 A4 纸就是 PDF 的一页。列表项不跨页，标题不留在页尾。
-- 「投递前检查」不联网，规则见 `Sources/MarkPeak/ResumeCheck.swift`。
+- 「投递前检查」不联网，规则见 `Sources/MarkPeak/Engines/Markdown/Resume/ResumeCheck.swift`。
+
+## 源码结构
+
+- `Sources/MarkPeak/App`：应用入口、菜单、设置、更新和音羽托管。
+- `Workspace`：格式识别、统一外壳、侧栏、搜索、对比和剪贴板预览。
+- `Core`：会话协议、文稿模型、离线网页与文件桥接、未保存修改保护。
+- `Engines`：每种格式一个目录，都实现 `ViewerSession`。
+- `Resources/web/office`：离线 Office 前端库，许可在 `LICENSES`。
 
 ## 构建
 
 ```bash
 ./scripts/build.sh            # 生成 .build/app.noindex/MarkPeak.app
 ./scripts/build.sh --install  # 安装到 /Applications 并向系统注册
-swift scripts/make-icon.swift Resources/AppIcon.icns  # 重新生成图标
+swift scripts/make-icon.swift Resources  # 重新生成图标（AppIcon.icns 和 macOS 26 的分层图标 AppIcon.icon）
 ./scripts/release.sh package  # 本地打包并验签
 ```
 
@@ -85,4 +120,4 @@ swift scripts/make-icon.swift Resources/AppIcon.icns  # 重新生成图标
 
 音羽 2.1.0 起由宿主统一更新私有副本。托管版与独立版使用同一份程序，由 `scripts/hosted.sh` 加上音羽标记和设置清单后重新签名，打包时不需要音羽仓库。Otoha- 开头的签名附件仅供音羽使用。
 
-音羽按 [OtohaSettings.json](Resources/OtohaSettings.json) 在自己的窗口里显示设置，托管时的行为见 [MarkPeak/HostedMode.swift](Sources/MarkPeak/HostedMode.swift)。新增或修改偏好设置时同步改清单，测试会核对键、选项和默认值。字段说明见 MacRelease 的 README。
+音羽按 [OtohaSettings.json](Resources/OtohaSettings.json) 在自己的窗口里显示设置，托管时的行为见 [HostedMode.swift](Sources/MarkPeak/App/HostedMode.swift)。新增或修改偏好设置时同步改清单，测试会核对键、选项和默认值。字段说明见 MacRelease 的 README。

@@ -75,7 +75,7 @@ final class HostedModeTests: XCTestCase {
 
     func testMenuMatchesStandaloneVersion() {
         let titles = HostedMode.shared.menu().items.map(\.title)
-        for title in ["打开…", "新建", "新建简历", "外观", "设为 Markdown 默认打开方式", "设置…", "关于 MarkPeak", "退出 MarkPeak"] {
+        for title in ["打开…", "新建", "新建简历", "外观", "设为 Markdown 默认打开方式", "设置…", "关于 AnyPeak", "退出 AnyPeak"] {
             XCTAssertTrue(titles.contains(title), title)
         }
         XCTAssertFalse(titles.contains { $0.contains("更新") || $0.contains("自启动") }, "由音羽管理")

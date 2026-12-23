@@ -114,3 +114,36 @@ final class CompareTests: XCTestCase {
         XCTAssertFalse(WorkspaceShell<Text>.sidebarFits(window: 600, sidebar: 230))
     }
 }
+
+/// 改名只改给人看的名称，更新和授权依赖的标识必须保持不变
+final class BrandTests: XCTestCase {
+    func testIdentityIsKeptWhileTheVisibleNameChanges() throws {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let info = try XCTUnwrap(NSDictionary(contentsOf: root.appendingPathComponent("Resources/Info.plist")))
+        for (key, value) in ["CFBundleIdentifier": "com.conlin.MarkPeak", "CFBundleExecutable": "MarkPeak", "MarkPeakUpdateRepository": "Conlin-Git/MarkPeak", "SUPublicEDKey": "5Z0Rlpaauw6OpEE3aRBM8fYilyAznqOa2kVOOoFatxI="] {
+            XCTAssertEqual(info[key] as? String, value, key)
+        }
+        XCTAssertEqual(info["CFBundleName"] as? String, AppBrand.displayName)
+        // 访达只有在基础名和文件名（MarkPeak.app）一致时才改用本地化名称
+        XCTAssertEqual(info["CFBundleDisplayName"] as? String, AppBrand.packageName)
+        for language in ["zh_CN", "en"] {
+            let strings = try XCTUnwrap(NSDictionary(contentsOf: root.appendingPathComponent("Resources/\(language).lproj/InfoPlist.strings")))
+            XCTAssertEqual(strings["CFBundleDisplayName"] as? String, AppBrand.displayName)
+        }
+        let conf = try String(contentsOf: root.appendingPathComponent("scripts/release.conf"), encoding: .utf8)
+        for line in ["name=\"MarkPeak\"", "bundle_id=\"com.conlin.MarkPeak\"", "zip=\"MarkPeak-VERSION.zip\"", "identity=\"20D8CBE83A71204EFEEC8D1BD1687EFA23B424BE\""] { XCTAssertTrue(conf.contains(line), line) }
+    }
+
+    /// 声明能打开的类型都要有引擎接手
+    func testDocumentTypesInPlistMatchTheRouter() throws {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let info = try XCTUnwrap(NSDictionary(contentsOf: root.appendingPathComponent("Resources/Info.plist")))
+        let types = try XCTUnwrap(info["CFBundleDocumentTypes"] as? [[String: Any]])
+        XCTAssertEqual(types.first?["LSHandlerRank"] as? String, "Default")
+        // 其他格式不主动抢默认打开方式
+        for type in types.dropFirst() { XCTAssertTrue(["Alternate", "None"].contains(type["LSHandlerRank"] as? String), "\(type)") }
+        let asset = Set(UniversalAssetDocument.readableContentTypes), text = Set(EditableTextDocument.textTypes)
+        XCTAssertTrue(asset.isDisjoint(with: text))
+        for type in asset { for broad in [UTType.text, .plainText, .sourceCode, .json, .html] { XCTAssertFalse(broad.conforms(to: type), "\(type) 会盖住 \(broad)") } }
+    }
+}
