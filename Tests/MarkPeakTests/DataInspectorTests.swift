@@ -153,6 +153,13 @@ XCTAssertEqual(Set(tables.map(\.name)), ["同名", "人 员", "无行号", "视�
         try NSKeyedArchiver.archivedData(withRootObject: ["键": "值"] as NSDictionary, requiringSecureCoding: true).write(to: url)
         XCTAssertEqual(try PlistSession.read(url).root.search("root").first?.type, "引用")
         XCTAssertEqual(try PlistSession.read(url).root.search("root").first?.value, "1")
+        // 归档里的引用编号在 XML 里写成 CF$UID，复制整个字典也一样
+        try NSKeyedArchiver.archivedData(withRootObject: ["列表": [1, "二", Date()], "字": NSAttributedString(string: "x", attributes: [.link: URL(string: "https://example.com")!])] as NSDictionary, requiringSecureCoding: true).write(to: url)
+        let archive = try PlistSession.read(url)
+        for text in [archive.xml, archive.root.copied] {
+            XCTAssertTrue(text.contains("<key>CF$UID</key>"))
+            XCTAssertNoThrow(try PropertyListSerialization.propertyList(from: Data(text.utf8), format: nil))
+        }
     }
 
     // MARK: 逐行 JSON
