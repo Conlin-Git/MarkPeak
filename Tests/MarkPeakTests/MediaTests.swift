@@ -105,6 +105,12 @@ final class MediaTests: XCTestCase {
         XCTAssertNil(session.player.currentItem)
     }
 
+    func testFrameNameWithoutAValidTime() {
+        let session = MediaSession(url: folder.appendingPathComponent("片.mov"))
+        for time in [Double.nan, .infinity, -.infinity, -1, CMTime.invalid.seconds, CMTime.indefinite.seconds] { XCTAssertEqual(session.frameName(at: time), "片 00-00-00.000.png") }
+        XCTAssertEqual(session.frameName(at: 3_725.0419), "片 01-02-05.041.png")
+    }
+
     func testAudioAndUnreadableFiles() async throws {
         let wav = folder.appendingPathComponent("silence.wav")
         do {

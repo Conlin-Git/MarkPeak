@@ -123,7 +123,8 @@ final class MediaSession: ViewerSession {
     }
 
     func frameName(at seconds: Double) -> String {
-        let milliseconds = Int((seconds * 1000).rounded(.down)), total = milliseconds / 1000
+        // 播放器还没就绪时给出的位置不是数字
+        let milliseconds = Int((max(0, seconds.isFinite ? seconds : 0) * 1000).rounded(.down)), total = milliseconds / 1000
         let time = String(format: "%02d-%02d-%02d.%03d", total / 3600, total / 60 % 60, total % 60, milliseconds % 1000)
         return "\(fileURL?.deletingPathExtension().lastPathComponent ?? "画面") \(time).png"
     }
