@@ -5,7 +5,8 @@ import WebKit
 @MainActor
 enum OfflineWebView {
     private static var rules: WKContentRuleList?
-    private static let block = #"[{"trigger":{"url-filter":"^(https?|wss?|ftp)://"},"action":{"type":"block"}}]"#
+    // 规则的正则不支持 | ，每种协议单独一条，否则整份规则编译失败、等于没拦
+    private static let block = "[" + ["https?", "wss?", "ftp"].map { #"{"trigger":{"url-filter":"^\#($0)://"},"action":{"type":"block"}}"# }.joined(separator: ",") + "]"
 
     /// 编译一次，之后直接复用
     static func prepare() async {

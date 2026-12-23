@@ -1,7 +1,7 @@
 import QuickLookUI
 import SwiftUI
 
-/// 兜底：演示文稿、iWork 文档、字体、邮件等交给系统预览
+/// 字体、邮件、日程和名片自己显示，演示文稿、iWork 文档等交给系统预览
 @MainActor
 final class QuickLookSession: ViewerSession {
     let kind = FileKind.quickLook
@@ -22,10 +22,13 @@ struct QuickLookViewer: View {
 
     var body: some View {
         AssetShell(url: url, session: session) {
-            if FileKindRouter.externalMedia.contains(url.pathExtension.lowercased()) {
-                ExternalOnly(url: url, reason: "系统播放器不支持这种视频格式，请用 IINA 或 VLC 打开。")
-            } else {
-                QuickLookCanvas(url: url)
+            switch url.pathExtension.lowercased() {
+            case let ext where FileKindRouter.externalMedia.contains(ext): ExternalOnly(url: url, reason: "系统播放器不支持这种视频格式，请用 IINA 或 VLC 打开。")
+            case "ttf", "otf", "ttc", "woff", "woff2": ParsedFile(url: url, parse: { FontFile.open($0) }) { FontViewer(file: $0) }
+            case "eml": ParsedFile(url: url, parse: { MailMessage.open($0) }) { MailViewer(mail: $0, source: url, shell: session.shell) }
+            case "ics": ParsedFile(url: url, parse: { CalendarFile.open($0) }) { CalendarViewer(file: $0) }
+            case "vcf": ParsedFile(url: url, parse: { ContactFile.open($0) }) { ContactViewer(file: $0) }
+            default: QuickLookCanvas(url: url)
             }
         }
     }
