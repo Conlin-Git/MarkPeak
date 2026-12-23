@@ -1,13 +1,24 @@
 import AppKit
 import CoreServices
 
-/// 侧栏里的一个文件夹或 Markdown 文件
+/// 侧栏里的一个文件夹或能打开的文件
 struct FolderNode: Identifiable, Equatable, Sendable {
     let url: URL
     let name: String
     /// 文件为 nil
     var children: [FolderNode]?
     var id: String { url.path }
+    var kind: FileKind { FileKindRouter.kind(named: name) ?? .quickLook }
+
+    /// 只留下指定分类的文件，空文件夹一并去掉
+    static func filter(_ nodes: [FolderNode], _ category: FileCategory) -> [FolderNode] {
+        guard category != .all else { return nodes }
+        return nodes.compactMap { node in
+            guard let children = node.children else { return category.contains(node.kind) ? node : nil }
+            let kept = filter(children, category)
+            return kept.isEmpty ? nil : FolderNode(url: node.url, name: node.name, children: kept)
+        }
+    }
 }
 
 struct FolderFile: Identifiable, Equatable, Sendable {
@@ -17,10 +28,10 @@ struct FolderFile: Identifiable, Equatable, Sendable {
     var id: String { url.path }
     var name: String { url.lastPathComponent }
     var folder: String { (path as NSString).deletingLastPathComponent }
+    var kind: FileKind { FileKindRouter.kind(named: name) ?? .quickLook }
 }
 
 enum FolderScanner {
-    static let extensions: Set<String> = ["md", "markdown", "mdown", "mkd", "mkdn"]
     static let fileLimit = 5_000
     static let folderLimit = 20_000
     private static let skipped: Set<String> = ["node_modules", "bower_components", "__pycache__", "Pods", "DerivedData"]
@@ -49,12 +60,15 @@ enum FolderScanner {
             guard let items = try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: keys, options: [.skipsHiddenFiles]) else { continue }
             for item in items {
                 let values = try? item.resourceValues(forKeys: Set(keys))
+                let known = FileKindRouter.kind(named: item.lastPathComponent) != nil
                 if values?.isDirectory == true {
                     let name = item.lastPathComponent
+                    // iWork 文稿、rtfd 等是文件包，当作一个文件
+                    if values?.isPackage == true, known { files.append(item); continue }
                     guard values?.isPackage != true, values?.isSymbolicLink != true, !skipped.contains(name),
                           !(folder.standardizedFileURL.path == homePath && personal.contains(name)) else { continue }
                     queue.append(item)
-                } else if extensions.contains(item.pathExtension.lowercased()) {
+                } else if known {
                     files.append(item)
                 }
             }
@@ -177,7 +191,7 @@ final class FolderStore: ObservableObject {
         var id: String { node.id }
     }
 
-    var rows: [Row] {
+    func rows(_ category: FileCategory = .all) -> [Row] {
         var result: [Row] = []
         func add(_ nodes: [FolderNode], _ depth: Int) {
             for node in nodes {
@@ -185,7 +199,7 @@ final class FolderStore: ObservableObject {
                 if let children = node.children, expanded.contains(node.id) { add(children, depth + 1) }
             }
         }
-        add(content.nodes, 0)
+        add(FolderNode.filter(content.nodes, category), 0)
         return result
     }
 }
@@ -264,9 +278,11 @@ enum FuzzyMatch {
 /// 在文件夹内查找文件名和正文
 enum FolderSearch {
     struct Line: Equatable, Sendable {
-        /// 从 0 开始的源码行
+        /// 从 0 开始的源码行、页码或幻灯片序号
         let number: Int
         let text: String
+        var label = ""
+        var target: OpenTarget?
     }
     struct Hit: Identifiable, Equatable, Sendable {
         let file: FolderFile
@@ -280,21 +296,26 @@ enum FolderSearch {
 
     static let linesPerFile = 20
     static let totalLines = 500
-    private static let sizeLimit = 5 * 1024 * 1024
 
     static func run(_ query: String, in files: [FolderFile]) async -> Result {
         let query = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !query.isEmpty else { return Result() }
-        let width = max(1, (files.count + 3) / 4)
-        let parts = await withTaskGroup(of: (Int, [Hit]).self) { group in
-            for start in stride(from: 0, to: files.count, by: width) {
-                group.addTask {
-                    (start, files[start..<min(files.count, start + width)].compactMap { Task.isCancelled ? nil : hit(query, $0) })
-                }
+        let workers = max(2, ProcessInfo.processInfo.activeProcessorCount - 2)
+        let parts = await withTaskGroup(of: (Int, Hit?).self) { group in
+            var next = 0
+            func add() {
+                guard next < files.count, !Task.isCancelled else { return }
+                let index = next
+                next += 1
+                group.addTask { (index, Task.isCancelled ? nil : hit(query, files[index])) }
             }
-            var all: [(Int, [Hit])] = []
-            for await part in group { all.append(part) }
-            return all.sorted { $0.0 < $1.0 }.flatMap(\.1)
+            for _ in 0..<workers { add() }
+            var found: [(Int, Hit)] = []
+            while let (index, hit) = await group.next() {
+                if let hit { found.append((index, hit)) }
+                add()
+            }
+            return found.sorted { $0.0 < $1.0 }.map(\.1)
         }
         var result = Result()
         var total = 0
@@ -309,15 +330,28 @@ enum FolderSearch {
     private static func hit(_ query: String, _ file: FolderFile) -> Hit? {
         let options: String.CompareOptions = [.caseInsensitive]
         var lines: [Line] = []
-        if let size = try? file.url.resourceValues(forKeys: [.fileSizeKey]).fileSize, size <= sizeLimit,
-           let data = try? Data(contentsOf: file.url), let text = try? EditableTextDocument(data: data).text, text.range(of: query, options: options) != nil {
-            var number = 0
-            text.enumerateLines { line, stop in
-                if let range = line.range(of: query, options: options) {
-                    lines.append(Line(number: number, text: excerpt(line, around: range)))
-                    if lines.count >= linesPerFile { stop = true }
+        let kind = file.kind
+        if SearchableText.canSearch(kind, file.url) {
+            if [.pdf, .word, .quickLook].contains(kind) {
+                for (index, part) in SearchableText.parts(file.url, kind: kind).enumerated() where part.text.range(of: query, options: options) != nil {
+                    // 一页里可能有多处
+                    part.text.enumerateLines { line, stop in
+                        guard let range = line.range(of: query, options: options) else { return }
+                        lines.append(Line(number: index, text: excerpt(line, around: range), label: part.label, target: part.target))
+                        if lines.count >= linesPerFile { stop = true }
+                    }
+                    if lines.count >= linesPerFile { break }
                 }
-                number += 1
+            } else if let size = try? file.url.resourceValues(forKeys: [.fileSizeKey]).fileSize, size <= SearchableText.sizeLimit,
+                      let data = try? Data(contentsOf: file.url), let text = try? EditableTextDocument(data: data).text, text.range(of: query, options: options) != nil {
+                var number = 0
+                text.enumerateLines { line, stop in
+                    if let range = line.range(of: query, options: options) {
+                        lines.append(Line(number: number, text: excerpt(line, around: range), target: .line(number)))
+                        if lines.count >= linesPerFile { stop = true }
+                    }
+                    number += 1
+                }
             }
         }
         return lines.isEmpty && file.name.range(of: query, options: options) == nil ? nil : Hit(file: file, lines: lines)

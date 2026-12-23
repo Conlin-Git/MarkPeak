@@ -28,7 +28,7 @@ enum ResumeVersions {
         var result: [Version] = []
         if FileManager.default.fileExists(atPath: main.path) { result.append(Version(url: main, job: "", isMain: true)) }
         for item in items.sorted(by: { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending })
-        where FolderScanner.extensions.contains(item.pathExtension.lowercased()) && item.lastPathComponent != main.lastPathComponent {
+        where FileKindRouter.extensions[.markdown]!.contains(item.pathExtension.lowercased()) && item.lastPathComponent != main.lastPathComponent {
             guard let size = try? item.resourceValues(forKeys: [.fileSizeKey]).fileSize, size < 1_000_000,
                   let text = try? EditableTextDocument(data: Data(contentsOf: item)).text,
                   FrontMatter.value("base", in: text) == main.lastPathComponent else { continue }

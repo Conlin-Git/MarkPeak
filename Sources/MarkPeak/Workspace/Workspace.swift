@@ -3,9 +3,10 @@ import AppKit
 @MainActor
 enum Workspace {
     /// 在当前窗口旁以标签页打开，已经打开的直接切过去
-    static func open(_ url: URL, line: Int? = nil, beside window: NSWindow?) {
+    static func open(_ url: URL, line: Int? = nil, at place: OpenTarget? = nil, query: String = "", beside window: NSWindow?) {
         let target = url.resolvingSymlinksInPath().standardizedFileURL
-        if let line { MarkdownSession.jump(to: line, in: target) }
+        if let line = line ?? { if case .line(let line) = place { return line }; return nil }(), FileKindRouter.kind(of: target) == .markdown { MarkdownSession.jump(to: line, in: target) }
+        else if let place { OpenTarget.set(place, query: query, for: target) }
         NSDocumentController.shared.openDocument(withContentsOf: openable(url), display: true) { document, already, error in
             if let error {
                 MarkdownSession.jump(to: nil, in: target)
@@ -18,6 +19,7 @@ enum Workspace {
             }
             opened.makeKeyAndOrderFront(nil)
             MarkdownSession.opened(target)
+            OpenTarget.announce(target)
         }
     }
 

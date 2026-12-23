@@ -63,11 +63,11 @@ final class ReadingToolsTests: XCTestCase {
     }
 
     func testFolderScanSkipsNoiseAndPersonalFolders() throws {
-        let root = try folder(["b.md": "", "a10.md": "", "a2.markdown": "", "sub/深/c.md": "", "x.txt": "", "空/y.txt": "",
+        let root = try folder(["b.md": "", "a10.md": "", "a2.markdown": "", "sub/深/c.md": "", "x.txt": "", "空/y.unknown": "",
                                ".hidden/z.md": "", "node_modules/p/readme.md": "", "Documents/私人.md": ""])
         let all = FolderScanner.scan(root)
-        XCTAssertEqual(all.nodes.map(\.name), ["Documents", "sub", "a2.markdown", "a10.md", "b.md"])
-        XCTAssertEqual(all.files.map(\.path), ["a2.markdown", "a10.md", "b.md", "Documents/私人.md", "sub/深/c.md"])
+        XCTAssertEqual(all.nodes.map(\.name), ["Documents", "sub", "a2.markdown", "a10.md", "b.md", "x.txt"])
+        XCTAssertEqual(all.files.map(\.path), ["a2.markdown", "a10.md", "b.md", "x.txt", "Documents/私人.md", "sub/深/c.md"])
         XCTAssertFalse(all.truncated)
         // 根目录是个人目录时不进入“文稿”等受保护的文件夹
         XCTAssertFalse(FolderScanner.scan(root, home: root).files.contains { $0.path.hasPrefix("Documents") })
@@ -153,7 +153,7 @@ final class ReadingToolsTests: XCTestCase {
         let files = FolderScanner.scan(root).files
         let result = await FolderSearch.run(" needle ", in: files)
         XCTAssertEqual(Set(result.hits.map(\.file.name)), ["one.md", "needle.md", "旧.md"])
-        XCTAssertEqual(result.hits.first { $0.file.name == "one.md" }?.lines, [FolderSearch.Line(number: 1, text: "包含 Needle 的一行")])
+        XCTAssertEqual(result.hits.first { $0.file.name == "one.md" }?.lines, [FolderSearch.Line(number: 1, text: "包含 Needle 的一行", target: .line(1))])
         XCTAssertEqual(result.hits.first { $0.file.name == "旧.md" }?.lines.first?.number, 1)
         let empty = await FolderSearch.run("  ", in: files)
         XCTAssertTrue(empty.hits.isEmpty)

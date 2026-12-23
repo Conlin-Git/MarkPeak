@@ -63,7 +63,7 @@ final class FolderBrowser: ObservableObject {
                 Workspace.open(first.url, beside: nil)
             } else {
                 let alert = NSAlert()
-                alert.messageText = "这个文件夹里没有 Markdown 文稿"
+                alert.messageText = "这个文件夹里没有能打开的文件"
                 alert.runModal()
             }
         }
@@ -77,6 +77,7 @@ struct FolderSidebar: View {
     let fileURL: URL?
 
     @State private var query = ""
+    @AppStorage("folderCategory") private var category = FileCategory.all
     @State private var result: FolderSearch.Result?
     @State private var searching = false
     @FocusState private var searchFocused: Bool
@@ -89,7 +90,8 @@ struct FolderSidebar: View {
                 .focused($searchFocused)
                 .onExitCommand { query = "" }
                 .padding(.horizontal, 10)
-                .padding(.bottom, 8)
+                .padding(.bottom, 6)
+            CategoryBar(category: $category)
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 1) {
@@ -103,7 +105,13 @@ struct FolderSidebar: View {
                 .onChange(of: store.loaded) { reveal(proxy) }
             }
         }
-        .task(id: SearchKey(query: query, files: store.content.files.count)) { await search() }
+        .task(id: SearchKey(query: query, files: store.content.files.count, category: category)) { await search() }
+        .task(id: store.content.files.count) {
+            // 等列表稳定后再在后台解析正文
+            try? await Task.sleep(for: .seconds(1.5))
+            guard !Task.isCancelled else { return }
+            await TextCache.warm(store.content.files)
+        }
         .onAppear(perform: focusIfRequested)
         .onChange(of: browser.searchRequested) { focusIfRequested() }
     }
@@ -117,6 +125,7 @@ struct FolderSidebar: View {
     private struct SearchKey: Equatable {
         let query: String
         let files: Int
+        let category: FileCategory
     }
 
     private var header: some View {
@@ -143,12 +152,12 @@ struct FolderSidebar: View {
     }
 
     @ViewBuilder private var tree: some View {
-        let rows = store.rows
-        if rows.isEmpty { note(store.loaded ? "没有 Markdown 文稿" : "正在读取…") }
+        let rows = store.rows(category)
+        if rows.isEmpty { note(!store.loaded ? "正在读取…" : category == .all ? "没有能打开的文件" : "没有\(category.title)") }
         ForEach(rows) { row in
             let current = row.node.children == nil && isCurrent(row.node.url)
             SidebarRow(title: row.node.name,
-                       symbol: row.node.children == nil ? "doc.text" : store.expanded.contains(row.node.id) ? "chevron.down" : "chevron.right",
+                       symbol: row.node.children == nil ? row.node.kind.symbol : store.expanded.contains(row.node.id) ? "chevron.down" : "chevron.right",
                        depth: row.depth, current: current, help: row.node.url.path) {
                 if row.node.children == nil { open(row.node.url) } else { store.toggle(row.node) }
             }
@@ -161,9 +170,10 @@ struct FolderSidebar: View {
         if let result {
             if result.hits.isEmpty { note(searching ? "正在搜索…" : "没有找到") }
             ForEach(result.hits) { hit in
-                SidebarRow(title: hit.file.name, symbol: "doc.text", depth: 0, current: isCurrent(hit.file.url), help: hit.file.path) { open(hit.file.url) }
-                ForEach(hit.lines, id: \.number) { line in
-                    SidebarRow(title: line.text, symbol: nil, depth: 1, current: false, help: "第 \(line.number + 1) 行") { open(hit.file.url, line: line.number) }
+                SidebarRow(title: hit.file.name, symbol: hit.file.kind.symbol, depth: 0, current: isCurrent(hit.file.url), help: hit.file.path) { open(hit.file.url) }
+                ForEach(Array(hit.lines.enumerated()), id: \.offset) { _, line in
+                    SidebarRow(title: line.label.isEmpty ? line.text : "\(line.label)  \(line.text)", symbol: nil, depth: 1, current: false,
+                               help: line.label.isEmpty ? "第 \(line.number + 1) 行" : line.label) { open(hit.file.url, line: line) }
                 }
             }
             if result.truncated { note("结果太多，只显示前 \(FolderSearch.totalLines) 处") }
@@ -181,8 +191,8 @@ struct FolderSidebar: View {
         return url.resolvingSymlinksInPath().standardizedFileURL == fileURL.resolvingSymlinksInPath().standardizedFileURL
     }
 
-    private func open(_ url: URL, line: Int? = nil) {
-        Workspace.open(url, line: line, beside: shell.window)
+    private func open(_ url: URL, line: FolderSearch.Line? = nil) {
+        Workspace.open(url, at: line?.target, query: query, beside: shell.window)
     }
 
     private func reveal(_ proxy: ScrollViewProxy) {
@@ -197,10 +207,32 @@ struct FolderSidebar: View {
         searching = true
         try? await Task.sleep(for: .milliseconds(200))
         guard !Task.isCancelled else { return }
-        let value = await FolderSearch.run(query, in: store.content.files)
+        let value = await FolderSearch.run(query, in: store.content.files.filter { category.contains($0.kind) })
         guard !Task.isCancelled else { return }
         result = value
         searching = false
+    }
+}
+
+/// 分类胶囊。侧栏较窄时可以横向滚动
+private struct CategoryBar: View {
+    @Binding var category: FileCategory
+    var body: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 4) {
+                ForEach(FileCategory.allCases) { item in
+                    Button(item.title) { category = item }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 11, weight: category == item ? .semibold : .regular))
+                        .foregroundStyle(category == item ? Color.accentColor : Color.secondary)
+                        .padding(.horizontal, 8).padding(.vertical, 3)
+                        .background(Capsule().fill(category == item ? Color.accentColor.opacity(0.16) : Color.primary.opacity(0.05)))
+                        .contentShape(Capsule())
+                        .accessibilityAddTraits(category == item ? .isSelected : [])
+                }
+            }.padding(.horizontal, 10)
+        }
+        .padding(.bottom, 7)
     }
 }
 
@@ -264,6 +296,7 @@ struct QuickOpen: View {
                         ForEach(Array(found.enumerated()), id: \.element.id) { index, file in
                             Button { open(file) } label: {
                                 HStack(spacing: 8) {
+                                    Image(systemName: file.kind.symbol).font(.system(size: 11.5)).foregroundStyle(.secondary).frame(width: 16)
                                     Text(file.name).font(.system(size: 13)).lineLimit(1)
                                     Text(file.folder).font(.system(size: 11.5)).foregroundStyle(.secondary).lineLimit(1).truncationMode(.head)
                                     Spacer(minLength: 0)
@@ -277,7 +310,7 @@ struct QuickOpen: View {
                             .id(index)
                         }
                         if found.isEmpty {
-                            Text(store.loaded ? "没有匹配的文稿" : "正在读取…").font(.system(size: 12.5)).foregroundStyle(.secondary).padding(10)
+                            Text(store.loaded ? "没有匹配的文件" : "正在读取…").font(.system(size: 12.5)).foregroundStyle(.secondary).padding(10)
                         }
                     }.padding(6)
                 }
