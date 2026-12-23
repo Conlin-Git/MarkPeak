@@ -310,6 +310,31 @@ final class ImageTests: XCTestCase {
         XCTAssertEqual(session.size, CGSize(width: 40, height: 80))
     }
 
+    /// 带编辑的画面在后台画，来不及时跳帧。改编辑或暂停后，画到一半的旧画面不能再冒出来
+    @MainActor func testEditedFramesNeverShowUpLate() async throws {
+        let base = F.quadrants(2400, 1600), frames = try (0..<6).map { index in try XCTUnwrap(PictureCrop.apply(edited { if index % 2 == 1 { $0.flipHorizontal() } }, to: base)) }
+        let session = ImageSession(url: F.write(frames, "com.compuserve.gif", to: file("busy.gif"), [kCGImagePropertyGIFDictionary: [kCGImagePropertyGIFDelayTime: 0.02, kCGImagePropertyGIFUnclampedDelayTime: 0.02]], global: [kCGImagePropertyGIFDictionary: [kCGImagePropertyGIFLoopCount: 0]]))
+        await wait("打开") { session.picture != nil }
+        let picture = session.stage.canvas.picture
+        func colors() -> String { picture.image?.cgImage(forProposedRect: nil, context: nil, hints: nil).map(F.colors) ?? "" }
+        var sizes: [String] = []
+        let watch = picture.publisher(for: \.image).sink { if let size = $0?.size { sizes.append("\(Int(size.width))×\(Int(size.height))") } }
+        for (size, change) in [("1600×2400", { $0.turnRight() }), ("1600×1200", { $0.crop = CGRect(x: 0, y: 0, width: 1, height: 0.5) }), ("1200×1600", { $0.turnRight() })] as [(String, (inout Edit) -> Void)] {
+            session.change(change)
+            sizes = []
+            let wanted = try Set(frames.prefix(2).map { F.colors(try XCTUnwrap(PictureCrop.apply(session.edit, to: $0))) })
+            var seen: Set<String> = []
+            await wait("两种画面都出现") { seen.insert(colors()); return seen.isSuperset(of: wanted) }
+            XCTAssertEqual(seen, wanted)
+            XCTAssertEqual(Set(sizes), [size])
+        }
+        session.togglePlaying()
+        let still = picture.image
+        try await Task.sleep(for: .milliseconds(300))
+        XCTAssertTrue(picture.image === still)
+        watch.cancel()
+    }
+
     @MainActor func testStepsUndoAndOverwrite() async throws {
         for (index, name) in ["1.png", "2.jpg", "10.png"].enumerated() { F.write([F.quadrants(200 + index * 20, 100)], name.hasSuffix("jpg") ? "public.jpeg" : "public.png", to: file(name)) }
         let session = ImageSession(url: file("1.png"))

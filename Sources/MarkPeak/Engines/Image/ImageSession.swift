@@ -50,6 +50,9 @@ final class ImageSession: SavableSession {
     private var shown = 0
     private var animation = 0
     private var frame = 0
+    /// 播放时等着画的一帧
+    private var pending: (image: CGImage, edit: Edit, size: CGSize, turn: Int)?
+    private var painting = false
     /// 已另存过的编辑，关闭时不再询问
     private var exported: Edit?
     private var overwriting: URL?
@@ -311,9 +314,29 @@ final class ImageSession: SavableSession {
             MainActor.assumeIsolated {
                 guard let self, self.animation == current else { stop.pointee = true; return }
                 self.frame = index
-                guard let turned = PictureCrop.apply(edit, to: image) else { return }
-                self.stage.canvas.picture.image = NSImage(cgImage: turned, size: edit.output(picture.info.size))
+                self.pending = (image, edit, edit.output(picture.info.size), current)
+                self.paint()
             }
+        }
+    }
+
+    /// 带着旋转、裁剪播放时每帧都要重画，大图一帧要十几毫秒，放到后台画。画不过来时只画最新的一帧
+    private func paint() {
+        guard !painting else { return }
+        if let next = pending, next.edit.isIdentity {
+            pending = nil
+            stage.canvas.picture.image = NSImage(cgImage: next.image, size: next.size)
+            return
+        }
+        painting = true
+        Task { [weak self] in
+            while let next = self?.pending {
+                self?.pending = nil
+                let turned = await Task.detached(priority: .userInitiated) { PictureCrop.apply(next.edit, to: next.image) }.value
+                guard let self else { return }
+                if let turned, animation == next.turn { stage.canvas.picture.image = NSImage(cgImage: turned, size: next.size) }
+            }
+            self?.painting = false
         }
     }
 
