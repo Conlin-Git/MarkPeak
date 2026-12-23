@@ -359,7 +359,7 @@ final class SheetSession: SavableSession, Suspendable {
     private func textChanged() {
         let url = url
         Task {
-            let read = await Task.detached { (try? Data(contentsOf: url)).flatMap { data in (try? EditableTextDocument(data: data)).map { (OwnWrites.contains(data), $0.text) } } }.value
+            let read = await Task.detached { (try? Data(contentsOf: url)).flatMap { data in (try? EditableTextDocument(data: data)).map { (OwnWrites.contains(data, at: url), $0.text) } } }.value
             guard let (own, disk) = read, let mine = table?.text else { return }
             if own || disk.utf8.elementsEqual(mine.utf8) {
                 saved = disk

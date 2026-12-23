@@ -98,6 +98,28 @@ final class CardFilesTests: XCTestCase {
         XCTAssertEqual(MailMessage(mail.attachments[1].part.decoded)?.text, "内层")
     }
 
+    /// 附件放进带进程号的临时目录，关闭预览或不再使用时删除，写不进去时不留空目录
+    func testAttachmentPreviewCleansUp() throws {
+        let mail = try XCTUnwrap(MailMessage(mail)), source = FileManager.default.temporaryDirectory.appendingPathComponent("anypeak-mail-\(UUID().uuidString).eml")
+        try self.mail.write(to: source)
+        defer { try? FileManager.default.removeItem(at: source) }
+        func folders() -> Set<String> { Set(((try? FileManager.default.contentsOfDirectory(atPath: ArchiveCache.base.path)) ?? []).filter { $0.hasPrefix("\(getpid())-") }) }
+        let before = folders()
+        var preview: AttachmentPreview? = try AttachmentPreview(mail.attachments[0], from: source)
+        let first = try XCTUnwrap(preview?.url)
+        XCTAssertEqual(first.lastPathComponent, "合同 v2.pdf")
+        XCTAssertEqual(try Data(contentsOf: first), Data("%PDF-".utf8))
+        XCTAssertEqual(folders().subtracting(before).count, 1)
+        preview?.remove()
+        XCTAssertEqual(folders(), before)
+        preview = try AttachmentPreview(mail.attachments[1], from: source)
+        XCTAssertEqual(folders().subtracting(before).count, 1)
+        preview = nil
+        XCTAssertEqual(folders(), before)
+        XCTAssertThrowsError(try AttachmentPreview(mail.attachments[0], from: source.appendingPathComponent("没有")))
+        XCTAssertEqual(folders(), before)
+    }
+
     func testMailWithoutHTMLOrHeaders() throws {
         // 直接写国标汉字、没有声明编码，换行只有 LF，且被截断
         let raw = gb("Subject: 直接写的中文\nFrom: x@y.z\nContent-Type: multipart/mixed; boundary=b\n\n--b\n\n正文第一行\n第二行\n--b\nContent-Disposition: attachment; filename=\"../../evil\\.command\"\n\nabc")

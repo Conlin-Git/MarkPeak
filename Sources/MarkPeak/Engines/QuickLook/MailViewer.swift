@@ -116,15 +116,14 @@ struct MailViewer: View {
 struct AttachmentPreview: Identifiable, Sendable {
     let id = UUID()
     let url: URL
+    private let cache = ArchiveCache()
 
     init(_ attachment: MailMessage.Attachment, from source: URL) throws {
-        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("AnyPeak-附件-\(id.uuidString)")
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        url = folder.appendingPathComponent(Self.safeName(attachment.name))
+        url = try cache.slot().appendingPathComponent(Self.safeName(attachment.name))
         try Self.write(attachment, to: url, from: source)
     }
 
-    func remove() { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+    func remove() { cache.remove() }
 
     /// 附件名由发件人决定，去掉路径和隐藏文件的点号
     static func safeName(_ name: String) -> String {

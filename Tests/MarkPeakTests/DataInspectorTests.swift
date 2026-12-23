@@ -76,6 +76,56 @@ XCTAssertEqual(Set(tables.map(\.name)), ["同名", "人 员", "无行号", "视�
         XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: other.path + "-wal")).count, size)
     }
 
+    /// 导出另开的连接读同一份副本：不再复制，先关掉哪个都不影响另一个，都关了才删
+    func testExportSharesTheCopy() async throws {
+        let url = folder.appendingPathComponent("wal.db"), target = folder.appendingPathComponent("out.csv")
+        var writer: OpaquePointer?
+        sqlite3_open(url.path, &writer)
+        defer { sqlite3_close(writer) }
+        sqlite3_exec(writer, "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; CREATE TABLE t(a); INSERT INTO t VALUES (1),(2);", nil, nil, nil)
+        func copies() -> Set<String> { Set(((try? FileManager.default.contentsOfDirectory(atPath: ArchiveCache.base.path)) ?? []).filter { $0.hasPrefix("\(getpid())-") }) }
+        let start = copies()
+        var reader: SQLiteReader? = try SQLiteReader(url)
+        let query = SQLiteReader.Query(table: try await reader!.tables()[0]), one = copies()
+        XCTAssertEqual(one.subtracting(start).count, 1)
+        // 打开以后别处又写了一行：导出的和界面上看到的一致
+        sqlite3_exec(writer, "INSERT INTO t VALUES (3)", nil, nil, nil)
+        var second: SQLiteReader? = try SQLiteReader(url, sharing: reader)
+        XCTAssertEqual(copies(), one)
+        let page = Task { [reader] in try await reader!.page(query, 0, order: nil) }
+        try await second!.export(query, to: target)
+        let rows = try await page.value
+        XCTAssertEqual(rows.count, 2)
+        XCTAssertEqual(try String(contentsOf: target, encoding: .utf8), "a\r\n1\r\n2\r\n")
+        reader = nil
+        XCTAssertEqual(copies(), one)
+        try await second!.export(query, to: target)
+        XCTAssertEqual(try String(contentsOf: target, encoding: .utf8), "a\r\n1\r\n2\r\n")
+        second = nil
+        for _ in 0..<100 where copies() != start { try await Task.sleep(for: .milliseconds(20)) } // 后台队列可能晚一点放掉
+        XCTAssertEqual(copies(), start)
+        // 打开时没有日志、后来才有的，导出时照旧复制一份
+        let plain = try database("b.db", "CREATE TABLE t(a); INSERT INTO t VALUES (1);"), early = try SQLiteReader(plain)
+        XCTAssertEqual(copies(), start)
+        var late: OpaquePointer?
+        sqlite3_open(plain.path, &late)
+        defer { sqlite3_close(late) }
+        sqlite3_exec(late, "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; INSERT INTO t VALUES (2);", nil, nil, nil)
+        let fresh = try SQLiteReader(plain, sharing: early), count = try await fresh.count(query)
+        XCTAssertEqual(count, 2)
+        XCTAssertEqual(copies().subtracting(start).count, 1)
+    }
+
+    func testCopyFailureLeavesNothing() throws {
+        let url = try database("c.db", "CREATE TABLE t(a);")
+        try Data(count: 100).write(to: URL(fileURLWithPath: url.path + "-wal"))
+        chmod(url.path + "-wal", 0)
+        func copies() -> Int { ((try? FileManager.default.contentsOfDirectory(atPath: ArchiveCache.base.path)) ?? []).filter { $0.hasPrefix("\(getpid())-") }.count }
+        let before = copies()
+        XCTAssertThrowsError(try SQLiteReader(url))
+        XCTAssertEqual(copies(), before)
+    }
+
     func testMillionRows() async throws {
         let url = try database("big.db", "CREATE TABLE t(id INTEGER PRIMARY KEY, 名称 TEXT, v REAL); WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < 1000000) INSERT INTO t SELECT i, '第' || (i * 7919 % 1000003) || '号', i * 0.5 FROM n;")
         let reader = try SQLiteReader(url), tables = try await reader.tables(), table = tables[0]
@@ -153,6 +203,13 @@ XCTAssertEqual(Set(tables.map(\.name)), ["同名", "人 员", "无行号", "视�
         try NSKeyedArchiver.archivedData(withRootObject: ["键": "值"] as NSDictionary, requiringSecureCoding: true).write(to: url)
         XCTAssertEqual(try PlistSession.read(url).root.search("root").first?.type, "引用")
         XCTAssertEqual(try PlistSession.read(url).root.search("root").first?.value, "1")
+        // 归档里的引用编号在 XML 里写成 CF$UID，复制整个字典也一样
+        try NSKeyedArchiver.archivedData(withRootObject: ["列表": [1, "二", Date()], "字": NSAttributedString(string: "x", attributes: [.link: URL(string: "https://example.com")!])] as NSDictionary, requiringSecureCoding: true).write(to: url)
+        let archive = try PlistSession.read(url)
+        for text in [archive.xml, archive.root.copied] {
+            XCTAssertTrue(text.contains("<key>CF$UID</key>"))
+            XCTAssertNoThrow(try PropertyListSerialization.propertyList(from: Data(text.utf8), format: nil))
+        }
     }
 
     // MARK: 逐行 JSON

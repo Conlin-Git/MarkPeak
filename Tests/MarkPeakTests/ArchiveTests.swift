@@ -247,12 +247,171 @@ final class ArchiveTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: preview.path))
     }
 
+    /// 异常退出留下的临时文件要清掉，还在运行的进程的不能动
+    func testSweepKeepsRunningProcesses() throws {
+        func start(_ tool: String, _ arguments: [String]) throws -> Process {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: tool)
+            process.arguments = arguments
+            try process.run()
+            return process
+        }
+        let gone = try start("/usr/bin/true", []), running = try start("/bin/sleep", ["60"])
+        defer { running.terminate() }
+        gone.waitUntilExit()
+        let mark = UUID().uuidString, mine = ArchiveCache()
+        let kept = ["\(running.processIdentifier)-\(mark)", "\(getpid())-\(mark)", "1-\(mark)"], removed = ["\(gone.processIdentifier)-\(mark)", "没有进程号\(mark)"]
+        for name in kept + removed { try FileManager.default.createDirectory(at: ArchiveCache.base.appendingPathComponent(name + "/a"), withIntermediateDirectories: true) }
+        defer { kept.forEach { try? FileManager.default.removeItem(at: ArchiveCache.base.appendingPathComponent($0)) } }
+        let slot = try mine.slot()
+        ArchiveCache.sweep()
+        let left = Set(try FileManager.default.contentsOfDirectory(atPath: ArchiveCache.base.path))
+        XCTAssertTrue(left.isSuperset(of: kept))
+        XCTAssertTrue(left.isDisjoint(with: removed))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: slot.path))
+    }
+
     func testChangedArchiveIsRefused() throws {
         try Self.zip([Self.text("a.txt", "1"), Self.text("b.txt", "2")]).write(to: file("c.zip"))
         let listing = try ArchiveReader.list(file("c.zip")), out = file("changed")
         try FileManager.default.createDirectory(at: out, withIntermediateDirectories: true)
         try Self.zip([Self.text("别的.txt", "3"), Self.text("b.txt", "2")]).write(to: file("c.zip"), options: .atomic)
         XCTAssertThrowsError(try ArchiveReader.extract(file("c.zip"), [0: ["a.txt"]], listing: listing, into: out, password: nil, limit: .max)) { XCTAssertEqual($0 as? ArchiveError, .missing) }
+    }
+
+    // MARK: 畸形和恶意的压缩包
+
+    /// 只有目录的 zip：每个文件都声称有 size 这么大，用 zip64 字段写。directory 给定时，目录的大小和位置写在 zip64 结束记录里
+    private func claims(_ size: UInt64, packed: UInt64 = 0, count: Int, directory: ((_ start: Int, _ length: Int, _ total: Int) -> (size: UInt64, start: UInt64))? = nil) -> Data {
+        func pack(_ fields: [(UInt64, Int)]) -> Data { Data(fields.flatMap { value, count in (0..<count).map { UInt8(truncatingIfNeeded: value >> (8 * UInt64($0))) } }) }
+        var body = Data(), table = Data()
+        for index in 0..<count {
+            let name = Data("\(index).bin".utf8), extra = pack([(1, 2), (16, 2), (size, 8), (packed, 8)])
+            let common = pack([(45, 2), (0, 2), (0, 2), (0x58A6_7000, 4), (0, 4), (0xFFFF_FFFF, 4), (0xFFFF_FFFF, 4), (UInt64(name.count), 2), (20, 2)])
+            table += pack([(0x0201_4b50, 4), (3 << 8 | 45, 2)]) + common + pack([(0, 6), (0o100644 << 16, 4), (UInt64(body.count), 4)]) + name + extra
+            body += pack([(0x0403_4b50, 4)]) + common + name + extra
+        }
+        let (start, length, items) = (body.count, table.count, UInt64(count)), place = start + length
+        guard let written = directory?(start, length, place + 98) else { return body + table + pack([(0x0605_4b50, 4), (0, 4), (items, 2), (items, 2), (UInt64(length), 4), (UInt64(start), 4), (0, 2)]) }
+        let record = pack([(0x0606_4b50, 4), (44, 8), (45, 2), (45, 2), (0, 8), (items, 8), (items, 8), (written.size, 8), (written.start, 8)])
+        let locator = pack([(0x0706_4b50, 4), (0, 4), (UInt64(place), 8), (1, 4)])
+        return body + table + record + locator + pack([(0x0605_4b50, 4), (0, 4), (0xFFFF, 2), (0xFFFF, 2), (0xFFFF_FFFF, 4), (0xFFFF_FFFF, 4), (0, 2)])
+    }
+
+    @MainActor func testHugeClaimedSizesDoNotOverflow() async throws {
+        try claims(UInt64(Int64.max), count: 3).write(to: file("huge.zip"))
+        let listing = try ArchiveReader.list(file("huge.zip")), tree = ArchiveNode.tree(listing.entries)
+        XCTAssertEqual(listing.entries.map(\.size), [.max, .max, .max])
+        XCTAssertEqual(tree.size, .max)
+        let session = ArchiveSession(url: file("huge.zip"))
+        for _ in 0..<200 where session.listing == nil { try await Task.sleep(for: .milliseconds(20)) }
+        XCTAssertEqual(ArchiveNode.total(session.root.children), .max)
+    }
+
+    func testZipFileRejectsImpossibleDirectory() throws {
+        for start in [UInt64(Int64.max), UInt64(Int64.max) - 100, 1 << 40, .max] {
+            try claims(10, count: 1) { _, _, total in (UInt64(total), start) }.write(to: file("place.zip"))
+            XCTAssertNil(ZipFile(file("place.zip")), "\(start)")
+        }
+        // 同样的写法，大小和位置正确时照常读出来
+        try claims(10, count: 2) { start, length, _ in (UInt64(length), UInt64(start)) }.write(to: file("place.zip"))
+        XCTAssertEqual(ZipFile(file("place.zip"))?.items.map(\.size), [10, 10])
+    }
+
+    /// 实况照片的视频可以超过 read 的上限
+    func testLargeVideoStillExtracts() throws {
+        let size = ZipReader.limit + (10 << 20)
+        FileManager.default.createFile(atPath: file("a.mov").path, contents: nil)
+        truncate(file("a.mov").path, off_t(size))
+        for flag in ["-0", "-1"] {
+            try? FileManager.default.removeItem(at: file("a.livp"))
+            try run("/usr/bin/zip", ["-q", flag, "a.livp", "a.mov"])
+            let zip = try XCTUnwrap(ZipReader(file("a.livp")))
+            XCTAssertNil(zip.read("a.mov"))
+            try zip.extract(zip.entries[0], to: file("out.mov"))
+            XCTAssertEqual(try FileManager.default.attributesOfItem(atPath: file("out.mov").path)[.size] as? Int, size, flag)
+        }
+    }
+
+    /// U 盘等不支持克隆的磁盘上，每个硬链接都要实际写一遍，总量不能超过上限；支持克隆的磁盘不占空间，不算
+    func testHardlinkCopiesCountTowardsTheLimit() throws {
+        let root = file("hard"), disk = file("disk")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: disk, withIntermediateDirectories: true)
+        try Data(repeating: 7, count: 1_000_000).write(to: root.appendingPathComponent("0"))
+        for index in 1...8 { try FileManager.default.linkItem(at: root.appendingPathComponent("0"), to: root.appendingPathComponent("\(index)")) }
+        try run("/usr/bin/bsdtar", ["-cf", "../many.tar"] + (0...8).map(String.init), in: root)
+        try run("/usr/bin/hdiutil", ["create", "-quiet", "-size", "24m", "-fs", "HFS+", "-volname", "anypeak-test", "disk.dmg"])
+        try run("/usr/bin/hdiutil", ["attach", "-quiet", "-nobrowse", "-noautoopen", "-mountpoint", disk.path, "disk.dmg"])
+        defer { try? run("/usr/bin/hdiutil", ["detach", "-quiet", "-force", disk.path]) }
+        XCTAssertThrowsError(try extractAll(file("many.tar"), to: "disk/limited", limit: 4_500_000)) { XCTAssertEqual($0 as? ArchiveError, .tooLarge(4_500_000)) }
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: file("disk/limited").path).count, 4)
+        let (out, report) = try extractAll(file("many.tar"), to: "disk/enough", limit: 9_000_000)
+        XCTAssertEqual([Int64(report.written), Int64(report.links), report.bytes], [9, 0, 9_000_000])
+        XCTAssertEqual(try Data(contentsOf: out.appendingPathComponent("8")), Data(repeating: 7, count: 1_000_000))
+        guard try folder.resourceValues(forKeys: [.volumeSupportsFileCloningKey]).volumeSupportsFileCloning == true else { return }
+        let (cloned, free) = try extractAll(file("many.tar"), to: "cloned", limit: 1_000_000)
+        XCTAssertEqual([Int64(free.written), Int64(free.links), free.bytes], [9, 0, 1_000_000])
+        XCTAssertEqual(try Data(contentsOf: cloned.appendingPathComponent("8")).count, 1_000_000)
+    }
+
+    /// 解锁只为验证密码：最小的文件也很大时解到上限为止，仍能判断密码对错
+    @MainActor func testUnlockDoesNotUnpackWithoutLimit() async throws {
+        let size = Int(ArchiveSession.previewLimit) + (10 << 20)
+        FileManager.default.createFile(atPath: file("zero.bin").path, contents: nil)
+        truncate(file("zero.bin").path, off_t(size))
+        try run("/usr/bin/zip", ["-q", "-1", "-P", "fixture", "big.zip", "zero.bin"])
+        // 把写明的大小改成 0，界面上看不出它有多大
+        var bytes = try Data(contentsOf: file("big.zip"))
+        let table = try XCTUnwrap(bytes.range(of: Data([0x50, 0x4b, 1, 2]), options: .backwards)?.lowerBound)
+        for at in [22, table + 24] { bytes.replaceSubrange(at..<(at + 4), with: Data(count: 4)) }
+        try bytes.write(to: file("liar.zip"))
+        for name in ["big.zip", "liar.zip"] {
+            let session = ArchiveSession(url: file(name))
+            func wait(_ check: () -> Bool) async { for _ in 0..<500 where !check() { try? await Task.sleep(for: .milliseconds(20)) } }
+            await wait { session.listing != nil }
+            session.select(session.root.children)
+            guard case .password(false) = session.preview else { return XCTFail("应当要密码 " + name) }
+            await session.unlock("wrong")
+            guard case .password(true) = session.preview else { return XCTFail("密码不对时应当再问 " + name) }
+            let watch = Task.detached { () -> Int in
+                var most = 0
+                while !Task.isCancelled {
+                    let files = FileManager.default.enumerator(at: ArchiveCache.base, includingPropertiesForKeys: [.fileSizeKey])?.compactMap { ($0 as? URL).flatMap { try? $0.resourceValues(forKeys: [.fileSizeKey]).fileSize } } ?? []
+                    most = max(most, files.max() ?? 0)
+                    try? await Task.sleep(for: .milliseconds(2))
+                }
+                return most
+            }
+            await session.unlock("fixture")
+            watch.cancel()
+            let most = await watch.value
+            XCTAssertLessThanOrEqual(most, Int(ArchiveSession.previewLimit), name)
+            // 密码记住了，文件比预览上限大，接着问要不要取
+            await wait { if case .confirm = session.preview { true } else { false } }
+            guard case .confirm = session.preview else { return XCTFail("密码正确后应当接着预览 " + name) }
+        }
+    }
+
+    /// 声称有内容却没有压缩数据
+    func testZipEntryWithoutData() throws {
+        var bytes = Self.zip([Self.text("a.txt", ""), Self.text("b.txt", "好的")])
+        let table = try XCTUnwrap(bytes.range(of: Data([0x50, 0x4b, 1, 2]))?.lowerBound)
+        for (at, value) in [(8, 8), (22, 100), (table + 10, 8), (table + 24, 100)] { bytes[at] = UInt8(value) }
+        try bytes.write(to: file("empty.zip"))
+        let reader = try XCTUnwrap(ZipReader(file("empty.zip"))), zip = try XCTUnwrap(ZipFile(file("empty.zip")))
+        XCTAssertEqual(reader.entries.map(\.size), [100, 6])
+        XCTAssertNil(reader.read("a.txt"))
+        XCTAssertNil(ZipReader(data: bytes)?.read("a.txt"))
+        XCTAssertNil(zip.read(zip.items[0]))
+        XCTAssertThrowsError(try reader.extract(reader.entries[0], to: file("a.txt")))
+        // 声称解开后有 512 MB：不写盘
+        bytes[table + 27] = 0x20
+        let liar = try XCTUnwrap(ZipReader(data: bytes))
+        XCTAssertThrowsError(try liar.extract(liar.entries[0], to: file("liar.txt")))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file("liar.txt").path))
+        XCTAssertEqual(reader.read("b.txt"), Data("好的".utf8))
+        XCTAssertEqual(zip.read(zip.items[1]), Data("好的".utf8))
     }
 
     func testSuspiciousSizes() {
