@@ -113,7 +113,8 @@ let set = manager.temporaryDirectory.appendingPathComponent("AppIcon-\(UUID().uu
 try manager.createDirectory(at: set, withIntermediateDirectories: true)
 defer { try? manager.removeItem(at: set) }
 let whole: (Canvas) -> Void = { $0.plate(); $0.document(); $0.photo(); $0.sheet(); $0.lens(); $0.peak() }
-for (points, factor) in [(16, 1), (16, 2), (32, 1), (32, 2), (128, 1), (128, 2), (256, 1), (256, 2), (512, 1), (512, 2)] {
+// 256 和 512 的单倍图与上一档的双倍图完全相同，系统会按像素选用，不重复存
+for (points, factor) in [(16, 1), (16, 2), (32, 1), (32, 2), (128, 1), (128, 2), (256, 2), (512, 2)] {
     try write(image(points * factor, whole), set.appendingPathComponent("icon_\(points)x\(points)\(factor == 2 ? "@2x" : "").png"))
 }
 let tool = Process()

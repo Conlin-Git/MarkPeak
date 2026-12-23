@@ -188,8 +188,12 @@ struct DiffTable: NSViewRepresentable {
         }
         guard let target, coordinator.target != target || coordinator.jumps != jumps, let index = rows.firstIndex(where: { $0.id == target }), let table = coordinator.table else { return }
         if coordinator.target != nil || index > 0 {
-            table.scrollRowToVisible(min(rows.count - 1, index + 8))
-            table.scrollRowToVisible(max(0, index - 3))
+            // 刚打开时还没有宽度，行高不准，等排好再定位
+            let last = rows.count - 1
+            DispatchQueue.main.async { [weak table] in
+                table?.scrollRowToVisible(min(last, index + 8))
+                table?.scrollRowToVisible(max(0, index - 3))
+            }
         }
         coordinator.target = target
         coordinator.jumps = jumps

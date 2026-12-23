@@ -66,6 +66,7 @@ final class WorkspaceFixTests: XCTestCase {
         func settle() { host.layoutSubtreeIfNeeded(); RunLoop.main.run(until: Date().addingTimeInterval(0.05)) }
         settle()
         let table = try XCTUnwrap(table(host))
+        XCTAssertTrue(table.rows(in: table.visibleRect).contains(400), "打开时就要停在差别处")
         host.rootView = DiffTable(rows: rows, target: start, jumps: 1); settle()
         XCTAssertTrue(table.rows(in: table.visibleRect).contains(400))
         table.scrollRowToVisible(0); settle()
