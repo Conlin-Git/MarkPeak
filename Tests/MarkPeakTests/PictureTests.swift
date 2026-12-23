@@ -493,7 +493,7 @@ final class ToolbarHintTests: XCTestCase {
             try await Task.sleep(for: .milliseconds(30))
         }
         let frames = tools.map { ($0.text, $0.convert($0.bounds, to: nil)) }
-        let right = frames.suffix(4).sorted { $0.1.minX < $1.1.minX }
+        let right = frames.filter { frame in ["文档大纲", "切换为", "复制为富文本", "导出 PDF"].contains { frame.0.hasPrefix($0) } }.sorted { $0.1.minX < $1.1.minX }
         XCTAssertEqual(Set(right.map { Int($0.1.width.rounded()) }).count, 1, "\(right)")
         XCTAssertEqual(Set(zip(right, right.dropFirst()).map { Int(($1.1.minX - $0.1.maxX).rounded()) }), [4], "\(right)")
         for name in ["文件夹侧栏", "只读预览", "文档大纲", "切换为", "复制为富文本", "导出 PDF"] { XCTAssertTrue(tools.contains { $0.text.contains(name) }, name) }
