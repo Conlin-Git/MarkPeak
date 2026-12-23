@@ -100,7 +100,7 @@ struct EditableTextDocument: FileDocument {
     func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper {
         guard refusal == nil else { throw CocoaError(.fileWriteNoPermission) }
         let data = try encoded()
-        OwnWrites.note(data)
+        OwnWrites.note(data, format: format)
         return FileWrapper(regularFileWithContents: data)
     }
 
@@ -128,8 +128,9 @@ struct EditableTextDocument: FileDocument {
         throw CocoaError(.fileReadInapplicableStringEncoding)
     }
 
-    func encoded() throws -> Data {
-        try format.bom + format.bytes(for: format.crlf ? Self.restoredLineBreaks(text) : text)
+    func encoded() throws -> Data { try Self.encoded(text, as: format) }
+    static func encoded(_ text: String, as format: Format) throws -> Data {
+        try format.bom + format.bytes(for: format.crlf ? restoredLineBreaks(text) : text)
     }
 
     /// 逐字节处理：Swift 把 \r\n 当作一个字符，按字符查找会漏掉与组合符号相邻的换行

@@ -1432,7 +1432,7 @@ final class MarkdownSession: NSObject, ViewerSession {
     /// 没有未保存的修改时直接换成磁盘上的内容，并保持阅读位置；否则交给用户选择
     private func diskDidChange(flushed: Bool = false) {
         guard let fileURL, let data = try? Data(contentsOf: fileURL), let disk = try? EditableTextDocument(data: data) else { return }
-        let own = OwnWrites.contains(data), sameText = disk.text.utf8.elementsEqual(markdown.utf8)
+        let own = OwnWrites.contains(data, at: fileURL), sameText = disk.text.utf8.elementsEqual(markdown.utf8)
         // 只改了编码或换行符：文字相同也要重新载入，否则下次保存会改回去
         let converted = sameText && !own && diskFormat != nil && diskFormat != disk.format
         if own || sameText, !converted {
@@ -1443,7 +1443,7 @@ final class MarkdownSession: NSObject, ViewerSession {
             return
         }
         // 磁盘上还是上次确认过的内容（如切回应用时的检查），只是这里有没保存的修改，不算冲突。刚存过盘又变回旧内容的除外
-        if diskFormat == disk.format, disk.text.utf8.elementsEqual(diskText.utf8), !OwnWrites.contains(text: markdown) {
+        if diskFormat == disk.format, disk.text.utf8.elementsEqual(diskText.utf8), !OwnWrites.contains(text: markdown, at: fileURL) {
             hasConflict = false
             if let date = Self.modificationDate(of: fileURL) { nsDocument?.fileModificationDate = date }
             return
@@ -1460,7 +1460,7 @@ final class MarkdownSession: NSObject, ViewerSession {
             return
         }
         // 直接比较内容。NSDocument 的已修改标记要等下一个事件才更新，会漏掉刚输入的文字
-        guard converted || diskText.utf8.elementsEqual(markdown.utf8) || OwnWrites.contains(text: markdown), editor?.hasMarkedText() != true, !webComposing else {
+        guard converted || diskText.utf8.elementsEqual(markdown.utf8) || OwnWrites.contains(text: markdown, at: fileURL), editor?.hasMarkedText() != true, !webComposing else {
             hasConflict = !converted
             return
         }
