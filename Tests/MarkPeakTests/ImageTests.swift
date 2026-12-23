@@ -1,4 +1,6 @@
+import AppKit
 import AVFoundation
+import Combine
 import ImageIO
 import Network
 import os
@@ -490,6 +492,151 @@ final class ImageTests: XCTestCase {
         XCTAssertEqual(next.size, CGSize(width: 100, height: 100))
         edit.turnRight()
         XCTAssertEqual(edit.output(source), CGSize(width: 100, height: 200))
+    }
+
+    // MARK: 识别文字
+
+    private func page(_ width: Int, _ height: Int, _ lines: [(String, CGFloat, CGFloat)], size: CGFloat = 60) -> CGImage {
+        let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)!
+        context.setFillColor(CGColor(gray: 1, alpha: 1))
+        context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: context, flipped: false)
+        for (text, x, y) in lines { (text as NSString).draw(at: NSPoint(x: x, y: CGFloat(height) - y - size), withAttributes: [.font: NSFont.systemFont(ofSize: size), .foregroundColor: NSColor.black]) }
+        NSGraphicsContext.current = nil
+        return context.makeImage()!
+    }
+
+    func testOnlyOversizedPicturesShrinkBeforeReading() {
+        let normal = page(8064, 100, [])
+        XCTAssertTrue(LiveText.fitted(normal) === normal)
+        let long = LiveText.fitted(page(1000, 10_000, []))
+        XCTAssertEqual([long.width, long.height], [819, 8191])
+        let thin = LiveText.fitted(page(1, 9000, []))
+        XCTAssertEqual([thin.width, thin.height], [1, 8191])
+        XCTAssertEqual(LiveText.fitted(F.quadrants(9000, 100, deep: true)).bitsPerComponent, 16)
+        XCTAssertEqual(F.colors(LiveText.fitted(F.quadrants(9000, 200))), "红绿蓝黄")
+    }
+
+    /// 长截图超过系统识别的上限，要缩小后再识别，划选的位置仍与画面一致
+    @MainActor func testLongScreenshotTextIsSelectableInPlace() async throws {
+        guard LiveText.isSupported else { throw XCTSkip("系统不支持实况文本") }
+        let url = F.write([page(1200, 9000, [("顶部的一行文字", 100, 200), ("Bottom line 2026", 500, 8700)])], "public.png", to: file("long.png"))
+        let session = ImageSession(url: url)
+        // 不进窗口时系统把整张图都当作文字
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 700), styleMask: [.titled], backing: .buffered, defer: true)
+        window.isReleasedWhenClosed = false
+        window.contentView = session.stage
+        await wait("换成全分辨率") { session.picture?.isFull == true }
+        await wait("识别") { session.hasText }
+        let text = try XCTUnwrap(session.text), lines = text.transcript.split(separator: "\n").map(String.init)
+        XCTAssertEqual(lines, ["顶部的一行文字", "Bottom line 2026"])
+        // 叠加层的坐标从左上角算起
+        func there(_ x: CGFloat, _ y: CGFloat) -> Bool { text.overlay.analysisHasText(at: CGPoint(x: x, y: y)) }
+        XCTAssertTrue(there(130, 240) && there(480, 240) && there(560, 8740))
+        for (x, y) in [(900, 240), (130, 4500), (130, 8740)] as [(CGFloat, CGFloat)] { XCTAssertFalse(there(x, y), "\(x),\(y)") }
+    }
+
+    /// 大图先显示预览，换成全分辨率后才识别，期间文字不会先出现再消失
+    @MainActor func testLargePictureIsReadOnceAtFullSize() async throws {
+        guard LiveText.isSupported else { throw XCTSkip("系统不支持实况文本") }
+        let url = F.write([page(8100, 6600, [("只识别一次", 1000, 1000)], size: 300)], "public.jpeg-2000", to: file("slow.jp2"))
+        let session = ImageSession(url: url)
+        var states: [String] = []
+        let watch = session.$hasText.removeDuplicates().sink { [weak session] in states.append("\($0) \(session?.picture?.isFull == true)") }
+        await wait("识别") { session.hasText }
+        try await Task.sleep(for: .seconds(1))
+        XCTAssertEqual(states.dropFirst(), ["true true"])
+        watch.cancel()
+    }
+
+    /// 识别完成前就点“拷贝主体”，要等结果而不是一直停在“正在识别”
+    @MainActor func testSubjectWaitsForTheAnalysis() async throws {
+        guard LiveText.isSupported else { throw XCTSkip("系统不支持实况文本") }
+        let url = F.write([page(600, 400, [("没有主体", 50, 50)])], "public.png", to: file("early.png"))
+        let session = ImageSession(url: url)
+        await wait("打开") { session.picture != nil }
+        XCTAssertNil(session.text?.overlay.analysis)
+        let board = NSPasteboard(name: .init("anypeak-test-\(UUID().uuidString)"))
+        defer { board.releaseGlobally() }
+        session.copySubject(to: board)
+        await wait("有结论") { ["没有识别到明显的主体", "已拷贝主体"].contains(session.shell.notice.message) }
+    }
+
+    @MainActor func testClosedSessionStopsReading() async throws {
+        let url = F.write([page(600, 400, [("文字", 50, 50)])], "public.png", to: file("gone.png"))
+        var session: ImageSession? = ImageSession(url: url)
+        await wait("打开") { session?.picture != nil && session?.loading == false }
+        try await Task.sleep(for: .milliseconds(100))
+        weak let text = session?.text
+        weak let old = session
+        session = nil
+        await wait("释放会话") { old == nil }
+        try await Task.sleep(for: .milliseconds(60))
+        XCTAssertNil(text)
+    }
+
+    // MARK: 覆盖原图
+
+    @MainActor func testOverwriteStopsWhenTheFileChangedOnDisk() async throws {
+        let url = F.write([F.quadrants(400, 200)], "public.png", to: file("a.png"))
+        try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -60)], ofItemAtPath: url.path)
+        let session = ImageSession(url: url)
+        await wait("打开") { session.picture != nil }
+        session.change { $0.crop = CGRect(x: 0, y: 0, width: 0.5, height: 1) }
+        F.write([F.quadrants(80, 40)], "public.png", to: url)
+        let other = try Data(contentsOf: url)
+        do {
+            try await session.overwrite()
+            XCTFail("应当拒绝覆盖")
+        } catch { XCTAssertTrue(error.localizedDescription.contains("已被其他应用修改"), error.localizedDescription) }
+        XCTAssertEqual(try Data(contentsOf: url), other)
+        XCTAssertTrue(session.hasUnsavedChanges)
+        // 重新打开后照常覆盖，连续覆盖也不会误报
+        session.discardChanges()
+        session.show(url)
+        await wait("重新打开") { session.picture?.info.size.width == 80 && !session.loading }
+        for expected in [40, 20] {
+            session.change { $0.crop = CGRect(x: 0, y: 0, width: 0.5, height: 1) }
+            try await session.overwrite()
+            XCTAssertEqual(try image(url).width, expected)
+        }
+    }
+
+    /// 裁剪并覆盖实况照片：视频原样留着，照片里的配对标识也还在
+    @MainActor func testOverwritingALivePhotoKeepsItsMovie() async throws {
+        let pair = try await F.livePair(folder, "IMG_8"), movie = try Data(contentsOf: pair.movie)
+        let session = ImageSession(url: pair.still)
+        await wait("打开") { session.picture != nil && session.isLive }
+        XCTAssertTrue(session.overwriteNote.contains("IMG_8.mov"))
+        session.change { $0.crop = CGRect(x: 0, y: 0, width: 0.5, height: 1) }
+        try await session.overwrite()
+        XCTAssertEqual(try image(pair.still).width, 160)
+        XCTAssertEqual(try Data(contentsOf: pair.movie), movie)
+        let live = try XCTUnwrap(session.picture?.live), matches = await live.isPaired()
+        XCTAssertTrue(matches && session.isLive)
+        let player = LivePlayer(live)
+        player.muted = true
+        let ready = await player.prepare()
+        XCTAssertTrue(ready)
+        print("裁剪后", player.system == nil ? "普通播放" : "系统实况")
+    }
+
+    // MARK: SVG 转位图
+
+    /// 转换还没完成就切到另一张 SVG，之后导出的必须是眼前这一张
+    @MainActor func testVectorExportFollowsTheCurrentPicture() async throws {
+        for (name, color) in [("a.svg", "red"), ("b.svg", "blue")] {
+            try "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"200\" height=\"100\"><rect width=\"200\" height=\"100\" fill=\"\(color)\"/></svg>".write(to: file(name), atomically: true, encoding: .utf8)
+        }
+        let session = ImageSession(url: file("a.svg"))
+        await wait("第一张") { session.picture?.url.lastPathComponent == "a.svg" }
+        let first = Task { try await session.encode(.png, quality: 1) }
+        await Task.yield()
+        session.show(file("b.svg"))
+        await wait("第二张") { session.picture?.url.lastPathComponent == "b.svg" }
+        _ = try? await first.value
+        let data = try await session.encode(.png, quality: 1), source = try XCTUnwrap(CGImageSourceCreateWithData(data as CFData, nil))
+        XCTAssertEqual(F.colors(try XCTUnwrap(CGImageSourceCreateImageAtIndex(source, 0, nil))), "蓝蓝蓝蓝")
     }
 
     /// 压缩包和邮件里点开图片时，窗口的文稿仍是压缩包，不能被换成临时文件
