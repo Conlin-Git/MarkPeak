@@ -1,0 +1,502 @@
+import AVFoundation
+import ImageIO
+import Network
+import os
+import WebKit
+import XCTest
+@testable import MarkPeak
+
+final class ImageTests: XCTestCase {
+    private typealias F = ImageFixtures
+    private typealias Edit = PictureCrop.Edit
+    private var folder: URL!
+
+    override func setUpWithError() throws {
+        folder = FileManager.default.temporaryDirectory.appendingPathComponent("image-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    }
+    override func tearDown() { try? FileManager.default.removeItem(at: folder) }
+
+    private func file(_ name: String) -> URL { folder.appendingPathComponent(name) }
+    private func edited(_ change: (inout Edit) -> Void) -> Edit { var edit = Edit(); change(&edit); return edit }
+    private func properties(_ url: URL, _ index: Int = 0) -> [CFString: Any] { CGImageSourceCreateWithURL(url as CFURL, nil).flatMap { CGImageSourceCopyPropertiesAtIndex($0, index, nil) as? [CFString: Any] } ?? [:] }
+    private func image(_ url: URL, _ index: Int = 0) throws -> CGImage { try XCTUnwrap(CGImageSourceCreateWithURL(url as CFURL, nil).flatMap { CGImageSourceCreateImageAtIndex($0, index, nil) }) }
+    @discardableResult
+    private func export(_ source: URL, _ edit: Edit, _ format: PictureFormat, _ name: String, quality: Double? = 0.95) throws -> URL {
+        let picture = try XCTUnwrap(ImageDecoder.load(source)), target = file(name)
+        try PictureWriter.write(picture.content, info: picture.info, edit: edit, format: format, quality: quality, to: target)
+        return target
+    }
+
+    // MARK: 几何
+
+    func testTurnsFlipsAndCropsLandOnTheRightPixels() throws {
+        let base = F.quadrants(400, 200)
+        func result(_ change: (inout Edit) -> Void) throws -> (String, [Int]) {
+            let image = try XCTUnwrap(PictureCrop.apply(edited(change), to: base))
+            return (F.colors(image), [image.width, image.height])
+        }
+        XCTAssertEqual(F.colors(base), "红绿蓝黄")
+        XCTAssertTrue(try result { $0.turnRight() } == ("蓝红黄绿", [200, 400]))
+        XCTAssertTrue(try result { $0.turnLeft() } == ("绿黄红蓝", [200, 400]))
+        XCTAssertTrue(try result { $0.flipHorizontal() } == ("绿红黄蓝", [400, 200]))
+        XCTAssertTrue(try result { $0.flipVertical() } == ("蓝黄红绿", [400, 200]))
+        XCTAssertTrue(try result { $0.crop = CGRect(x: 0.5, y: 0, width: 0.5, height: 0.5) } == ("绿绿绿绿", [200, 100]))
+        XCTAssertTrue(try result { $0.crop = CGRect(x: 0, y: 0.5, width: 0.5, height: 0.5) } == ("蓝蓝蓝蓝", [200, 100]))
+        // 先裁左上角再旋转、翻转，裁到的内容不变
+        XCTAssertTrue(try result { $0.crop = CGRect(x: 0, y: 0, width: 0.5, height: 0.5); $0.turnRight(); $0.flipHorizontal(); $0.turnLeft() } == ("红红红红", [200, 100]))
+        XCTAssertTrue(try result { $0.crop = CGRect(x: 0.25, y: 0, width: 0.5, height: 1); $0.size = CGSize(width: 50, height: 60) } == ("红绿蓝黄", [50, 60]))
+        // 任意操作顺序都与逐步画出来的一致
+        let steps: [(inout Edit) -> Void] = [{ $0.turnRight() }, { $0.flipHorizontal() }, { $0.flipVertical() }, { $0.turnLeft() }]
+        for first in steps { for second in steps { for third in steps {
+            let once = try XCTUnwrap(PictureCrop.apply(edited { first(&$0); second(&$0); third(&$0) }, to: base))
+            let slow = try [first, second, third].reduce(base) { try XCTUnwrap(PictureCrop.apply(edited($1), to: $0)) }
+            XCTAssertEqual(F.colors(once), F.colors(slow))
+        } } }
+    }
+
+    func testRightAnglesKeepEveryPixel() throws {
+        // 逐像素不同的图，转四次回到原样
+        let context = CGContext(data: nil, width: 37, height: 23, bitsPerComponent: 8, bytesPerRow: 37 * 4, space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)!
+        let bytes = context.data!.assumingMemoryBound(to: UInt8.self)
+        for index in 0..<37 * 23 * 4 { bytes[index] = UInt8((index * 73 + index / 7) % 256) }
+        let base = context.makeImage()!, right = edited { $0.turnRight() }
+        var turned = base
+        for step in 1...4 {
+            turned = try XCTUnwrap(PictureCrop.apply(right, to: turned))
+            if step == 1 { XCTAssertEqual(F.pixel(turned, 22, 0), F.pixel(base, 0, 0)); XCTAssertEqual(F.pixel(turned, 5, 30), F.pixel(base, 30, 17)) }
+        }
+        for (x, y) in [(0, 0), (36, 22), (11, 7), (36, 0), (20, 15)] { XCTAssertEqual(F.pixel(turned, x, y), F.pixel(base, x, y), "\(x),\(y)") }
+        let crop = try XCTUnwrap(PictureCrop.apply(edited { $0.crop = CGRect(x: 5.0 / 37, y: 3.0 / 23, width: 10.0 / 37, height: 8.0 / 23) }, to: base))
+        XCTAssertEqual([crop.width, crop.height], [10, 8])
+        for (x, y) in [(0, 0), (9, 7), (4, 3)] { XCTAssertEqual(F.pixel(crop, x, y), F.pixel(base, x + 5, y + 3)) }
+    }
+
+    func testStraightenNeverShowsEmptyCorners() throws {
+        let base = F.quadrants(400, 200, alpha: false)
+        for angle in stride(from: -45.0, through: 45, by: 9) {
+            let image = try XCTUnwrap(PictureCrop.apply(edited { $0.straighten = angle }, to: base))
+            for (x, y) in [(0, 0), (image.width - 1, 0), (0, image.height - 1), (image.width - 1, image.height - 1)] {
+                let pixel = F.pixel(image, x, y)
+                XCTAssertGreaterThan(pixel[0...2].map(Int.init).max()!, 200, "\(angle)")
+            }
+        }
+        // 顺时针转：右侧原本居中的分界线下移，右边中点偏向上方的绿色
+        XCTAssertEqual(F.color(try XCTUnwrap(PictureCrop.apply(edited { $0.straighten = 20 }, to: base)), 0.95, 0.5), "绿")
+        XCTAssertEqual(F.color(try XCTUnwrap(PictureCrop.apply(edited { $0.straighten = -20 }, to: base)), 0.95, 0.5), "黄")
+        XCTAssertEqual(edited { $0.straighten = 20; $0.flipHorizontal() }.straighten, -20)
+    }
+
+    func testCropBoxStaysInsideAndKeepsRatio() {
+        let board = CGSize(width: 400, height: 200), start = CGRect(x: 0.25, y: 0.25, width: 0.5, height: 0.5)
+        XCTAssertEqual(CropBox.drag(start, [], by: CGSize(width: 9, height: -9), ratio: nil, board: board), CGRect(x: 0.5, y: 0, width: 0.5, height: 0.5))
+        XCTAssertEqual(CropBox.drag(start, [.left, .top], by: CGSize(width: -1, height: 0.1), ratio: nil, board: board).minX, 0)
+        XCTAssertGreaterThan(CropBox.drag(start, .right, by: CGSize(width: -9, height: 0), ratio: nil, board: board).width, 0)
+        let edges: [CropBox.Edges] = [.left, .right, .top, .bottom, [.left, .top], [.right, .top], [.left, .bottom], [.right, .bottom]]
+        for edge in edges {
+            for move in [-0.9, -0.2, 0.05, 0.9] {
+                let square = CropBox.fitted(1, board: board), box = CropBox.drag(square, edge, by: CGSize(width: move, height: move), ratio: 1, board: board)
+                XCTAssertEqual(box.width * 400, box.height * 200, accuracy: 0.001)
+                XCTAssertTrue(CGRect(x: -1e-9, y: -1e-9, width: 1 + 2e-9, height: 1 + 2e-9).contains(box), "\(edge) \(move) \(box)")
+            }
+        }
+        XCTAssertEqual(CropBox.fitted(4, board: board), CGRect(x: 0, y: 0.25, width: 1, height: 0.5))
+    }
+
+    // MARK: 方向和元数据
+
+    func testEveryExifOrientationDisplaysAndSavesUpright() throws {
+        for orientation in 1...8 {
+            // 反推出转正后是“红绿蓝黄”的原始像素
+            var undo = Edit()
+            for candidate in 0..<8 {
+                var trial = Edit()
+                if candidate >= 4 { trial.flipHorizontal() }
+                for _ in 0..<candidate % 4 { trial.turnRight() }
+                if let raw = PictureCrop.apply(trial, to: F.quadrants(400, 200)), let upright = PictureCrop.apply(Edit(), to: raw, orientation: orientation), F.colors(upright) == "红绿蓝黄" { undo = trial }
+            }
+            let raw = try XCTUnwrap(PictureCrop.apply(undo, to: F.quadrants(400, 200)))
+            let url = F.write([raw], "public.jpeg", to: file("o\(orientation).jpg"), F.camera.merging([kCGImagePropertyOrientation: orientation]) { $1 })
+            let picture = try XCTUnwrap(ImageDecoder.load(url))
+            XCTAssertEqual(picture.info.orientation, orientation)
+            XCTAssertEqual(picture.info.size, CGSize(width: 400, height: 200))
+            XCTAssertEqual(F.colors(picture.image), "红绿蓝黄", "\(orientation)")
+            // 系统自己转正的结果作对照
+            let system = CGImageSourceCreateThumbnailAtIndex(CGImageSourceCreateWithURL(url as CFURL, nil)!, 0, [kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceCreateThumbnailWithTransform: true] as CFDictionary)!
+            XCTAssertEqual(F.colors(system), "红绿蓝黄")
+            // 无损旋转：只改方向标记
+            let turned = try export(url, edited { $0.turnRight() }, .jpeg, "t\(orientation).jpg", quality: nil)
+            XCTAssertEqual(F.colors(try XCTUnwrap(ImageDecoder.load(turned)).image), "蓝红黄绿", "\(orientation)")
+            XCTAssertEqual(try image(turned).width, raw.width)
+        }
+    }
+
+    func testRotatedPhotoKeepsMetadataAfterCropping() throws {
+        let raw = try XCTUnwrap(PictureCrop.apply(edited { $0.turnLeft() }, to: F.quadrants(400, 200, space: CGColorSpace.displayP3)))
+        var values = F.camera
+        values[kCGImagePropertyOrientation] = 6
+        let id = UUID().uuidString
+        values[kCGImagePropertyMakerAppleDictionary] = ["17": id]
+        let url = F.write([raw], "public.jpeg", to: file("six.jpg"), values)
+        XCTAssertEqual(F.colors(try XCTUnwrap(ImageDecoder.load(url)).image), "红绿蓝黄")
+        let half = edited { $0.crop = CGRect(x: 0.5, y: 0, width: 0.5, height: 1) }
+        for (format, name) in [(PictureFormat.jpeg, "c.jpg"), (.heic, "c.heic"), (.png, "c.png"), (.tiff, "c.tiff"), (.avif, "c.avif")] {
+            let target = try export(url, half, format, name), out = properties(target)
+            XCTAssertEqual(F.colors(try image(target)), "绿绿黄黄", name)
+            XCTAssertEqual([out[kCGImagePropertyPixelWidth] as? Int, out[kCGImagePropertyPixelHeight] as? Int], [200, 200], name)
+            XCTAssertEqual(out[kCGImagePropertyOrientation] as? Int ?? 1, 1, name)
+            let exif = out[kCGImagePropertyExifDictionary] as? [CFString: Any], tiff = out[kCGImagePropertyTIFFDictionary] as? [CFString: Any], gps = out[kCGImagePropertyGPSDictionary] as? [CFString: Any]
+            XCTAssertEqual(exif?[kCGImagePropertyExifDateTimeOriginal] as? String, "2026:05:01 08:30:00", name)
+            XCTAssertEqual(exif?[kCGImagePropertyExifFNumber] as? Double ?? 0, 1.8, accuracy: 0.001, name)
+            XCTAssertEqual(tiff?[kCGImagePropertyTIFFModel] as? String, "测试相机 1", name)
+            XCTAssertEqual(gps?[kCGImagePropertyGPSLatitude] as? Double ?? 0, 31.2304, accuracy: 0.001, name)
+            XCTAssertEqual(out[kCGImagePropertyProfileName] as? String, "Display P3", name)
+            if format == .jpeg || format == .heic { XCTAssertEqual((out[kCGImagePropertyMakerAppleDictionary] as? [String: Any])?["17"] as? String, id, name) }
+        }
+    }
+
+    func testGainMapFollowsTheCrop() throws {
+        let url = F.write([F.quadrants(400, 200)], "public.heic", to: file("hdr.heic"), each: F.gainMap(200, 100))
+        let picture = try XCTUnwrap(ImageDecoder.load(url))
+        XCTAssertTrue(picture.info.isHDR)
+        XCTAssertFalse(picture.info.showsHDR)
+        let bright = try XCTUnwrap(ImageDecoder.load(url, hdr: true))
+        XCTAssertGreaterThan(bright.image.bitsPerComponent, 8)
+        XCTAssertGreaterThan(try XCTUnwrap(PictureCrop.apply(edited { $0.turnRight() }, to: bright.image)).bitsPerComponent, 8)
+        func map(_ url: URL) throws -> (Int, Int, [UInt8]) {
+            let source = try XCTUnwrap(CGImageSourceCreateWithURL(url as CFURL, nil)), info = try XCTUnwrap(ImageDecoder.gainMaps(source, 0).first?.info)
+            let about = try XCTUnwrap(info[kCGImageAuxiliaryDataInfoDataDescription] as? [String: Any])
+            return (about["Width"] as! Int, about["Height"] as! Int, [UInt8](info[kCGImageAuxiliaryDataInfoData] as! Data))
+        }
+        // 右半边再转 90°：上面是左下角的 220，下面是右上角的 100 —— 增益图跟着画面走
+        let target = try export(url, edited { $0.crop = CGRect(x: 0.5, y: 0, width: 0.5, height: 1); $0.turnRight() }, .heic, "hdr2.heic")
+        XCTAssertEqual(F.colors(try image(target)), "黄绿黄绿")
+        let (width, height, bytes) = try map(target), row = bytes.count / height
+        XCTAssertEqual([width, height], [100, 100])
+        XCTAssertEqual(Double(bytes[row * 50 + 10]), 220, accuracy: 8)
+        XCTAssertEqual(Double(bytes[row * 50 + 90]), 100, accuracy: 8)
+        // 只旋转时走无损路径，增益图还在
+        let turned = try export(url, edited { $0.turnRight() }, .heic, "hdr3.heic", quality: nil)
+        XCTAssertEqual(try map(turned).0, 200)
+        XCTAssertEqual(F.colors(try XCTUnwrap(ImageDecoder.load(turned)).image), "蓝红黄绿")
+    }
+
+    // MARK: 格式
+
+    func testTransparencyTurnsWhiteInJPEG() throws {
+        let url = F.write([F.quadrants(200, 200, alpha: true)], "public.png", to: file("a.png"))
+        XCTAssertEqual(F.color(try image(url), 0.5, 0.5), "空")
+        XCTAssertEqual(F.color(try image(export(url, Edit(), .jpeg, "a.jpg")), 0.5, 0.5), "白")
+        XCTAssertEqual(F.color(try image(export(url, Edit(), .bmp, "a.bmp")), 0.5, 0.5), "白")
+        for (format, name) in [(PictureFormat.png, "b.png"), (.heic, "b.heic"), (.tiff, "b.tiff"), (.avif, "b.avif"), (.gif, "b.gif")] {
+            let target = try image(export(url, edited { $0.turnRight() }, format, name))
+            XCTAssertEqual(F.colors(target), "蓝红黄绿", name)
+            XCTAssertEqual(F.color(target, 0.5, 0.5), "空", name)
+        }
+    }
+
+    func testUnwritableFormatsFailHonestly() throws {
+        let url = F.write([F.quadrants(20, 20)], "public.png", to: file("a.png")), target = file("a.webp")
+        guard !PictureFormat.webp.isWritable else { return }
+        XCTAssertThrowsError(try export(url, Edit(), .webp, "a.webp")) { XCTAssertTrue($0.localizedDescription.contains("WebP")) }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: target.path))
+    }
+
+    func testQualityAndResizeShrinkTheFile() throws {
+        let url = F.write([try image(URL(fileURLWithPath: "/System/Library/CoreServices/DefaultDesktop.heic"))], "public.jpeg", to: file("big.jpg"))
+        let picture = try XCTUnwrap(ImageDecoder.load(url))
+        func bytes(_ quality: Double, _ edit: Edit = Edit()) throws -> Int { try PictureWriter.encode(picture.content, info: picture.info, edit: edit, format: .jpeg, quality: quality).count }
+        XCTAssertLessThan(try bytes(0.3), try bytes(0.9) / 2)
+        let small = edited { $0.size = CGSize(width: 320, height: 200) }
+        XCTAssertLessThan(try bytes(0.9, small), try bytes(0.9) / 10)
+    }
+
+    func testDeepColorSurvivesEditing() throws {
+        let url = F.write([F.quadrants(80, 40, deep: true)], "public.png", to: file("deep.png"))
+        XCTAssertEqual(properties(try export(url, edited { $0.turnRight() }, .png, "deep2.png"))[kCGImagePropertyDepth] as? Int, 16)
+    }
+
+    func testAnimationAndPagesSurviveEditing() throws {
+        let frames = [F.quadrants(80, 40), PictureCrop.apply(edited { $0.flipHorizontal() }, to: F.quadrants(80, 40))!, F.quadrants(80, 40)]
+        let gif = F.write(frames, "com.compuserve.gif", to: file("a.gif"), [kCGImagePropertyGIFDictionary: [kCGImagePropertyGIFDelayTime: 0.2]], global: [kCGImagePropertyGIFDictionary: [kCGImagePropertyGIFLoopCount: 0]])
+        XCTAssertTrue(try XCTUnwrap(ImageDecoder.load(gif)).info.isAnimated)
+        let turned = try export(gif, edited { $0.turnRight() }, .gif, "b.gif", quality: nil)
+        let info = try XCTUnwrap(ImageDecoder.load(turned)).info
+        XCTAssertEqual(info.pages, 3)
+        XCTAssertTrue(info.isAnimated)
+        XCTAssertEqual(F.colors(try image(turned, 0)), "蓝红黄绿")
+        XCTAssertEqual(F.colors(try image(turned, 1)), "黄绿蓝红")
+        XCTAssertEqual((properties(turned, 1)[kCGImagePropertyGIFDictionary] as? [CFString: Any])?[kCGImagePropertyGIFUnclampedDelayTime] as? Double ?? 0, 0.2, accuracy: 0.01)
+
+        // 多页 TIFF 只改正在看的那一页
+        let tiff = F.write([F.quadrants(80, 40), F.quadrants(60, 30), F.quadrants(40, 20)], "public.tiff", to: file("a.tiff"))
+        let second = try XCTUnwrap(ImageDecoder.load(tiff, page: 1))
+        XCTAssertEqual([second.info.page, second.info.pages], [1, 3])
+        XCTAssertFalse(second.info.isAnimated)
+        try PictureWriter.write(tiff, info: second.info, edit: edited { $0.turnRight() }, format: .tiff, quality: nil, to: tiff)
+        XCTAssertEqual(try (0..<3).map { [try image(tiff, $0).width, try image(tiff, $0).height] }, [[80, 40], [30, 60], [40, 20]])
+        XCTAssertEqual(F.colors(try image(tiff, 1)), "蓝红黄绿")
+    }
+
+    func testAllReadableFormatsOpen() throws {
+        let base = F.quadrants(120, 60)
+        for (type, name) in [("public.png", "a.png"), ("public.jpeg", "a.jpg"), ("public.heic", "a.heic"), ("public.avif", "a.avif"), ("public.tiff", "a.tif"), ("com.microsoft.bmp", "a.bmp"), ("com.compuserve.gif", "a.gif"), ("com.adobe.photoshop-image", "a.psd")] {
+            let picture = try XCTUnwrap(ImageDecoder.load(F.write([base], type, to: file(name))), name)
+            XCTAssertEqual(F.colors(picture.image), "红绿蓝黄", name)
+            XCTAssertEqual(picture.info.size, CGSize(width: 120, height: 60), name)
+        }
+        // 图标里有多个尺寸，默认显示最大的
+        let icon = try XCTUnwrap(ImageDecoder.load(F.write([F.quadrants(16, 16), F.quadrants(256, 256), F.quadrants(32, 32)], "com.apple.icns", to: file("a.icns"))))
+        XCTAssertEqual(icon.info.size.width, 256)
+        XCTAssertEqual(try XCTUnwrap(ImageDecoder.load(F.write([F.quadrants(16, 16), F.quadrants(64, 64)], "com.microsoft.ico", to: file("a.ico")))).info.size.width, 64)
+        try Data("不是图片".utf8).write(to: file("bad.png"))
+        XCTAssertNil(ImageDecoder.load(file("bad.png")))
+    }
+
+    func testLargePictureStartsWithPreview() throws {
+        let url = F.write([F.quadrants(4000, 3000)], "public.heic", to: file("large.heic"))
+        let start = Date(), picture = try XCTUnwrap(ImageDecoder.load(url)), took = Date().timeIntervalSince(start)
+        XCTAssertFalse(picture.isFull)
+        XCTAssertEqual(picture.image.width, ImageDecoder.previewLimit)
+        XCTAssertEqual(picture.info.size, CGSize(width: 4000, height: 3000))
+        XCTAssertEqual(try XCTUnwrap(ImageDecoder.full(picture)).width, 4000)
+        XCTAssertLessThan(took, 1)
+        // 预览图上的编辑与原图一致
+        let edit = edited { $0.crop = CGRect(x: 0.5, y: 0.5, width: 0.5, height: 0.5); $0.size = CGSize(width: 1000, height: 750) }
+        XCTAssertEqual(try XCTUnwrap(PictureCrop.apply(edit, to: picture.image, scale: 0.64)).width, 640)
+    }
+
+    func testRawPreviewIsLocated() throws {
+        let jpeg = try Data(contentsOf: F.write([F.quadrants(1200, 900)], "public.jpeg", to: file("p.jpg")))
+        func word(_ value: Int, _ bytes: Int) -> Data { Data((0..<bytes).map { UInt8(value >> (8 * $0) & 0xFF) }) }
+        func entry(_ tag: Int, _ value: Int) -> Data { word(tag, 2) + word(4, 2) + word(1, 4) + word(value, 4) }
+        // 主目录指向子目录，子目录里是预览图。偏移：头 8，主目录 8…26，子目录 26…56
+        let head = Data("II".utf8) + word(42, 2) + word(8, 4)
+        let main = word(1, 2) + entry(330, 26) + word(0, 4), sub = word(2, 2) + entry(513, 56) + entry(514, jpeg.count) + word(0, 4)
+        let raw = head + main + sub + jpeg
+        XCTAssertEqual(RawPreview.locate(raw), 56..<56 + jpeg.count)
+        try raw.write(to: file("a.dng"))
+        XCTAssertEqual(F.colors(try XCTUnwrap(RawPreview.image(file("a.dng"), orientation: 6, limit: 1000))), "蓝红黄绿")
+        // 截断、自指的目录都不会越界或死循环
+        for length in stride(from: 0, to: 60, by: 7) { XCTAssertNil(RawPreview.locate(raw.prefix(length) + Data(count: 101))) }
+        XCTAssertNil(RawPreview.locate(head + word(1, 2) + entry(330, 8) + word(8, 4) + Data(count: 200)))
+    }
+
+    // MARK: 会话
+
+    @MainActor private func wait(_ label: String, _ check: @escaping () -> Bool) async {
+        for _ in 0..<500 where !check() { try? await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertTrue(check(), label)
+    }
+
+    @MainActor func testAnimationPlaysPausesAndFollowsEdits() async throws {
+        let frames = try (0..<4).map { index in try XCTUnwrap(PictureCrop.apply(edited { for _ in 0..<index { $0.turnRight(); $0.turnRight() } }, to: F.quadrants(80, 40))) }
+        let session = ImageSession(url: F.write(frames, "com.compuserve.gif", to: file("a.gif"), [kCGImagePropertyGIFDictionary: [kCGImagePropertyGIFDelayTime: 0.05]], global: [kCGImagePropertyGIFDictionary: [kCGImagePropertyGIFLoopCount: 0]]))
+        await wait("打开") { session.picture != nil }
+        var seen: Set<String> = []
+        func current() -> String { session.stage.canvas.picture.image?.cgImage(forProposedRect: nil, context: nil, hints: nil).map(F.colors) ?? "" }
+        await wait("两种画面都出现") { seen.insert(current()); return seen.isSuperset(of: ["红绿蓝黄", "黄蓝绿红"]) }
+        session.togglePlaying()
+        try await Task.sleep(for: .milliseconds(150))
+        let still = session.stage.canvas.picture.image
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertTrue(session.stage.canvas.picture.image === still)
+        session.change { $0.turnRight() }
+        session.togglePlaying()
+        seen = []
+        await wait("播放时带着旋转") { seen.insert(current()); return seen.isSuperset(of: ["蓝红黄绿", "绿黄红蓝"]) }
+        XCTAssertEqual(session.size, CGSize(width: 40, height: 80))
+    }
+
+    @MainActor func testStepsUndoAndOverwrite() async throws {
+        for (index, name) in ["1.png", "2.jpg", "10.png"].enumerated() { F.write([F.quadrants(200 + index * 20, 100)], name.hasSuffix("jpg") ? "public.jpeg" : "public.png", to: file(name)) }
+        let session = ImageSession(url: file("1.png"))
+        await wait("列表") { session.siblings.count == 3 && session.picture != nil }
+        session.step(1)
+        await wait("第二张") { session.picture?.url.lastPathComponent == "2.jpg" && !session.loading }
+        session.step(1)
+        await wait("第三张") { session.picture?.url.lastPathComponent == "10.png" && !session.loading }
+        // 正在看的文件被删掉后，仍能接着往回看
+        try FileManager.default.removeItem(at: file("10.png"))
+        session.step(-1)
+        await wait("退回") { session.picture?.url.lastPathComponent == "2.jpg" && !session.loading }
+        session.change { $0.turnRight() }
+        session.change { $0.crop = CGRect(x: 0, y: 0, width: 1, height: 0.5) }
+        XCTAssertEqual(session.size, CGSize(width: 100, height: 110))
+        XCTAssertTrue(session.hasUnsavedChanges && session.canOverwrite)
+        session.undo(redo: false)
+        XCTAssertEqual(session.size, CGSize(width: 100, height: 220))
+        session.undo(redo: true)
+        // 另存后原图不动，也不再算未保存
+        try await session.export(to: file("copy.png"), format: .png, quality: 1)
+        XCTAssertEqual(F.colors(try image(file("copy.png"))), "蓝红蓝红")
+        XCTAssertEqual(try image(file("2.jpg")).width, 220)
+        try await session.overwrite()
+        XCTAssertFalse(session.hasUnsavedChanges)
+        XCTAssertTrue(session.undoStack.isEmpty)
+        XCTAssertEqual(F.colors(try image(file("2.jpg"))), "蓝红蓝红")
+        XCTAssertEqual(session.picture?.info.size, CGSize(width: 100, height: 110))
+    }
+
+    // MARK: SVG
+
+    @MainActor func testVectorIgnoresScriptsAndNeverConnects() async throws {
+        let listener = try NWListener(using: .tcp, on: .any)
+        let hits = OSAllocatedUnfairLock(initialState: 0)
+        listener.newConnectionHandler = { connection in hits.withLock { $0 += 1 }; connection.cancel() }
+        listener.start(queue: .global())
+        defer { listener.cancel() }
+        await wait("端口") { (listener.port?.rawValue ?? 0) > 0 }
+        let address = "http://127.0.0.1:\(listener.port!.rawValue)/x.png"
+        try """
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 100" width="200" height="100" onload="this.remove()"><script>document.documentElement.remove()</script>
+        <rect width="100" height="50" fill="red"/><rect x="100" width="100" height="50" fill="lime"/><rect y="50" width="100" height="50" fill="blue"/><image href="\(address)" width="9" height="9"/></svg>
+        """.write(to: file("a.svg"), atomically: true, encoding: .utf8)
+        let image = await VectorView.rasterize(file("a.svg"))
+        XCTAssertEqual(F.colors(try XCTUnwrap(image)), "红绿蓝空")
+        XCTAssertEqual(image?.width, 1024)
+        // 没有内容策略的网页也要被拦截规则挡住；普通网页视图作对照，确认这个地址本来连得上
+        let page = "<img src='\(address)'>"
+        let offline = await OfflineWebView.make(handler: FileSchemeHandler())
+        offline.loadHTMLString(page, baseURL: nil)
+        try await Task.sleep(for: .milliseconds(600))
+        XCTAssertEqual(hits.withLock { $0 }, 0)
+        let plain = WKWebView()
+        plain.loadHTMLString(page, baseURL: nil)
+        await wait("对照") { hits.withLock { $0 } > 0 }
+    }
+
+    // MARK: 文件夹
+
+    func testFolderOrderMatchesFinder() throws {
+        for name in ["图10.png", "图2.png", "图1.jpg", "b.heic", "B1.gif", "说明.txt", ".隐藏.png", "clip.mov"] { try Data("x".utf8).write(to: file(name)) }
+        let list = FolderPictures.list(beside: file("图2.png")).map(\.lastPathComponent)
+        // 中文和字母谁在前随系统语言，组内按数字大小
+        XCTAssertEqual(list.filter { $0.hasPrefix("图") }, ["图1.jpg", "图2.png", "图10.png"])
+        XCTAssertEqual(list.filter { !$0.hasPrefix("图") }, ["b.heic", "B1.gif"])
+        XCTAssertEqual(FolderPictures.index(of: file("图2.png"), in: FolderPictures.list(beside: file("图2.png"))), list.firstIndex(of: "图2.png"))
+        let home = URL(fileURLWithPath: "/Users/someone")
+        XCTAssertTrue(FolderPictures.asksPermission(home.appendingPathComponent("Downloads/a/b.png"), home: home))
+        XCTAssertFalse(FolderPictures.asksPermission(home.appendingPathComponent("Work/b.png"), home: home))
+    }
+
+    // MARK: 实况照片
+
+    func testLivpUnpacksWithoutEscapingItsFolder() async throws {
+        let pair = try await F.livePair(folder, "IMG_1")
+        for stored in [true, false] {
+            let livp = file(stored ? "a.livp" : "b.livp")
+            try F.zip([pair.still, pair.movie], to: livp, stored: stored)
+            var picture: LoadedPicture? = try XCTUnwrap(ImageDecoder.load(livp))
+            let live = try XCTUnwrap(picture?.live), unpacked = live.still.deletingLastPathComponent()
+            XCTAssertEqual(try Data(contentsOf: live.still), try Data(contentsOf: pair.still))
+            XCTAssertEqual(try Data(contentsOf: live.movie), try Data(contentsOf: pair.movie))
+            XCTAssertEqual(F.colors(try XCTUnwrap(picture).image), "红绿蓝黄")
+            XCTAssertEqual(picture?.url, livp)
+            let matches = await live.isPaired()
+            XCTAssertTrue(matches)
+            withExtendedLifetime(live) { picture = nil }
+            XCTAssertNotEqual(unpacked, folder)
+        }
+        // 用完后临时目录要删掉
+        let folderLeft: URL = try { let live = try LivePair.unpack(file("a.livp")); return live.still.deletingLastPathComponent() }()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: folderLeft.path))
+        // 路径里带 .. 的条目按扩展名落到自己的目录里
+        let evil = try Data(contentsOf: file("a.livp"))
+        try Data(evil.map { $0 }).replacing("IMG_1.heic", with: "../_1.heic").write(to: file("evil.livp"))
+        let live = try LivePair.unpack(file("evil.livp"))
+        XCTAssertEqual(live.still.lastPathComponent, "photo.heic")
+        try Data(evil.prefix(evil.count / 2)).write(to: file("cut.livp"))
+        XCTAssertThrowsError(try LivePair.unpack(file("cut.livp")))
+        XCTAssertNil(ImageDecoder.load(file("cut.livp")))
+    }
+
+    func testNeighbourMovieAndExports() async throws {
+        let pair = try await F.livePair(folder, "IMG_2"), plain = try await F.livePair(folder, "IMG_3", paired: false)
+        let live = try XCTUnwrap(LivePair.beside(pair.still)), loose = try XCTUnwrap(LivePair.beside(plain.still))
+        let (first, second) = (await live.isPaired(), await loose.isPaired())
+        XCTAssertTrue(first)
+        XCTAssertFalse(second)
+        XCTAssertNil(LivePair.beside(F.write([F.quadrants(20, 20)], "public.jpeg", to: file("alone.jpg"))))
+        try await LiveExport.gif(live.movie, to: file("live.gif"))
+        let gif = try XCTUnwrap(ImageDecoder.load(file("live.gif")))
+        XCTAssertEqual(gif.info.pages, 18)
+        XCTAssertTrue(gif.info.isAnimated)
+        XCTAssertEqual(F.colors(gif.image), "红绿蓝黄")
+        try LiveExport.movie(live.movie, to: file("live.mov"))
+        let length = try await AVURLAsset(url: file("live.mov")).load(.duration).seconds
+        XCTAssertEqual(length, 1.5, accuracy: 0.05)
+    }
+
+    @MainActor func testBothPlayersWork() async throws {
+        let pair = try await F.livePair(folder, "IMG_4"), plain = try await F.livePair(folder, "IMG_5", paired: false)
+        let system = LivePlayer(try XCTUnwrap(LivePair.beside(pair.still))), fallback = LivePlayer(try XCTUnwrap(LivePair.beside(plain.still)))
+        (system.muted, fallback.muted) = (true, true)
+        let (first, second) = (await system.prepare(), await fallback.prepare())
+        XCTAssertTrue(first && second)
+        XCTAssertNotNil(system.system?.livePhoto)
+        XCTAssertEqual(system.system?.isMuted, true)
+        XCTAssertNil(fallback.system)
+        XCTAssertEqual(fallback.player?.isMuted, true)
+        let ended = expectation(description: "播完")
+        fallback.onEnd = { ended.fulfill() }
+        fallback.play()
+        await fulfillment(of: [ended], timeout: 6)
+        XCTAssertTrue(fallback.isHidden)
+    }
+
+    // MARK: 信息和写盘
+
+    func testDetailsAreReadable() {
+        let groups = PictureDetails.groups(F.camera, info: PictureInfo(type: .heic, size: CGSize(width: 4032, height: 3024), isHDR: true))
+        let rows = Dictionary(uniqueKeysWithValues: groups.flatMap(\.rows).map { ($0.name, $0.value) })
+        XCTAssertEqual(rows["时间"], "2026-05-01 08:30:00")
+        XCTAssertEqual(rows["相机"], "Apple 测试相机 1")
+        XCTAssertEqual(rows["焦距"], "6.86 mm（等效 24 mm）")
+        XCTAssertEqual(rows["光圈"], "ƒ/1.8")
+        XCTAssertEqual(rows["快门"], "1/250 秒")
+        XCTAssertEqual(rows["ISO"], "64")
+        XCTAssertEqual(rows["尺寸"], "4032 × 3024")
+        XCTAssertEqual(rows["像素"], "1219 万")
+        XCTAssertEqual(rows["纬度"], "31.23040° N")
+        XCTAssertEqual(rows["动态范围"], "HDR")
+        XCTAssertEqual(PictureDetails.shutter(2.5), "2.5 秒")
+        XCTAssertEqual(PictureDetails.groups([:], info: PictureInfo(size: CGSize(width: 1, height: 1))).map(\.title), ["图片"])
+    }
+
+    func testFailedWriteLeavesTheOriginalAlone() throws {
+        let url = F.write([F.quadrants(40, 20)], "public.jpeg", to: file("keep.jpg")), before = try Data(contentsOf: url)
+        XCTAssertThrowsError(try PictureWriter.replace(url) { _ in false })
+        XCTAssertThrowsError(try PictureWriter.replace(url) { try Data("半截".utf8).write(to: $0); throw CocoaError(.fileWriteOutOfSpace) })
+        XCTAssertEqual(try Data(contentsOf: url), before)
+        let info = try XCTUnwrap(ImageDecoder.load(url)).info
+        try PictureWriter.write(url, info: info, edit: edited { $0.crop = CGRect(x: 0, y: 0, width: 0.5, height: 1) }, format: .jpeg, quality: nil, to: url)
+        XCTAssertEqual(try image(url).width, 20)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder.path), ["keep.jpg"])
+    }
+
+    @MainActor func testMarkdownAssetsNeverOverwrite() throws {
+        let document = file("文稿.md")
+        let paths = try (0..<3).map { _ in try MarkdownTarget.store(Data("x".utf8), name: "图 1", ext: "png", beside: document) }
+        XCTAssertEqual(paths, ["assets/图 1.png", "assets/图 1-2.png", "assets/图 1-3.png"])
+        XCTAssertEqual(MarkdownTarget.path(for: file("a/b.png"), beside: document), "a/b.png")
+        XCTAssertNil(MarkdownTarget.path(for: URL(fileURLWithPath: "/System/b.png"), beside: document))
+    }
+
+    @MainActor func testUndoAndRescale() {
+        let source = CGSize(width: 400, height: 200)
+        var edit = edited { $0.size = CGSize(width: 200, height: 100) }
+        let next = edited { $0.crop = CGRect(x: 0, y: 0, width: 0.5, height: 1) }.rescaled(from: edit, source: source)
+        XCTAssertEqual(next.size, CGSize(width: 100, height: 100))
+        edit.turnRight()
+        XCTAssertEqual(edit.output(source), CGSize(width: 100, height: 200))
+    }
+}
+
+private extension Data {
+    func replacing(_ old: String, with new: String) -> Data {
+        var data = self
+        while let range = data.range(of: Data(old.utf8)) { data.replaceSubrange(range, with: Data(new.utf8)) }
+        return data
+    }
+}

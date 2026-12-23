@@ -145,6 +145,11 @@ final class WorkspaceTests: XCTestCase {
         for path in ["../秘密.txt", "/../秘密.txt", "a/../../秘密.txt", "链接.txt"] { XCTAssertNil(FileSchemeHandler.resolve(path, in: site), path) }
     }
 
+    @MainActor func testOfflineRulesReallyCompile() async {
+        await OfflineWebView.prepare()
+        XCTAssertTrue(OfflineWebView.isBlocking)
+    }
+
     func testJSONToolsKeepNumbersAndOrder() throws {
         let text = "{\"b\":1,\"a\":[1.50,{}, []],\"n\":12345678901234567890,\"s\":\"a\\\"{,:\\u4e2d\"}"
         let formatted = try JSONText.format(text)

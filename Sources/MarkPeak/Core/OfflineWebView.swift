@@ -8,6 +8,9 @@ enum OfflineWebView {
     // 规则的正则不支持 | ，每种协议单独一条，否则整份规则编译失败、等于没拦
     private static let block = "[" + ["https?", "wss?", "ftp"].map { #"{"trigger":{"url-filter":"^\#($0)://"},"action":{"type":"block"}}"# }.joined(separator: ",") + "]"
 
+    /// 规则真的生效了。编译失败时只剩页面自带的安全策略，测试要能发现
+    static var isBlocking: Bool { rules != nil }
+
     /// 编译一次，之后直接复用
     static func prepare() async {
         guard rules == nil else { return }

@@ -1,7 +1,7 @@
 import Compression
 import Foundation
 
-/// 只读取 zip 里的个别文件（docx、pptx 都是 zip）。支持不压缩和 deflate 两种，够用于 Office 文档
+/// 只读取 zip 里的个别文件：docx、pptx 和实况照片 .livp 都是 zip。支持不压缩和 deflate 两种
 struct ZipReader {
     struct Entry { let name: String; let method: UInt16; let packed: Int; let size: Int; let offset: Int }
     private let data: Data
@@ -55,5 +55,36 @@ struct ZipReader {
             }
         }
         return written == entry.size ? output : nil
+    }
+
+    /// 边解边写，实际大小超过目录里写的就停下
+    func extract(_ entry: Entry, to target: URL) throws {
+        func number(_ offset: Int) throws -> Int {
+            guard offset + 2 <= data.count else { throw CocoaError(.fileReadCorruptFile) }
+            return Int(data[data.startIndex + offset]) | Int(data[data.startIndex + offset + 1]) << 8
+        }
+        let start = entry.offset + 30 + (try number(entry.offset + 26)) + (try number(entry.offset + 28))
+        guard start + entry.packed <= data.count else { throw CocoaError(.fileReadCorruptFile) }
+        let packed = data[data.startIndex + start..<data.startIndex + start + entry.packed]
+        guard FileManager.default.createFile(atPath: target.path, contents: nil) else { throw CocoaError(.fileWriteUnknown) }
+        let file = try FileHandle(forWritingTo: target)
+        defer { try? file.close() }
+        switch entry.method {
+        case 0: try file.write(contentsOf: packed)
+        case 8:
+            var offset = packed.startIndex, written = 0
+            let filter = try InputFilter(.decompress, using: .zlib) { (length: Int) -> Data? in
+                let next = min(packed.endIndex, offset + length)
+                defer { offset = next }
+                return offset < next ? packed[offset..<next] : nil
+            }
+            while let chunk = try filter.readData(ofLength: 1 << 18), !chunk.isEmpty {
+                written += chunk.count
+                guard written <= entry.size else { throw CocoaError(.fileReadCorruptFile) }
+                try file.write(contentsOf: chunk)
+            }
+            guard written == entry.size else { throw CocoaError(.fileReadCorruptFile) }
+        default: throw CocoaError(.fileReadCorruptFile)
+        }
     }
 }

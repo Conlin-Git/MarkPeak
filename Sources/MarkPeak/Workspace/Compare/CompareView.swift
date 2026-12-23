@@ -73,7 +73,7 @@ struct CompareView: View {
                 name(left); Divider(); name(right)
             }.frame(height: 26)
             Divider()
-            if images { ImageCompare(left: left, right: right) } else if let failure {
+            if images { ImageCompareView(left: left, right: right).id([left, right]) } else if let failure {
                 ContentUnavailableView(failure, systemImage: "doc.on.doc")
             } else if let rows { DiffTable(rows: onlyChanges ? Self.focused(rows) : rows, target: Self.starts(rows).indices.contains(current) ? Self.starts(rows)[current] : nil) } else {
                 ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -130,14 +130,6 @@ struct CompareView: View {
         var keep = IndexSet()
         for index in rows.indices where rows[index].changed { keep.insert(integersIn: max(0, index - context)...min(rows.count - 1, index + context)) }
         return keep.map { rows[$0] }
-    }
-}
-
-private struct ImageCompare: View {
-    let left: URL
-    let right: URL
-    var body: some View {
-        HStack(spacing: 0) { QuickLookCanvas(url: left); Divider(); QuickLookCanvas(url: right) }
     }
 }
 
