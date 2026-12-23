@@ -247,6 +247,30 @@ final class ArchiveTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: preview.path))
     }
 
+    /// 异常退出留下的临时文件要清掉，还在运行的进程的不能动
+    func testSweepKeepsRunningProcesses() throws {
+        func start(_ tool: String, _ arguments: [String]) throws -> Process {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: tool)
+            process.arguments = arguments
+            try process.run()
+            return process
+        }
+        let gone = try start("/usr/bin/true", []), running = try start("/bin/sleep", ["60"])
+        defer { running.terminate() }
+        gone.waitUntilExit()
+        let mark = UUID().uuidString, mine = ArchiveCache()
+        let kept = ["\(running.processIdentifier)-\(mark)", "\(getpid())-\(mark)", "1-\(mark)"], removed = ["\(gone.processIdentifier)-\(mark)", "没有进程号\(mark)"]
+        for name in kept + removed { try FileManager.default.createDirectory(at: ArchiveCache.base.appendingPathComponent(name + "/a"), withIntermediateDirectories: true) }
+        defer { kept.forEach { try? FileManager.default.removeItem(at: ArchiveCache.base.appendingPathComponent($0)) } }
+        let slot = try mine.slot()
+        ArchiveCache.sweep()
+        let left = Set(try FileManager.default.contentsOfDirectory(atPath: ArchiveCache.base.path))
+        XCTAssertTrue(left.isSuperset(of: kept))
+        XCTAssertTrue(left.isDisjoint(with: removed))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: slot.path))
+    }
+
     func testChangedArchiveIsRefused() throws {
         try Self.zip([Self.text("a.txt", "1"), Self.text("b.txt", "2")]).write(to: file("c.zip"))
         let listing = try ArchiveReader.list(file("c.zip")), out = file("changed")

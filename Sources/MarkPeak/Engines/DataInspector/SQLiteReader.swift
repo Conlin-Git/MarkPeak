@@ -37,24 +37,23 @@ final class SQLiteReader: @unchecked Sendable {
     private var running: Int?
     private var serial = 0
     /// 有未合并的日志时复制一份来读，原目录里不会多出文件
-    private let copy: URL?
+    private let copy: (cache: ArchiveCache, file: URL)?
     /// 每页第一行的 rowid，翻页时从最近的一页往后数
     private var anchors: [String: [Int: Int64]] = [:]
 
-    init(_ url: URL) throws {
+    /// sharing：导出时另开一个连接，已经复制过就读同一份，不再复制
+    init(_ url: URL, sharing other: SQLiteReader? = nil) throws {
         let log = URL(fileURLWithPath: url.path + "-wal")
         let pending = ((try? log.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0) > 0
-        if pending {
-            let folder = FileManager.default.temporaryDirectory.appendingPathComponent("AnyPeak-SQLite-" + UUID().uuidString, isDirectory: true)
-            copy = folder
-            do {
-                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-                try FileManager.default.copyItem(at: url, to: folder.appendingPathComponent("data"))
-                try FileManager.default.copyItem(at: log, to: folder.appendingPathComponent("data-wal"))
-            } catch { try? FileManager.default.removeItem(at: folder); throw error }
-            guard sqlite3_open_v2(folder.appendingPathComponent("data").path, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_NOMUTEX, nil) == SQLITE_OK else { throw failure() }
+        if let shared = other?.copy { copy = shared } else if pending {
+            let cache = ArchiveCache(), file = try cache.slot().appendingPathComponent("data")
+            try FileManager.default.copyItem(at: url, to: file)
+            try FileManager.default.copyItem(at: log, to: URL(fileURLWithPath: file.path + "-wal"))
+            copy = (cache, file)
+        } else { copy = nil }
+        if let copy {
+            guard sqlite3_open_v2(copy.file.path, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_NOMUTEX, nil) == SQLITE_OK else { throw failure() }
         } else {
-            copy = nil
             // immutable：不加锁，也不建 -wal、-shm
             let address = "file:" + (url.path.addingPercentEncoding(withAllowedCharacters: CharacterSet(charactersIn: "?#%").inverted.intersection(.urlPathAllowed)) ?? url.path) + "?immutable=1"
             guard sqlite3_open_v2(address, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI | SQLITE_OPEN_NOMUTEX, nil) == SQLITE_OK else { throw failure() }
@@ -63,10 +62,7 @@ final class SQLiteReader: @unchecked Sendable {
         for setting in ["query_only=1", "trusted_schema=0", "cell_size_check=1", "temp_store=2", "mmap_size=0"] { sqlite3_exec(db, "PRAGMA " + setting, nil, nil, nil) }
     }
 
-    deinit {
-        sqlite3_close_v2(db)
-        if let copy { try? FileManager.default.removeItem(at: copy) }
-    }
+    deinit { sqlite3_close_v2(db) } // 副本在最后一个连接放掉时删除
 
     private func failure() -> Failure {
         let code = sqlite3_errcode(db), message = db.flatMap { sqlite3_errmsg($0) }.map { String(cString: $0) } ?? ""

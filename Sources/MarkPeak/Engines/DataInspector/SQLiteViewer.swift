@@ -141,10 +141,10 @@ final class SQLiteSession: ViewerSession {
         exported = 0
         defer { (exported, exporting) = (nil, nil) }
         do {
-            let url = url
+            let (url, reader) = (url, reader)
             // 单独开一个连接，导出时照常翻页
             let report: @Sendable (Int) -> Void = { [weak self] done in Task { @MainActor [weak self] in if self?.exported != nil { self?.exported = done } } }
-            let task = Task.detached(priority: .userInitiated) { try await SQLiteReader(url).export(query, to: target, progress: report) }
+            let task = Task.detached(priority: .userInitiated) { try await SQLiteReader(url, sharing: reader).export(query, to: target, progress: report) }
             exporting = task
             try await withTaskCancellationHandler { try await task.value } onCancel: { task.cancel() }
             shell.flash("已导出「\(target.lastPathComponent)」")
