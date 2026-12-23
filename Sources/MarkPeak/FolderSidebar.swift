@@ -135,7 +135,7 @@ struct FolderSidebar: View {
                 .menuIndicator(.hidden)
                 .fixedSize()
                 .accessibilityLabel("文件夹选项")
-                .help("文件夹选项")
+                .hint("文件夹选项")
         }
         .help(store.root.path)
         .padding(.horizontal, 12)

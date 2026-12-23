@@ -64,7 +64,7 @@ final class ResumeLayoutTests: WebScriptTestCase {
         try await check(#"""
           const photo = (line) => {
             MarkPeak.render('---\nresume: classic\n' + line + '\n---\n\n# 甲\n', 'file:///tmp/doc/', false, ++revision);
-            return decodeURIComponent(root.querySelector('.mp-photo')?.src ?? '无').replace('file:///tmp/doc/', '');
+            return decodeURIComponent(root.querySelector('.mp-photo img')?.src ?? '无').replace('file:///tmp/doc/', '');
           };
           expect('带 #', photo('photo: "证件照 #2.jpg"'), '证件照 #2.jpg');
           expect('带 # 和注释', photo("photo: '证件照 #2.jpg'   # 说明"), '证件照 #2.jpg');
@@ -277,7 +277,7 @@ final class ResumeExportTests: XCTestCase {
         XCTAssertNoThrow(try XMLDocument(contentsOf: unpacked.appendingPathComponent("word/styles.xml")))
         let xml = try String(contentsOf: unpacked.appendingPathComponent("word/document.xml"), encoding: .utf8)
         XCTAssertNoThrow(try XMLDocument(xmlString: xml))
-        for part in ["<w:tab/>", "w:val=\"right\"", "<w:tblLayout w:type=\"fixed\"/>", "证件照", "w:jc w:val=\"center\"", "2022.03 - 至今"] { XCTAssertTrue(xml.contains(part), part) }
+        for part in ["<w:tab/>", "w:val=\"right\"", "<w:tblLayout w:type=\"fixed\"/>", "形象照", "w:jc w:val=\"center\"", "2022.03 - 至今"] { XCTAssertTrue(xml.contains(part), part) }
         XCTAssertTrue(try String(contentsOf: unpacked.appendingPathComponent("word/styles.xml"), encoding: .utf8).contains("1E6B4F"))
         XCTAssertTrue(FileManager.default.fileExists(atPath: unpacked.appendingPathComponent("word/media/photo.jpeg").path))
 
@@ -307,7 +307,7 @@ final class ResumeExportTests: XCTestCase {
         session.usePhoto(source, in: folder)
         for _ in 0..<100 where written.isEmpty { try await Task.sleep(for: .milliseconds(20)) }
         let path = try XCTUnwrap(FrontMatter.value("photo", in: written))
-        XCTAssertTrue(path.hasPrefix("assets/证件照-"))
+        XCTAssertTrue(path.hasPrefix("assets/形象照-"))
         XCTAssertTrue(FileManager.default.fileExists(atPath: folder.appendingPathComponent(path).path))
     }
 }

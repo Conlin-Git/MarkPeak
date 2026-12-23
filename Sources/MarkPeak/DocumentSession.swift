@@ -1234,7 +1234,7 @@ final class DocumentSession: NSObject, ObservableObject {
             var article = "class=\"markpeak\""
             var page = ""
             if let cv = dict["cv"] as? [String: Any], let style = cv["style"] as? String, let vars = cv["vars"] as? String {
-                article = "class=\"markpeak mp-cv\" data-cv=\"\(Self.escapeHTML(style))\"\(cv["photo"] as? Bool == true ? " data-cv-photo" : "") style=\"\(Self.escapeHTML(vars))\""
+                article = "class=\"markpeak mp-cv\" data-cv=\"\(Self.escapeHTML(style))\"\(cv["photo"] as? Bool == true ? " data-cv-photo" : "")\(cv["left"] as? Bool == true ? " data-cv-left" : "") style=\"\(Self.escapeHTML(vars))\""
                 page = "\n@page { size: A4; margin: 0; }"
             }
             let title = (dict["title"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? self.exportBaseName
@@ -1592,11 +1592,16 @@ final class DocumentSession: NSObject, ObservableObject {
         setResume(resume == nil ? [("resume", ResumeState.Style.classic.rawValue), ("one-page", "true")] : [("resume", nil), ("one-page", nil)])
     }
 
+    /// 照片存在文稿旁边，没保存过的简历先保存再选
     func choosePhoto() {
-        guard let dir = fileURL?.deletingLastPathComponent() else { flash("请先保存简历，再选择证件照"); return }
+        guard let dir = fileURL?.deletingLastPathComponent() else {
+            guard let document = webView.window?.windowController?.document as? NSDocument else { flash("请先保存简历，再选择形象照"); return }
+            document.save(withDelegate: self, didSave: #selector(savedForPhoto(_:didSave:contextInfo:)), contextInfo: nil)
+            return
+        }
         let panel = NSOpenPanel()
         panel.allowedContentTypes = [.image]
-        panel.prompt = "用作证件照"
+        panel.prompt = "用作形象照"
         panel.directoryURL = dir
         let done: (NSApplication.ModalResponse) -> Void = { [weak self] response in
             guard response == .OK, let url = panel.url else { return }
@@ -1605,18 +1610,43 @@ final class DocumentSession: NSObject, ObservableObject {
         if let window = webView.window { panel.beginSheetModal(for: window, completionHandler: done) } else { done(panel.runModal()) }
     }
 
+    @objc private func savedForPhoto(_ document: NSDocument, didSave: Bool, contextInfo: UnsafeMutableRawPointer?) {
+        guard didSave, let url = document.fileURL else { return }
+        fileURL = url
+        // 等保存面板收起再打开下一个
+        DispatchQueue.main.async { [weak self] in self?.choosePhoto() }
+    }
+
+    /// 取景参数只对原来的照片有意义，换照片时一起清掉
+    static let photoCropKeys: [(key: String, value: String?)] = [("photo-zoom", nil), ("photo-rotate", nil), ("photo-position", nil)]
+
     /// 已经在文稿文件夹里的照片直接引用，其他位置的复制一份，换电脑或移动文件夹后仍能显示
     func usePhoto(_ url: URL, in dir: URL) {
         do {
             let relative = Self.relativePath(of: url, from: dir)
             if !relative.hasPrefix("..") {
-                setResume([("photo", relative)])
-            } else if let path = try storeImage(Data(contentsOf: url), in: dir, name: "证件照-" + UUID().uuidString.prefix(6)) {
-                setResume([("photo", path)])
+                setResume([("photo", relative)] + Self.photoCropKeys)
+            } else if let path = try storeImage(Data(contentsOf: url), in: dir, name: "形象照-" + UUID().uuidString.prefix(6)) {
+                setResume([("photo", path)] + Self.photoCropKeys)
             } else {
                 flash("不支持此图片或文件超过 25 MB")
             }
         } catch { flash("无法保存照片：" + error.localizedDescription) }
+    }
+
+    /// 拖动滑块时只更新画面，松手后由 savePhoto 写回
+    func tunePhoto(_ values: [String: Any]) {
+        webView.callAsyncJavaScript("MarkPeak.tunePhoto(values)", arguments: ["values": values], in: nil, in: .page, completionHandler: nil)
+    }
+
+    func savePhoto(width: Double, crop: PictureCrop.Photo, left: Bool) {
+        let place = (x: Int(crop.x.rounded()), y: Int(crop.y.rounded()))
+        setResume([("photo-width", "\(Int(width.rounded()))mm"),
+                   ("photo-zoom", crop.zoom > 1.004 ? String(format: "%g", (crop.zoom * 100).rounded() / 100) : nil),
+                   ("photo-rotate", crop.turn == 0 ? nil : String(format: "%g", crop.turn)),
+                   ("photo-position", place.x == 50 && place.y == 50 ? nil : "\(place.x)% \(place.y)%"),
+                   ("photo-shape", crop.shape == .rect ? nil : crop.shape.rawValue),
+                   ("photo-side", left ? "left" : nil)])
     }
 
     // MARK: 打开其他文稿

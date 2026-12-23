@@ -25,7 +25,7 @@ struct ResumeBar: View {
             .pickerStyle(.segmented)
             .labelsHidden()
             .fixedSize()
-            .help("简历样式")
+            .hint("简历样式")
             HStack(spacing: 5) {
                 ForEach(ResumeState.colors, id: \.hex) { color in
                     let selected = state.color.caseInsensitiveCompare(color.hex) == .orderedSame
@@ -38,18 +38,19 @@ struct ResumeBar: View {
                             .contentShape(Circle())
                     }
                     .buttonStyle(.plain)
-                    .help("主题色：\(color.name)")
+                    .hint("主题色：\(color.name)")
                     .accessibilityLabel("主题色 \(color.name)")
                     .accessibilityAddTraits(selected ? .isSelected : [])
                 }
             }
             Toggle("智能一页", isOn: Binding(get: { state.onePage }, set: { session.setResume([("one-page", $0 ? "true" : nil)]) }))
                 .toggleStyle(.checkbox)
-                .help("自动调整字号、行距和间距，把内容放进一页。正文最小 9 磅")
-            Button(state.photo.isEmpty ? "添加证件照…" : "证件照…") {
+                .hint("自动调整字号、行距和间距，把内容放进一页。正文最小 9 磅")
+            Button(state.photo.isEmpty ? "添加形象照…" : "形象照…") {
                 if state.photo.isEmpty { session.choosePhoto() } else { showsPhoto = true }
             }
-            .popover(isPresented: $showsPhoto, arrowEdge: .bottom) { PhotoOptions(session: session, width: state.photoWidth) { showsPhoto = false } }
+            .popover(isPresented: $showsPhoto, arrowEdge: .bottom) { PhotoOptions(session: session, state: state) { showsPhoto = false } }
+            .hint(state.photo.isEmpty ? "选择一张照片放在页头" : "调整形象照的大小、缩放、角度和形状")
             Menu(state.base.isEmpty ? "主简历" : state.job.isEmpty ? "岗位版本" : state.job) {
                 ForEach(versions) { version in
                     Toggle(version.title, isOn: Binding(get: { version.url.lastPathComponent == session.fileURL?.lastPathComponent },
@@ -59,14 +60,15 @@ struct ResumeBar: View {
                 ResumeVersionCommands(session: session)
             }
             .fixedSize()
-            .help("按岗位管理版本")
+            .hint("按岗位管理版本")
             Button("投递前检查…") { session.resumeSheet = .check }
+                .hint("检查联系方式、没替换的模板内容和页数，不联网")
             Spacer(minLength: 4)
             Text(state.status)
                 .font(.system(size: 12).monospacedDigit())
                 .foregroundStyle(state.overflow > 0 ? .orange : .secondary)
                 .lineLimit(1)
-                .help(state.overflow > 0 ? "已经压到最紧，需要删减一些内容" : "按 A4 纸计算")
+                .hint(state.overflow > 0 ? "已经压到最紧，需要删减一些内容" : "按 A4 纸计算")
         }
         .controlSize(.small)
         .padding(.horizontal, 14)
@@ -98,29 +100,81 @@ private struct ResumeVersionCommands: View {
     }
 }
 
-private struct PhotoOptions: View {
-    let session: DocumentSession
-    @State var width: Double
+/// 形象照：相框固定占位，缩放、旋转和取景都在框里进行，正文只避让相框
+struct PhotoOptions: View {
+    @ObservedObject var session: DocumentSession
+    @State private var width: Double
+    @State private var crop: PictureCrop.Photo
+    @State private var left: Bool
+    @State private var editing = false
     let close: () -> Void
 
+    init(session: DocumentSession, state: ResumeState, close: @escaping () -> Void) {
+        self.session = session
+        self.close = close
+        _width = State(initialValue: state.photoWidth)
+        _crop = State(initialValue: state.crop)
+        _left = State(initialValue: state.photoLeft)
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Text("宽度")
-                Slider(value: $width, in: 18...40) { editing in
-                    if !editing { session.setResume([("photo-width", "\(Int(width.rounded()))mm")]) }
+        VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 10) {
+                row("大小", $width, 18...40, "\(Int(width.rounded())) 毫米") { ["photoWidth": width.rounded()] }
+                row("缩放", $crop.zoom, 1...5, "\(Int((crop.zoom * 100).rounded()))%") { ["photoZoom": crop.zoom] }
+                row("旋转", Binding(get: { crop.turn }, set: { crop.turn = $0.rounded() }), -180...180, "\(Int(crop.turn))°") { ["photoTurn": crop.turn] }
+                HStack(spacing: 10) {
+                    Text("形状")
+                    Picker("形状", selection: Binding(get: { crop.shape }, set: { crop.shape = $0; save() })) {
+                        ForEach(PictureCrop.Photo.Shape.allCases) { Text($0.title).tag($0) }
+                    }.pickerStyle(.segmented).labelsHidden()
                 }
-                .frame(width: 150)
-                .accessibilityLabel("证件照宽度")
-                Text("\(Int(width.rounded())) 毫米").monospacedDigit().frame(width: 56, alignment: .trailing)
+                HStack(spacing: 10) {
+                    Text("位置")
+                    Picker("位置", selection: Binding(get: { left }, set: { left = $0; save() })) {
+                        Text("页头左侧").tag(true)
+                        Text("页头右侧").tag(false)
+                    }.pickerStyle(.segmented).labelsHidden()
+                }
             }
+            Text("编辑时点选页面上的照片，可以直接拖动取景。原图不会改动。")
+                .font(.system(size: 11)).foregroundStyle(.secondary)
             HStack {
                 Button("换一张…") { close(); session.choosePhoto() }
-                Button("移除") { close(); session.setResume([("photo", nil), ("photo-width", nil)]) }
+                Button("还原") { crop = PictureCrop.Photo(shape: crop.shape); save() }
+                    .disabled(crop == PictureCrop.Photo(shape: crop.shape))
+                Spacer()
+                Button("移除") {
+                    close()
+                    session.setResume([("photo", nil), ("photo-width", nil), ("photo-shape", nil), ("photo-side", nil)] + DocumentSession.photoCropKeys)
+                }
             }
         }
+        .font(.system(size: 12.5))
         .padding(16)
+        .frame(width: 330)
+        // 在页面上拖动或撤销后，面板跟着更新
+        .onChange(of: session.resume) { _, state in
+            guard !editing, let state else { return }
+            (width, crop, left) = (state.photoWidth, state.crop, state.photoLeft)
+        }
     }
+
+    private func row(_ title: String, _ value: Binding<Double>, _ range: ClosedRange<Double>, _ shown: String, _ live: @escaping () -> [String: Any]) -> some View {
+        HStack(spacing: 10) {
+            Text(title)
+            Slider(value: value, in: range) { active in
+                editing = active
+                if !active { save() }
+            }
+            .controlSize(.small)
+            .accessibilityLabel("形象照\(title)")
+            .onChange(of: value.wrappedValue) { if editing { session.tunePhoto(live()) } }
+            Text(shown).monospacedDigit().foregroundStyle(.secondary).frame(width: 50, alignment: .trailing)
+        }
+    }
+
+    private func save() { session.savePhoto(width: width, crop: crop, left: left) }
 }
 
 /// 「简历」菜单
@@ -143,7 +197,7 @@ private struct ResumeDocumentCommands: View {
         Toggle("用简历样式排版", isOn: Binding(get: { session.resume != nil }, set: { _ in session.toggleResume() }))
         Toggle("智能一页", isOn: Binding(get: { session.resume?.onePage == true }, set: { session.setResume([("one-page", $0 ? "true" : nil)]) }))
             .disabled(session.resume == nil)
-        Button("选择证件照…") { session.choosePhoto() }.disabled(session.resume == nil)
+        Button("选择形象照…") { session.choosePhoto() }.disabled(session.resume == nil)
         Divider()
         Button("投递前检查…") { session.resumeSheet = .check }.disabled(session.resume == nil)
         ResumeVersionCommands(session: session)

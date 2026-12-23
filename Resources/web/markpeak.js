@@ -291,7 +291,7 @@
   const HTML_TAG = /^<(\/?)([a-z][a-z0-9-]*)(?:\s[\s\S]*)?\/?>$/i;
   const COMMENT = /^<!--(?:(?!-->)[\s\S])*-->$/;
   // 独立成块也不会影响其他块的 HTML
-  const isPlainHtml = (raw) => COMMENT.test(raw) || /^<(?:br|hr|img)\b[^<>]*>$/i.test(raw);
+  const isPlainHtml = (raw) => COMMENT.test(raw) || /^<(?:br|hr|img)\b[^<>]*>$/i.test(raw) || !!soloHtml(raw);
 
   md.core.ruler.before('text_join', 'markpeak_inline_html', (state) => {
     for (const block of state.tokens) {
@@ -378,10 +378,10 @@
   };
 
   // 所见即所得：原始 HTML 块不可编辑，原样保留。列表、引用里的 HTML 块同样处理
-  const htmlBlock = md.renderer.rules.html_block;
-  md.renderer.rules.html_block = (tokens, idx, options, env, self) => {
+  const imageBlock = (raw) => (/^\s*<img\b[^<>]*>\s*$/i.test(raw) ? `<p>${raw.trim()}</p>\n` : raw);
+  md.renderer.rules.html_block = (tokens, idx, options, env) => {
     const t = tokens[idx];
-    const out = htmlBlock(tokens, idx, options, env, self);
+    const out = imageBlock(t.content);
     const isolated = env && (env.edit || (env.editable && !env.mixedHTML));
     if (!isolated && (!(env && env.editable) || !t.attrGet('data-end'))) return out;
     const range = t.attrGet('data-end')
@@ -392,7 +392,7 @@
   function fillRaw(root) {
     for (const el of root.querySelectorAll('.mp-raw:empty')) {
       const box = document.createElement('template');
-      box.innerHTML = el.dataset.raw;
+      box.innerHTML = imageBlock(el.dataset.raw);
       el.append(box.content);
     }
   }
@@ -665,7 +665,15 @@
   document.addEventListener('click', e => {
     if (editable || !e.target.matches('img') || e.target.closest('a') || !$content().contains(e.target)) return;
     document.body.append(lightbox);
-    lightbox.replaceChildren(e.target.cloneNode(false));
+    const image = e.target.cloneNode(false);
+    const turn = turnOf(e.target);
+    for (const name of ['width', 'height', 'align', 'style']) image.removeAttribute(name);
+    if (turn && !e.target.closest('.mp-photo')) {
+      const [cos, sin] = [Math.cos, Math.sin].map((f) => Math.abs(f(turn * Math.PI / 180)));
+      const ratio = e.target.naturalHeight / e.target.naturalWidth;
+      image.style.cssText = `width: min(${e.target.naturalWidth}px, ${90 / (cos + ratio * sin)}vw, ${90 / (sin + ratio * cos)}vh); max-width: none; max-height: none; transform: rotate(${turn}deg);`;
+    }
+    lightbox.replaceChildren(image);
     lightbox.showModal();
   });
   function refreshImages() {
@@ -717,11 +725,21 @@
     const style = get('resume').toLowerCase();
     if (!style || /^(false|no|off)$/.test(style)) return null;
     const color = get('color');
+    const number = (key, fallback, low, high) => { const value = parseFloat(get(key)); return Number.isFinite(value) ? clamp(value, low, high) : fallback; };
+    const [x, y = '50'] = (get('photo-position') || '50 50').split(/[\s,]+/);
+    const percent = (value) => (Number.isFinite(parseFloat(value)) ? clamp(parseFloat(value), 0, 100) : 50);
+    const shape = get('photo-shape').toLowerCase();
     return {
       style: CV_MARGINS[style] ? style : 'classic',
       color: /^#[0-9a-f]{6}$/i.test(color) ? color : '#1F4E8C',
       photo: get('photo'),
-      photoWidth: Math.min(40, Math.max(18, parseFloat(get('photo-width')) || 26)),
+      photoWidth: number('photo-width', 26, 18, 40),
+      photoZoom: number('photo-zoom', 1, 1, 5),
+      photoTurn: wholeTurn(number('photo-rotate', 0, -3600, 3600)),
+      photoX: percent(x),
+      photoY: percent(y),
+      photoShape: Object.hasOwn(PHOTO_SHAPES, shape) ? shape : 'rect',
+      photoSide: get('photo-side').toLowerCase() === 'left' ? 'left' : 'right',
       onePage: /^(true|yes|on)$/i.test(get('one-page')),
       job: get('job'),
       base: get('base'),
@@ -735,25 +753,29 @@
     if (resume) {
       const [top, side, bottom] = CV_MARGINS[resume.style];
       root.dataset.cv = resume.style;
-      const vars = { accent: resume.color, top: `${top}px`, side: `${side}px`, bottom: `${bottom}px`, photo: `${(resume.photoWidth * 96 / 25.4).toFixed(1)}px` };
+      const vars = { accent: resume.color, top: `${top}px`, side: `${side}px`, bottom: `${bottom}px`, photo: `${(resume.photoWidth * 96 / 25.4).toFixed(1)}px`,
+        'photo-ratio': `1 / ${PHOTO_SHAPES[resume.photoShape][0]}`, 'photo-radius': PHOTO_SHAPES[resume.photoShape][1] };
       for (const [name, value] of Object.entries(vars)) root.style.setProperty(`--cv-${name}`, value);
       root.toggleAttribute('data-cv-photo', !!resume.photo);
+      root.toggleAttribute('data-cv-left', resume.photoSide === 'left');
       return;
     }
     clearTimeout(layoutTimer);
     root.removeAttribute('style');
     root.removeAttribute('data-cv');
     root.removeAttribute('data-cv-photo');
+    root.removeAttribute('data-cv-left');
     document.getElementById('cv-layer')?.remove();
+    stagePhoto('');
     sheetCount = 0;
     if (resumeSent) { resumeSent = ''; post({ type: 'resume', state: null }); }
   }
 
-  function photoImage() {
-    const img = make('img', 'mp-photo');
-    img.alt = '证件照';
+  function photoFrame() {
+    const img = make('img');
+    img.alt = '形象照';
     img.setAttribute('src', /^[a-z][a-z0-9+.-]*:/i.test(resume.photo) ? resume.photo : resume.photo.split('/').map(encodeURIComponent).join('/'));
-    return img;
+    return make('span', 'mp-photo', img);
   }
 
   function scheduleLayout() {
@@ -813,7 +835,7 @@
     const topOf = (el) => (el.getBoundingClientRect().top - origin()) / scale;
     const bottomOf = (el) => (el.getBoundingClientRect().bottom - origin()) / scale;
     const last = Array.from(root.children).findLast((el) => !el.classList.contains('mp-photo') && (el.textContent.trim() || el.querySelector('img, svg, input') || el.tagName === 'HR'));
-    const photoBottom = resume.photo ? top + resume.photoWidth * 96 / 25.4 * 7 / 5 + 8 : 0;
+    const photoBottom = resume.photo ? top + resume.photoWidth * 96 / 25.4 * PHOTO_SHAPES[resume.photoShape][0] + 8 : 0;
 
     // t 从 -1（最紧凑，正文 9 磅）到 0（默认 10.5 磅）再到 1（最宽松）
     const density = (t) => {
@@ -900,13 +922,9 @@
         return line;
       });
       layer.replaceChildren(box('mp-sheet', 0, height), ...lines);
-      if (resume.photo) {
-        const img = photoImage();
-        layer.append(img);
-        layer.style.cssText += root.style.cssText.match(/--cv-[^;]+;/g).join('');
-        resolveURLs(layer);
-      }
+      stagePhoto(`transform: ${root.style.transform}; ${root.style.cssText.match(/--cv-[^;]+;/g).join('')}`);
     } else {
+      stagePhoto('');
       // 同一段文字里从后往前拆，前面的位置才不会变
       const gaps = breaks.map(({ el, node, offset }) => {
         const gap = el?.tagName === 'TR' ? make('tr', 'mp-gap', make('td')) : make(node ? 'span' : 'div', 'mp-gap');
@@ -1049,8 +1067,7 @@
         date.parentElement.classList.add('mp-entry');
       }
       if (resume.photo) {
-        const img = photoImage();
-        root.prepend(img);
+        root.prepend(photoFrame());
         resolveURLs(root);
       }
       changed = true;
@@ -1197,6 +1214,7 @@
     collectBlocks();
     taskBoxes = root.querySelectorAll('.task-item input[type="checkbox"]');
     enhanced = !edit && extended;
+    fitImages(root);
     applyMode(!!edit);
     enhancing = enhancePreview().catch(() => {});
     applyResume();
@@ -1668,6 +1686,7 @@
     composing = false;
     imageRange = null;
     hideToolbar();
+    unpick();
   }
 
   function applyMode(edit) {
@@ -1833,6 +1852,7 @@
     rejected = true;
     $content().setAttribute('contenteditable', 'false');
     hideToolbar();
+    unpick();
     const draft = blockUnits($content()).filter((u) => !u.el || dirty.has(u.el) || !source.byEl.has(u.el))
       .map(unitMd).filter((text) => text.trim()).join('\n\n');
     post({ type: 'editRejected', draft });
@@ -2410,6 +2430,9 @@
   function imageMd(img) {
     const extra = Array.from(img.attributes).some((a) => !/^(src|alt|title|data-mp-.*)$/.test(a.name));
     if (extra && !ctx.paste) return rawTag(img);
+    // 在 MarkPeak 里拷贝的图片，粘贴后保留大小、角度和绕排
+    const own = ctx.paste && img.getAttribute('data-mp-tag');
+    if (own && /^<img\b[^<>]*>$/i.test(own)) return literal(own);
     const src = img.getAttribute('data-mp-src') || img.getAttribute('src') || '';
     const alt = (img.getAttribute('alt') || '').replace(/[[\]\\|&*_`~<>!\x00-\x1f]/g, (c) => `&#${c.charCodeAt(0)};`);
     return `![${alt}](${destMd(typedURL(src))}${titleMd(img)})`;
@@ -3521,7 +3544,7 @@
       b.type = 'button';
       b.dataset.cmd = t[0];
       b.textContent = t[1];
-      b.title = t[2];
+      b.dataset.tip = t[2];
       b.setAttribute('aria-label', t[2]);
       b.className = `mp-tool mp-tool-${t[0]}`;
       toolbar.appendChild(b);
@@ -3542,7 +3565,7 @@
   }
 
   function updateToolbar() {
-    if (!editable || mouseDown) return hideToolbar();
+    if (!editable || mouseDown || picked) return hideToolbar();
     const sel = window.getSelection();
     if (!sel.rangeCount || sel.isCollapsed || !$content().contains(sel.anchorNode) || selClosest('pre')) return hideToolbar();
     const rect = sel.getRangeAt(0).getBoundingClientRect();
@@ -3582,6 +3605,841 @@
     mouseDown = false;
     requestAnimationFrame(updateToolbar);
   });
+
+  // ---------- 图片与形象照：点选后直接调整大小、角度和位置 ----------
+  // 图片宽度写在 width 属性，角度写在 style，居中和靠右用外层的 <p align>，其他 Markdown 工具也能显示。
+  // 没有调整过的图片仍写成 ![]()
+  const IMG_TAG = /<img\b[^<>]*>/gi;
+  const TAG_ATTR = /(\s+)([^\s"'<>/=]+)(?:\s*=\s*("[^"]*"|'[^']*'|[^\s"'=<>`]+))?/g;
+  const TURN = /rotate\(\s*(-?[\d.]+)deg\s*\)/i;
+  // 只包着一张图片、标签成对的 HTML：返回外层标签、标签名和链接
+  function soloHtml(raw = '') {
+    const found = /^\s*(?:(<(p|div)\b[^<>]*>)\s*)?(<a\b[^<>]*>)?\s*<img\b[^<>]*>\s*(<\/a>)?\s*(?:<\/(p|div)>)?\s*$/i.exec(raw);
+    return found && !found[3] === !found[4] && (found[2] || '').toLowerCase() === (found[5] || '').toLowerCase() ? found : null;
+  }
+  const clamp = (value, low, high) => Math.min(high, Math.max(low, value));
+  const wholeTurn = (angle) => { const turn = ((Math.round(angle) + 180) % 360 + 360) % 360 - 180; return turn === -180 ? 180 : turn; };
+  const turnOf = (img) => parseFloat(TURN.exec(img.getAttribute('style') || '')?.[1]) || 0;
+
+  function elementOf(html) {
+    const box = document.createElement('template');
+    box.innerHTML = html;
+    return box.content.firstElementChild;
+  }
+  // 只改指定的属性，其余写法和引号不变。值为 null 时删除
+  function withAttrs(tag, changes) {
+    const [, head, body, end] = /^(<[\w-]+)([\s\S]*?)(\s*\/?>)$/.exec(tag);
+    const left = new Map(Object.entries(changes));
+    let text = body.replace(TAG_ATTR, (part, space, name) => {
+      const key = name.toLowerCase();
+      if (!(key in changes)) return part;
+      const value = left.get(key) ?? null;
+      left.delete(key);
+      return value === null ? '' : `${space}${name}="${escapeHtml(value)}"`;
+    });
+    for (const [name, value] of left) if (value !== null) text += ` ${name}="${escapeHtml(value)}"`;
+    return head + text + end;
+  }
+  const hasOnly = (tag, names) => Array.from(elementOf(tag).attributes).every((a) => names.includes(a.name));
+  const isPlainImage = (tag) => hasOnly(tag, ['src', 'alt', 'title']);
+
+  // 图片在源码里的标签。原始 HTML 里标签和图片对不上时返回 null，不提供调整
+  function tagOf(img) {
+    const raw = img.closest('.mp-raw');
+    if (raw) {
+      const tags = raw.dataset.raw.match(IMG_TAG) || [];
+      const all = Array.from(raw.querySelectorAll('img'));
+      return tags.length === all.length ? tags[all.indexOf(img)] : null;
+    }
+    const tag = img.getAttribute('data-mp-tag');
+    if (tag) return /^<img\b[^<>]*>$/i.test(tag) ? tag : null;
+    const encoded = img.getAttribute('data-mp-src') || img.getAttribute('src') || '';
+    const typed = typedURL(encoded);
+    const title = img.getAttribute('title');
+    return `<img src="${escapeHtml(/[\s%]/.test(typed) ? encoded : typed)}" alt="${escapeHtml(img.getAttribute('alt') || '')}"${title ? ` title="${escapeHtml(title)}"` : ''}>`;
+  }
+
+  // 旋转只改变画面，不改变占位。按转动后的外框补上边距，不压住前后的文字；太宽时整体缩小。
+  // 全部用相对正文宽度的算式，窗口、纸张和导出页的宽度不同时都成立
+  function fitImage(img) {
+    const turn = turnOf(img);
+    if (!turn || img.closest('.mp-photo') || !img.naturalWidth) return;
+    const ratio = img.naturalHeight / img.naturalWidth;
+    const cos = Math.abs(Math.cos(turn * Math.PI / 180));
+    const sin = Math.abs(Math.sin(turn * Math.PI / 180));
+    const wide = cos + ratio * sin;
+    const limit = Math.min(100, 100 / wide);
+    const attr = (img.getAttribute('width') || '').trim();
+    const percent = attr.endsWith('%') ? Math.min(limit, parseFloat(attr)) : 0;
+    const pixels = parseFloat(attr) || img.naturalWidth;
+    const margin = (share) => (percent ? `${(share * percent).toFixed(3)}%`
+      : `${share < 0 ? 'max' : 'min'}(${(share * pixels).toFixed(2)}px, ${(share * limit).toFixed(3)}%)`);
+    img.style.maxWidth = `${limit.toFixed(3)}%`;
+    img.style.setProperty('--turn-w', wide.toFixed(4));
+    img.style.setProperty('--turn-x', margin((wide - 1) / 2));
+    img.style.setProperty('--turn-y', margin((sin + ratio * cos - ratio) / 2));
+  }
+  const fitImages = (root) => root.querySelectorAll('img[style*="rotate"]').forEach(fitImage);
+
+  // 离开页面单独渲染的正文，等图片尺寸就绪再计算。图片都已在页面上显示过，通常立即完成
+  async function settleImages(root) {
+    const waiting = Array.from(root.querySelectorAll('img[style*="rotate"], .mp-photo img')).filter((img) => !img.complete);
+    const loaded = waiting.map((img) => new Promise((done) => { img.addEventListener('load', done); img.addEventListener('error', done); }));
+    await Promise.race([Promise.all(loaded), new Promise((done) => setTimeout(done, 3000))]);
+    fitImages(root);
+    root.querySelectorAll('.mp-photo img').forEach(fitPhoto);
+  }
+
+  const carrierOf = (img) => (img.parentElement.tagName === 'A' && img.parentElement.childNodes.length === 1 ? img.parentElement : img);
+  const isEmptyNode = (n) => n.nodeName === 'BR' || (n.nodeType === 3 && !n.data.trim());
+  // 正文或引用里的段落，可以整段换成图片块
+  const isFreeParagraph = (el) => el?.tagName === 'P' && (el.parentElement === $content() || el.parentElement?.tagName === 'BLOCKQUOTE');
+  // 独占一段的图片：对齐作用于整段
+  function soloBlock(img) {
+    const raw = img.closest('.mp-raw');
+    if (raw) return soloHtml(raw.dataset.raw) ? raw : null;
+    const carrier = carrierOf(img);
+    const paragraph = carrier.parentElement;
+    return isFreeParagraph(paragraph) && Array.from(paragraph.childNodes).every((n) => n === carrier || isEmptyNode(n)) ? paragraph : null;
+  }
+  const canAlign = (img) => !!soloBlock(img) || (!img.closest('.mp-raw') && isFreeParagraph(carrierOf(img).parentElement));
+  function alignOf(img) {
+    const own = (elementOf(tagOf(img)).getAttribute('align') || '').toLowerCase();
+    if (own === 'left' || own === 'right') return `wrap-${own}`;
+    const open = soloHtml(img.closest('.mp-raw')?.dataset.raw)?.[1];
+    const wrap = open && elementOf(open);
+    const place = wrap && (wrap.style.textAlign || wrap.getAttribute('align') || '').toLowerCase();
+    return place === 'center' || place === 'right' ? place : soloBlock(img) ? 'left' : 'inline';
+  }
+
+  // 图片块的源码
+  function composeImage(img, tag, place) {
+    const [, open, name, link] = soloHtml(img.closest('.mp-raw')?.dataset.raw) || [];
+    const parent = carrierOf(img);
+    const anchor = link || (parent !== img && !img.closest('.mp-raw')
+      ? parent.getAttribute('data-mp-tag') || `<a href="${escapeHtml(typedURL(parent.getAttribute('data-mp-href') || parent.getAttribute('href') || ''))}"${parent.title ? ` title="${escapeHtml(parent.title)}"` : ''}>` : '');
+    const inner = anchor ? `${anchor}${tag}</a>` : tag;
+    const aligned = place === 'center' || place === 'right';
+    if (open && (aligned || !hasOnly(open, ['align']))) return `${withAttrs(open, { align: aligned ? place : 'left' })}${inner}</${name}>`;
+    if (aligned) return `<p align="${place}">${inner}</p>`;
+    if (!isPlainImage(tag) || (anchor && !hasOnly(anchor, ['href', 'title']))) return inner;
+    const image = imageMd(elementOf(tag));
+    const target = anchor && elementOf(anchor);
+    return target ? `[${image}](${destMd(target.getAttribute('href') || '')}${titleMd(target)})` : image;
+  }
+  function blockFrom(text) {
+    const box = document.createElement('template');
+    box.innerHTML = md.render(text, { editable: true, edit: true });
+    fillRaw(box.content);
+    resolveURLs(box.content);
+    const el = box.content.firstElementChild;
+    for (const name of ['data-line', 'data-end', 'data-next']) el.removeAttribute(name);
+    return el;
+  }
+
+  function writeTag(img, tag) {
+    const raw = img.closest('.mp-raw');
+    if (raw) {
+      let index = Array.from(raw.querySelectorAll('img')).indexOf(img);
+      raw.dataset.raw = raw.dataset.raw.replace(IMG_TAG, (old) => (index-- === 0 ? tag : old));
+    } else if (isPlainImage(tag)) {
+      img.removeAttribute('data-mp-tag');
+    } else {
+      img.setAttribute('data-mp-tag', tag);
+      // 单独占一行的标签会开始一个 HTML 块，后面的文字不再解析。段首图片后的换行改成空格，显示不变
+      let before = img.previousSibling;
+      while (before && isEmptyNode(before)) before = before.previousSibling;
+      const next = img.nextSibling;
+      if (!before && next?.nodeType === 3 && /^\s*\n/.test(next.data)) next.data = next.data.replace(/^\s*\n\s*/, ' ');
+    }
+    showTag(img, tag);
+    onMutations([{ target: img.parentNode, removedNodes: [], addedNodes: [] }]);
+  }
+  function showTag(img, tag) {
+    const model = elementOf(tag);
+    for (const name of ['width', 'height', 'align', 'style']) {
+      if (model.hasAttribute(name)) img.setAttribute(name, model.getAttribute(name)); else img.removeAttribute(name);
+    }
+    fitImage(img);
+  }
+
+  // 把图片从文字中间拿出来单独成段，前后的文字各自留在原处
+  function isolate(img, block) {
+    const carrier = carrierOf(img);
+    const paragraph = carrier.parentElement;
+    const rest = document.createElement('p');
+    while (carrier.nextSibling) rest.append(carrier.nextSibling);
+    carrier.remove();
+    const trim = (el, side) => {
+      while (el[side] && isEmptyNode(el[side])) el[side].remove();
+      if (el[side]?.nodeType === 3) el[side].data = side === 'firstChild' ? el[side].data.trimStart() : el[side].data.trimEnd();
+    };
+    trim(rest, 'firstChild');
+    trim(paragraph, 'lastChild');
+    paragraph.after(block);
+    if (rest.hasChildNodes()) block.after(rest);
+    if (!paragraph.hasChildNodes()) paragraph.remove();
+  }
+
+  // 先写回并结束当前的撤销分组：每次调整单独算一步
+  function oneStep() {
+    flushEdits();
+    const last = undoStack[undoStack.length - 1];
+    if (last) last.time = -Infinity;
+  }
+  // width：像素数或百分比，null 为原始大小；turn：角度；align：left、center、right、wrap-left、wrap-right
+  function adjustImage(img, { width, turn, align }) {
+    oneStep();
+    const tag = tagOf(img);
+    if (rejected || !tag) return img;
+    const changes = {};
+    if (width !== undefined) Object.assign(changes, { width: width === null ? null : String(width), height: null });
+    if (width !== undefined || turn !== undefined) {
+      const kept = (elementOf(tag).getAttribute('style') || '').split(';').map((part) => part.trim()).filter((part) => {
+        const name = part.split(':')[0].trim().toLowerCase();
+        return part && !(turn !== undefined && /^(transform|rotate)$/.test(name)) && !(width !== undefined && /^(width|height|zoom|max-width)$/.test(name));
+      });
+      if (turn) kept.push(`transform: rotate(${turn}deg)`);
+      changes.style = kept.length ? kept.join('; ') : null;
+    }
+    if (align !== undefined) changes.align = { 'wrap-left': 'left', 'wrap-right': 'right' }[align] ?? null;
+    const next = withAttrs(tag, changes);
+    const place = align ?? alignOf(img);
+    const solo = soloBlock(img);
+    let target = img;
+    if (solo && (align !== undefined || solo.tagName === 'P')) {
+      const block = blockFrom(composeImage(img, next, place));
+      solo.replaceWith(block);
+      target = block.querySelector('img');
+    } else if (!solo && (place === 'center' || place === 'right')) {
+      if (!canAlign(img)) return img;
+      const block = blockFrom(composeImage(img, next, place));
+      isolate(img, block);
+      target = block.querySelector('img');
+    } else writeTag(img, next);
+    fitImage(target);
+    oneStep();
+    return target;
+  }
+
+  // 图片和其他内容同在一块 HTML 里：只取走这一张。标签独占一行时连同这一行去掉，空行会让 HTML 块提前结束
+  function takeFromRaw(img) {
+    const raw = img.closest('.mp-raw');
+    let index = Array.from(raw.querySelectorAll('img')).indexOf(img);
+    const mark = '\uFFFC';
+    const rest = raw.dataset.raw.replace(IMG_TAG, (old) => (index-- === 0 ? mark : old))
+      .replace(new RegExp(`<a\\b[^<>]*>\\s*${mark}\\s*</a>`, 'i'), mark)
+      .replace(new RegExp(`^[ \\t]*${mark}[ \\t]*\\r?\\n`, 'm'), '').replace(mark, '');
+    // 剩下的可能不再是 HTML 块，按重新打开后的样子显示
+    const box = document.createElement('template');
+    box.innerHTML = md.render(rest, { editable: true, edit: true });
+    fillRaw(box.content);
+    resolveURLs(box.content);
+    const nodes = Array.from(box.content.children);
+    for (const el of nodes) for (const name of ['data-line', 'data-end', 'data-next']) el.removeAttribute(name);
+    const empty = !box.content.textContent.trim() && !box.content.querySelector('img, video, audio, hr, input, svg');
+    const inItem = raw.parentElement.tagName === 'LI' && nodes.length === 1 && nodes[0].tagName === 'P';
+    raw.replaceWith(...(empty ? [] : inItem ? nodes[0].childNodes : nodes));
+    fitImages($content());
+  }
+
+  const flowBlocks = () => Array.from($content().children).filter((el) => el !== editTail && !el.classList.contains('mp-photo'));
+  // 移到某一块之前，before 为 null 时移到最后。图片总是单独成段
+  function moveImage(img, before) {
+    oneStep();
+    const tag = tagOf(img);
+    if (rejected || !tag) return img;
+    const root = $content();
+    const own = soloBlock(img);
+    const top = topOf(img);
+    if (own === top && (before === top || before === top.nextElementSibling)) return img;
+    // 换成新节点：按新内容写回，不影响原位置前后的引用定义
+    const block = own ? own.cloneNode(true) : blockFrom(composeImage(img, tag, 'left'));
+    for (const name of ['data-line', 'data-end', 'data-next']) block.removeAttribute(name);
+    const raw = !own && img.closest('.mp-raw');
+    let hole = own || raw || carrierOf(img);
+    const parent = hole.parentElement;
+    root.insertBefore(block, before || (editTail?.parentNode === root ? editTail : null));
+    if (raw) takeFromRaw(img); else hole.remove();
+    // 图片搬走后只剩空壳的段落、引用和列表项一并去掉
+    for (hole = parent; hole && hole !== root && !hole.textContent.trim() && !hole.querySelector('img, input, hr, .mp-raw') && !/^T[DHR]$/.test(hole.tagName);) {
+      const outer = hole.parentElement;
+      hole.remove();
+      hole = outer;
+    }
+    const target = block.querySelector('img');
+    fitImage(target);
+    oneStep();
+    return target;
+  }
+  function removeImage(img) {
+    oneStep();
+    const block = soloBlock(img);
+    if (block?.parentElement.tagName === 'LI') {
+      const item = block.parentElement;
+      block.replaceWith(document.createElement('br'));
+      caretAt(item, false);
+    } else if (block) {
+      const paragraph = emptyP();
+      block.replaceWith(paragraph);
+      caretAt(paragraph, false);
+    } else if (img.closest('.mp-raw')) {
+      takeFromRaw(img);
+    } else {
+      const range = document.createRange();
+      range.setStartBefore(carrierOf(img));
+      carrierOf(img).remove();
+      range.collapse(true);
+      selectRange(range);
+    }
+    oneStep();
+  }
+
+  // ----- 形象照：相框固定占位，缩放、旋转和取景都在框里进行，正文只避让相框 -----
+  const PHOTO_SHAPES = { rect: [7 / 5, '0'], rounded: [7 / 5, '10% / 7.14%'], square: [1, '0'], circle: [1, '50%'] };
+  // 照片始终铺满相框，转动后也不露角。单位是相框宽度，room 是还能移动的余量
+  function photoCover(ratio, { photoZoom, photoTurn, photoShape }) {
+    const tall = PHOTO_SHAPES[photoShape][0];
+    const cos = Math.abs(Math.cos(photoTurn * Math.PI / 180));
+    const sin = Math.abs(Math.sin(photoTurn * Math.PI / 180));
+    const [needX, needY] = [cos + tall * sin, sin + tall * cos];
+    const width = Math.max(needX, needY / ratio) * photoZoom;
+    return { width, height: width * ratio, roomX: width - needX, roomY: width * ratio - needY };
+  }
+  function fitPhoto(img) {
+    if (!resume || !img.naturalWidth) return;
+    const { width, height, roomX, roomY } = photoCover(img.naturalHeight / img.naturalWidth, resume);
+    const x = roomX * (0.5 - resume.photoX / 100) / width * 100;
+    const y = roomY * (0.5 - resume.photoY / 100) / height * 100;
+    img.style.cssText = `position: absolute; left: 50%; top: 50%; width: ${(width * 100).toFixed(3)}%; height: auto; max-width: none; `
+      + `transform: translate(-50%, -50%) rotate(${resume.photoTurn}deg) translate(${x.toFixed(3)}%, ${y.toFixed(3)}%);`;
+  }
+  // 粘贴和 Word 不支持在框里裁切，由原生代码按同样的参数生成一张图
+  const photoCrop = () => [resume.photoZoom, resume.photoTurn, resume.photoX, resume.photoY, resume.photoShape].join(',');
+  // 编辑时相框放在正文上面的一层，可以直接点选，不进入可编辑内容
+  function stagePhoto(css) {
+    let stage = document.getElementById('cv-photo');
+    if (!css || !resume?.photo || !editable) { stage?.remove(); return; }
+    if (!stage) {
+      stage = make('div');
+      stage.id = 'cv-photo';
+      document.body.append(stage);
+    }
+    const key = `${baseHref}\n${resume.photo}`;
+    if (stage.dataset.key !== key) {
+      stage.dataset.key = key;
+      stage.replaceChildren(photoFrame());
+      resolveURLs(stage);
+    }
+    stage.style.cssText = css;
+    stage.classList.toggle('mp-photo-left', resume.photoSide === 'left');
+    fitPhoto(stage.querySelector('img'));
+  }
+  // 拖动过程中只更新画面，松手后再写回
+  function tunePhoto(values) {
+    if (!resume) return;
+    Object.assign(resume, values);
+    applyResume();
+    layoutResume();
+    document.querySelectorAll('.mp-photo img').forEach(fitPhoto);
+    placePick();
+  }
+  const PHOTO_KEYS = {
+    photoWidth: (v) => ['photo-width', `${Math.round(v)}mm`],
+    photoZoom: (v) => ['photo-zoom', v > 1.004 ? String(Number(v.toFixed(2))) : null],
+    photoTurn: (v) => ['photo-rotate', v ? String(v) : null],
+    photoShape: (v) => ['photo-shape', v === 'rect' ? null : v],
+    photoSide: (v) => ['photo-side', v === 'left' ? v : null],
+  };
+  function savePhoto(values) {
+    if (!resume) return;
+    Object.assign(resume, values);
+    const changes = {};
+    for (const [key, value] of Object.entries(values)) {
+      if (PHOTO_KEYS[key]) { const [name, text] = PHOTO_KEYS[key](value); changes[name] = text; }
+    }
+    if ('photoX' in values || 'photoY' in values) {
+      const [x, y] = [Math.round(resume.photoX), Math.round(resume.photoY)];
+      changes['photo-position'] = x === 50 && y === 50 ? null : `${x}% ${y}%`;
+    }
+    const again = isPhoto(picked);
+    const scroll = window.scrollY;
+    setFront(changes);
+    window.scrollTo(0, scroll);
+    if (again) pick(document.querySelector('#cv-photo .mp-photo'));
+  }
+  function setFront(values) {
+    const found = /^(---[ \t]*\r?\n)([\s\S]*?)(\r?\n(?:---|\.\.\.)[ \t]*(?:\r?\n|$))/.exec(markdown);
+    if (!found) return;
+    const lines = found[2].split('\n');
+    const end = found[1].endsWith('\r\n') ? '\r' : '';
+    for (const [key, value] of Object.entries(values)) {
+      const at = lines.findIndex((line) => line.toLowerCase().startsWith(`${key}:`));
+      if (value === null) { if (at >= 0) lines.splice(at, 1); }
+      else if (at >= 0) lines[at] = `${key}: ${value}${at < lines.length - 1 ? end : ''}`;
+      else { lines[lines.length - 1] += end; lines.push(`${key}: ${value}`); }
+    }
+    if (end) lines[lines.length - 1] = lines[lines.length - 1].replace(/\r$/, '');
+    rewriteSource(found[1] + lines.join('\n') + found[3] + markdown.slice(found[0].length));
+  }
+
+  // ----- 选中框、工具条和拖动 -----
+  let picked = null;
+  let pickFrame = null;
+  let pickBar = null;
+  let pickLabel = null;
+  let dropLine = null;
+  let dragging = false;
+  const isPhoto = (el) => !!el?.classList.contains('mp-photo');
+  const icon = (body) => `<svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${body}</svg>`;
+  const ICONS = {
+    left: icon('<path d="M2 2.5h12M2 13.5h12"/><rect x="2" y="5.2" width="7" height="5.6" rx="1"/>'),
+    center: icon('<path d="M2 2.5h12M2 13.5h12"/><rect x="4.5" y="5.2" width="7" height="5.6" rx="1"/>'),
+    right: icon('<path d="M2 2.5h12M2 13.5h12"/><rect x="7" y="5.2" width="7" height="5.6" rx="1"/>'),
+    'wrap-left': icon('<rect x="2" y="2.5" width="6" height="6" rx="1"/><path d="M10.8 3h3.2M10.8 5.6h3.2M10.8 8.2h3.2M2 11h12M2 13.6h8"/>'),
+    'wrap-right': icon('<rect x="8" y="2.5" width="6" height="6" rx="1"/><path d="M2 3h3.2M2 5.6h3.2M2 8.2h3.2M2 11h12M2 13.6h8"/>'),
+    ccw: icon('<path d="M3.2 6.2A5.2 5.2 0 1 1 2.8 9"/><path d="M3 2.8v3.6h3.6"/>'),
+    cw: icon('<path d="M12.8 6.2A5.2 5.2 0 1 0 13.2 9"/><path d="M13 2.8v3.6H9.4"/>'),
+    remove: icon('<path d="M2.8 4.2h10.4M6.2 4V2.6h3.6V4M4.2 4.4l.6 8.4a1 1 0 0 0 1 .9h4.4a1 1 0 0 0 1-.9l.6-8.4M6.7 7v4M9.3 7v4"/>'),
+  };
+  const TURN_TOOLS = [['ccw', ICONS.ccw, '向左转 90°'], ['angle', null, '旋转角度，按回车确认'], ['cw', ICONS.cw, '向右转 90°']];
+  const PICK_TOOLS = {
+    image: [['left', ICONS.left, '靠左'], ['center', ICONS.center, '居中'], ['right', ICONS.right, '靠右'], ['wrap-left', ICONS['wrap-left'], '图片在左，文字绕排'],
+      ['wrap-right', ICONS['wrap-right'], '图片在右，文字绕排'], null,
+      ['width', null, '宽度，可填像素或百分比，按回车确认'], ['25%', '小', '正文宽度的 25%'], ['50%', '中', '正文宽度的 50%'], ['75%', '大', '正文宽度的 75%'], ['100%', '满', '与正文同宽'], null,
+      ...TURN_TOOLS, null, ['reset', '还原', '恢复原始大小、角度和位置'], ['remove', ICONS.remove, '删除图片 ⌫']],
+    photo: [['label', '缩放'], ['zoom', null, '缩放照片，也可以在照片上滚动'], null, ...TURN_TOOLS, null, ['reset', '还原', '恢复缩放、角度和取景']],
+  };
+
+  function ensurePick() {
+    if (pickFrame) return;
+    pickLabel = make('span', 'mp-pick-label');
+    const knob = make('span', 'mp-pick-knob');
+    knob.dataset.tip = '拖动旋转，按住 ⇧ 每次 15°';
+    pickFrame = make('div', 'mp-pick', knob, ...['nw', 'ne', 'sw', 'se'].map((at) => {
+      const handle = make('span', `mp-pick-corner mp-pick-${at}`);
+      handle.dataset.at = at;
+      return handle;
+    }));
+    pickBar = make('div', 'mp-toolbar mp-pick-bar');
+    pickBar.setAttribute('role', 'toolbar');
+    pickFrame.addEventListener('mousedown', (e) => {
+      const at = e.target.dataset.at;
+      if (e.button || !(at || e.target === knob)) return;
+      e.preventDefault();
+      if (at) dragCorner(e, at); else dragKnob(e);
+    });
+    pickBar.addEventListener('mousedown', (e) => { if (e.target.tagName !== 'INPUT') e.preventDefault(); });
+    pickBar.addEventListener('click', (e) => { const name = e.target.closest('button')?.dataset.act; if (name) act(name); });
+    // 只处理改过的输入，单纯失去焦点不写回
+    const enter = (field) => { if (field.value !== field.dataset.shown) act(field.dataset.act, field.value); };
+    pickBar.addEventListener('change', (e) => enter(e.target));
+    pickBar.addEventListener('input', (e) => { if (e.target.dataset.act === 'zoom') tunePhoto({ photoZoom: e.target.value / 100 }); });
+    pickBar.addEventListener('keydown', (e) => {
+      e.stopPropagation();
+      if (e.key === 'Escape') { e.preventDefault(); syncPick(); focusPicked(); }
+      if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); enter(e.target); focusPicked(); }
+      if (/^Arrow(Up|Down)$/.test(e.key) && e.target.type === 'text') {
+        e.preventDefault();
+        const step = (e.key === 'ArrowUp' ? 1 : -1) * (e.shiftKey ? 10 : 1);
+        act(e.target.dataset.act, `${parseFloat(e.target.value) + step}${/%/.test(e.target.value) ? '%' : ''}`);
+      }
+    });
+    document.body.append(pickFrame, pickBar);
+    new ResizeObserver(placePick).observe(document.body);
+  }
+  function buildPickBar(kind) {
+    if (pickBar.dataset.kind === kind) return;
+    pickBar.dataset.kind = kind;
+    pickBar.setAttribute('aria-label', kind === 'photo' ? '形象照' : '图片');
+    pickBar.replaceChildren(...PICK_TOOLS[kind].map((tool) => {
+      if (!tool) return make('span', 'mp-sep');
+      const [name, face, tip] = tool;
+      if (name === 'label') return make('span', 'mp-pick-name', face);
+      const el = make(face === null ? 'input' : 'button', face === null ? 'mp-pick-field' : 'mp-tool');
+      if (face !== null) { el.type = 'button'; el.innerHTML = face; }
+      else if (name === 'zoom') Object.assign(el, { type: 'range', min: 100, max: 500, step: 1 });
+      else Object.assign(el, { type: 'text', autocomplete: 'off', spellcheck: false });
+      el.dataset.act = name;
+      el.dataset.tip = tip;
+      el.setAttribute('aria-label', tip.split('，')[0]);
+      return el;
+    }));
+  }
+
+  function focusPicked() {
+    if (!picked) return;
+    $content().focus({ preventScroll: true });
+    if (isPhoto(picked)) { getSelection().removeAllRanges(); return; }
+    const range = document.createRange();
+    range.selectNode(picked.closest('.mp-raw') || carrierOf(picked));
+    selectRange(range);
+  }
+  function pick(el) {
+    if (!el || !editable || rejected) return;
+    ensurePick();
+    picked = el;
+    document.body.classList.add('mp-picking');
+    buildPickBar(isPhoto(el) ? 'photo' : 'image');
+    focusPicked();
+    hideToolbar();
+    placePick();
+    syncPick();
+  }
+  function unpick() {
+    if (!picked) return;
+    picked = null;
+    document.body.classList.remove('mp-picking');
+    pickFrame.classList.remove('show');
+    pickBar.classList.remove('show');
+    hideTip();
+  }
+
+  // 简历的纸面有缩放，屏幕上的距离要换算成排版尺寸
+  function paperScale() {
+    const root = $content();
+    return resume && root.offsetWidth ? root.getBoundingClientRect().width / root.offsetWidth : 1;
+  }
+  function placePick() {
+    if (!picked) return;
+    if (!picked.isConnected) { unpick(); return; }
+    const rect = picked.getBoundingClientRect();
+    const scale = paperScale();
+    const size = getComputedStyle(picked);
+    const [width, height] = [parseFloat(size.width) * scale, parseFloat(size.height) * scale];
+    // 简历模式下 body 是定位的参照，其他时候是整个页面
+    const base = getComputedStyle(document.body).position === 'static' ? { left: -window.scrollX, top: -window.scrollY } : document.body.getBoundingClientRect();
+    pickFrame.style.width = `${width}px`;
+    pickFrame.style.height = `${height}px`;
+    pickFrame.style.transform = isPhoto(picked) ? '' : `rotate(${turnOf(picked)}deg)`;
+    pickFrame.style.left = `${rect.left + rect.width / 2 - width / 2 - base.left}px`;
+    pickFrame.style.top = `${rect.top + rect.height / 2 - height / 2 - base.top}px`;
+    pickFrame.classList.add('show');
+    pickBar.classList.toggle('show', !dragging);
+    if (dragging) return;
+    const [w, h, room] = [pickBar.offsetWidth, pickBar.offsetHeight, window.innerHeight];
+    const left = clamp(rect.left + rect.width / 2 - w / 2, 8, Math.max(8, window.innerWidth - w - 8));
+    let top = rect.bottom + 12;
+    if (top + h > room - 8) top = rect.top - h - 40 >= 8 ? rect.top - h - 40 : Math.max(8, room - h - 12);
+    // 图片滚出窗口后工具条跟着离开
+    if (rect.bottom < 0 || rect.top > room) top = rect.bottom + 12;
+    pickBar.style.left = `${left - base.left}px`;
+    pickBar.style.top = `${top - base.top}px`;
+  }
+  function syncPick() {
+    if (!picked) return;
+    const photo = isPhoto(picked);
+    const set = (name, value) => { const el = pickBar.querySelector(`[data-act="${name}"]`); if (el) { el.value = value; el.dataset.shown = el.value; } };
+    set('angle', `${photo ? resume.photoTurn : turnOf(picked)}°`);
+    if (photo) { set('zoom', Math.round(resume.photoZoom * 100)); return; }
+    const attr = picked.getAttribute('width') || '';
+    set('width', attr.endsWith('%') ? attr : `${picked.offsetWidth}px`);
+    const place = alignOf(picked);
+    const free = canAlign(picked);
+    for (const button of pickBar.querySelectorAll('button')) {
+      const name = button.dataset.act;
+      if (/^(left|center|right|wrap-left|wrap-right)$/.test(name)) {
+        button.classList.toggle('active', name === place);
+        button.setAttribute('aria-pressed', String(name === place));
+        const blocked = !free && !name.startsWith('wrap-');
+        button.toggleAttribute('data-off', blocked);
+        button.dataset.tip = blocked ? '列表、表格和标题里的图片只能绕排' : PICK_TOOLS.image.find((tool) => tool?.[0] === name)[2];
+      } else if (name.endsWith('%')) button.classList.toggle('active', name === attr);
+    }
+  }
+
+  function act(name, value) {
+    if (!picked) return;
+    if (isPhoto(picked)) {
+      if (name === 'zoom') savePhoto({ photoZoom: clamp(value / 100, 1, 5) });
+      else if (name === 'ccw' || name === 'cw') savePhoto({ photoTurn: wholeTurn(resume.photoTurn + (name === 'cw' ? 90 : -90)) });
+      else if (name === 'angle' && Number.isFinite(parseFloat(value))) savePhoto({ photoTurn: wholeTurn(parseFloat(value)) });
+      else if (name === 'reset') savePhoto({ photoZoom: 1, photoTurn: 0, photoX: 50, photoY: 50 });
+      syncPick();
+      return;
+    }
+    const img = picked;
+    if (name === 'remove') { unpick(); removeImage(img); return; }
+    let change = null;
+    if (name === 'width') {
+      const size = parseFloat(value);
+      if (size > 0) change = { width: /%/.test(value) ? `${clamp(Math.round(size), 5, 100)}%` : clamp(Math.round(size), 16, 4000) };
+    } else if (name === 'angle') change = Number.isFinite(parseFloat(value)) ? { turn: wholeTurn(parseFloat(value)) } : null;
+    else if (name === 'ccw' || name === 'cw') change = { turn: wholeTurn(turnOf(img) + (name === 'cw' ? 90 : -90)) };
+    else if (name === 'reset') change = { width: null, turn: 0, ...(soloBlock(img) ? { align: 'left' } : alignOf(img).startsWith('wrap-') ? { align: 'inline' } : {}) };
+    else if (name.endsWith('%')) change = { width: name };
+    else if (!pickBar.querySelector(`[data-act="${name}"]`).hasAttribute('data-off')) change = { align: alignOf(img) === name && name.startsWith('wrap-') ? (soloBlock(img) ? 'left' : 'inline') : name };
+    if (change) pick(adjustImage(img, change)); else syncPick();
+  }
+
+  // 拖动时跟踪鼠标，松手完成，按 Esc 取消
+  function track(start, move, done) {
+    let moved = false;
+    let frame = 0;
+    let last = start;
+    dragging = true;
+    hideTip();
+    const onMove = (e) => {
+      e.preventDefault();
+      if (!moved && Math.hypot(e.clientX - start.clientX, e.clientY - start.clientY) < 4) return;
+      moved = true;
+      last = e;
+      frame ||= requestAnimationFrame(() => { frame = 0; move(last); });
+    };
+    const finish = (completed) => {
+      cancelAnimationFrame(frame);
+      if (completed && moved) move(last);
+      window.removeEventListener('mousemove', onMove, true);
+      window.removeEventListener('mouseup', onUp, true);
+      window.removeEventListener('keydown', onKey, true);
+      window.removeEventListener('blur', onCancel);
+      dragging = false;
+      pickLabel.remove();
+      done(completed && moved, last);
+      placePick();
+    };
+    const onUp = () => finish(true);
+    const onCancel = () => finish(false);
+    const onKey = (e) => { if (e.key !== 'Escape') return; e.preventDefault(); e.stopImmediatePropagation(); finish(false); };
+    window.addEventListener('mousemove', onMove, true);
+    window.addEventListener('mouseup', onUp, true);
+    window.addEventListener('keydown', onKey, true);
+    window.addEventListener('blur', onCancel);
+  }
+  function showLabel(text, e) {
+    if (!pickLabel.isConnected) document.body.append(pickLabel);
+    pickLabel.textContent = text;
+    pickLabel.style.left = `${e.clientX + 14}px`;
+    pickLabel.style.top = `${e.clientY + 16}px`;
+  }
+
+  function dragCorner(start, at) {
+    const el = picked;
+    const photo = isPhoto(el);
+    const scale = paperScale();
+    const angle = (photo ? 0 : turnOf(el)) * Math.PI / 180;
+    const [side, up] = [at.includes('e') ? 1 : -1, at.includes('s') ? 1 : -1];
+    const [from, ratio] = [el.offsetWidth, el.offsetHeight / el.offsetWidth];
+    const tag = photo ? null : tagOf(el);
+    const room = photo ? 0 : (el.closest('td, th') || el.closest('p, li, blockquote, .mp-raw, h1, h2, h3, h4, h5, h6') || $content()).clientWidth;
+    const limit = room / (Math.abs(Math.cos(angle)) + ratio * Math.abs(Math.sin(angle)));
+    const grow = !photo && alignOf(el) === 'center' ? 2 : 1; // 居中的图片两边一起变
+    const before = photo && resume.photoWidth;
+    let size = from;
+    track(start, (e) => {
+      const [dx, dy] = [(e.clientX - start.clientX) / scale, (e.clientY - start.clientY) / scale];
+      const across = side * (dx * Math.cos(angle) + dy * Math.sin(angle));
+      const down = up * (dy * Math.cos(angle) - dx * Math.sin(angle)) / ratio;
+      size = from + (Math.abs(across) > Math.abs(down) ? across : down) * grow;
+      if (photo) {
+        const width = Math.round(clamp(size * 25.4 / 96, 18, 40));
+        tunePhoto({ photoWidth: width });
+        showLabel(`${width} 毫米`, e);
+        return;
+      }
+      size = Math.round(clamp(size, 24, Math.max(24, limit)));
+      showTag(el, withAttrs(tag, { width: size, height: null, style: elementOf(tag).getAttribute('style')?.replace(/(^|;)\s*(width|height|zoom|max-width)\s*:[^;]*/gi, '$1') ?? null }));
+      placePick();
+      showLabel(size >= limit - 1 && !angle ? '与正文同宽' : `${size} × ${Math.round(size * ratio)}`, e);
+    }, (ok) => {
+      if (photo) { if (ok) savePhoto({ photoWidth: resume.photoWidth }); else tunePhoto({ photoWidth: before }); return; }
+      showTag(el, tag);
+      if (ok) pick(adjustImage(el, { width: size >= limit - 1 && !angle ? '100%' : size }));
+    });
+  }
+
+  function dragKnob(start) {
+    const el = picked;
+    const photo = isPhoto(el);
+    const rect = el.getBoundingClientRect();
+    const [x, y] = [rect.left + rect.width / 2, rect.top + rect.height / 2];
+    const at = (e) => Math.atan2(e.clientY - y, e.clientX - x) * 180 / Math.PI;
+    const from = photo ? resume.photoTurn : turnOf(el);
+    const tag = photo ? null : tagOf(el);
+    let turn = from;
+    track(start, (e) => {
+      turn = from + at(e) - at(start);
+      const step = Math.round(turn / 15) * 15;
+      // 靠近常用角度时自动对齐
+      turn = wholeTurn(e.shiftKey || Math.abs(turn - step) < 2.5 && step % 45 === 0 ? step : turn);
+      if (photo) tunePhoto({ photoTurn: turn });
+      else {
+        const style = (elementOf(tag).getAttribute('style') || '').replace(/(^|;)\s*(transform|rotate)\s*:[^;]*/gi, '$1');
+        showTag(el, withAttrs(tag, { style: `${style}; transform: rotate(${turn}deg)` }));
+        placePick();
+      }
+      showLabel(`${turn}°`, e);
+    }, (ok) => {
+      if (photo) { if (ok) savePhoto({ photoTurn: turn }); else tunePhoto({ photoTurn: from }); return; }
+      showTag(el, tag);
+      if (ok) pick(adjustImage(el, { turn }));
+    });
+  }
+
+  // 拖动图片本身：在两块内容之间显示落点
+  function dragImage(start) {
+    const img = picked;
+    let before;
+    let ghost = null;
+    let scroll = 0;
+    const scroller = setInterval(() => { if (scroll) window.scrollBy(0, scroll); }, 16);
+    track(start, (e) => {
+      if (!ghost) {
+        ghost = img.cloneNode(false);
+        ghost.removeAttribute('style');
+        ghost.className = 'mp-drag';
+        dropLine ||= make('div', 'mp-drop');
+        document.body.append(ghost, dropLine);
+      }
+      ghost.style.left = `${e.clientX + 10}px`;
+      ghost.style.top = `${e.clientY + 10}px`;
+      scroll = e.clientY < 40 ? -12 : e.clientY > window.innerHeight - 40 ? 12 : 0;
+      const list = flowBlocks();
+      let index = list.findIndex((el) => { const { top, bottom } = el.getBoundingClientRect(); return e.clientY < (top + bottom) / 2; });
+      if (index < 0) index = list.length;
+      before = list[index] || null;
+      const above = list[index - 1]?.getBoundingClientRect();
+      const below = before?.getBoundingClientRect();
+      const y = above && below ? (above.bottom + below.top) / 2 : below ? below.top - 6 : above.bottom + 6;
+      const { left, width } = (before || list[index - 1]).getBoundingClientRect();
+      dropLine.style.cssText = `left: ${left}px; top: ${y - 1}px; width: ${width}px;`;
+    }, (ok) => {
+      clearInterval(scroller);
+      ghost?.remove();
+      dropLine?.remove();
+      if (ok && before !== undefined) pick(moveImage(img, before));
+    });
+  }
+  // 拖动照片：在相框里取景
+  function dragPhoto(start) {
+    const img = picked.querySelector('img');
+    if (!img.naturalWidth) return;
+    const width = picked.getBoundingClientRect().width;
+    const from = { photoX: resume.photoX, photoY: resume.photoY };
+    const { roomX, roomY } = photoCover(img.naturalHeight / img.naturalWidth, resume);
+    const angle = resume.photoTurn * Math.PI / 180;
+    track(start, (e) => {
+      const [dx, dy] = [(e.clientX - start.clientX) / width, (e.clientY - start.clientY) / width];
+      const [x, y] = [dx * Math.cos(angle) + dy * Math.sin(angle), dy * Math.cos(angle) - dx * Math.sin(angle)];
+      const moved = (value, delta, room) => (room > 0.001 ? clamp(value - delta / room * 100, 0, 100) : value);
+      tunePhoto({ photoX: moved(from.photoX, x, roomX), photoY: moved(from.photoY, y, roomY) });
+    }, (ok) => { if (ok) savePhoto({ photoX: resume.photoX, photoY: resume.photoY }); else tunePhoto(from); });
+  }
+
+  document.addEventListener('mousedown', (e) => {
+    if (!editable || e.button !== 0 || pickBar?.contains(e.target) || pickFrame?.contains(e.target)) return;
+    const photo = e.target.closest?.('#cv-photo .mp-photo');
+    const img = !photo && e.target.tagName === 'IMG' && $content().contains(e.target) && !e.metaKey && tagOf(e.target) ? e.target : null;
+    if (picked && pickBar.contains(document.activeElement)) document.activeElement.blur(); // 先写回正在填写的数值
+    if (!photo && !img) { unpick(); return; }
+    e.preventDefault();
+    flushEdits();
+    pick(photo || img);
+    if (photo) dragPhoto(e); else dragImage(e);
+  }, true);
+  // WebKit 自带的图片拖放会复制出一份，统一由上面的拖动处理
+  document.addEventListener('dragstart', (e) => { if (editable && e.target.tagName === 'IMG') e.preventDefault(); });
+  let zoomTimer = 0;
+  document.addEventListener('wheel', (e) => {
+    if (!isPhoto(picked) || !picked.contains(e.target)) return;
+    e.preventDefault();
+    tunePhoto({ photoZoom: clamp(resume.photoZoom * Math.exp(-e.deltaY * 0.004), 1, 5) });
+    syncPick();
+    clearTimeout(zoomTimer);
+    zoomTimer = setTimeout(() => { if (resume) savePhoto({ photoZoom: resume.photoZoom }); }, 300);
+  }, { passive: false });
+  document.addEventListener('scroll', () => { if (picked) requestAnimationFrame(placePick); }, { passive: true });
+  window.addEventListener('resize', () => placePick());
+
+  document.addEventListener('keydown', (e) => {
+    if (!picked || !editable || dragging || !$content().contains(e.target)) return;
+    const handled = () => { e.preventDefault(); e.stopImmediatePropagation(); };
+    const el = picked;
+    const erase = e.key === 'Backspace' || e.key === 'Delete';
+    if (isPhoto(el)) {
+      if (e.key === 'Escape') { handled(); unpick(); } else if (!e.metaKey) handled();
+      return;
+    }
+    if (e.metaKey || e.ctrlKey || /^(Meta|Control|Shift|Alt|CapsLock)$/.test(e.key)) return;
+    if (erase) { handled(); unpick(); removeImage(el); return; }
+    const block = soloBlock(el) || el.closest('.mp-raw');
+    if (e.altKey && /^Arrow(Up|Down)$/.test(e.key)) {
+      handled();
+      const list = flowBlocks();
+      const index = list.indexOf(topOf(el));
+      if (e.key === 'ArrowUp' ? index > 0 : index < list.length - 1) pick(moveImage(el, e.key === 'ArrowUp' ? list[index - 1] : list[index + 2] || null));
+      return;
+    }
+    unpick();
+    const back = e.key === 'ArrowLeft' || e.key === 'ArrowUp';
+    const near = block?.classList.contains('mp-raw') && (back ? block.previousElementSibling : block.nextElementSibling);
+    const types = e.key.length === 1 || e.keyCode === 229;
+    if (!types && !/^(Enter|Escape|Arrow\w+)$/.test(e.key)) return;
+    if (e.key === 'Enter' && block) {
+      handled();
+      const paragraph = emptyP();
+      block.after(paragraph);
+      caretAt(paragraph, false);
+      return;
+    }
+    if (block?.classList.contains('mp-raw') && !(near && !types)) {
+      // HTML 块里不能输入，在它后面另起一段
+      const paragraph = emptyP();
+      if (back) block.before(paragraph); else block.after(paragraph);
+      caretAt(paragraph, false);
+    } else if (near) caretAt(near, back);
+    else {
+      const range = document.createRange();
+      if (back) range.setStartBefore(carrierOf(el)); else range.setStartAfter(carrierOf(el));
+      range.collapse(true);
+      selectRange(range);
+    }
+    if (!types && e.key !== 'Enter') handled();
+  }, true);
+
+  // 拷贝和剪切选中的图片时带上大小、角度和位置
+  for (const name of ['copy', 'cut']) {
+    document.addEventListener(name, (e) => {
+      if (!picked || isPhoto(picked) || !$content().contains(e.target)) return;
+      const img = picked;
+      const block = soloBlock(img);
+      const tag = tagOf(img);
+      const text = block?.classList.contains('mp-raw') ? block.dataset.raw.trim() : isPlainImage(tag) ? imageMd(elementOf(tag)) : tag;
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      e.clipboardData.setData('text/plain', text);
+      e.clipboardData.setData('text/html', block?.classList.contains('mp-raw') ? block.outerHTML : withAttrs(tag, { src: img.src, 'data-mp-src': img.getAttribute('data-mp-src'), 'data-mp-tag': isPlainImage(tag) ? null : tag }));
+      if (name === 'cut') { unpick(); removeImage(img); }
+    }, true);
+  }
+
+  // ----- 悬停说明：带 data-tip 的控件停留片刻后显示，相邻控件之间移动时立即切换 -----
+  let tip = null;
+  let tipTimer = 0;
+  let tipHidden = 0;
+  function hideTip() {
+    clearTimeout(tipTimer);
+    if (tip?.classList.contains('show')) { tip.classList.remove('show'); tipHidden = performance.now(); }
+  }
+  function showTip(el) {
+    if (!el.isConnected || dragging) return;
+    tip ||= make('div', 'mp-tip');
+    if (!tip.isConnected) document.body.append(tip);
+    tip.textContent = el.dataset.tip;
+    const rect = el.getBoundingClientRect();
+    tip.style.left = `${clamp(rect.left + rect.width / 2 - tip.offsetWidth / 2, 6, Math.max(6, window.innerWidth - tip.offsetWidth - 6))}px`;
+    const below = rect.bottom + 8;
+    tip.style.top = `${below + tip.offsetHeight > window.innerHeight - 4 ? rect.top - tip.offsetHeight - 8 : below}px`;
+    tip.classList.add('show');
+  }
+  document.addEventListener('mouseover', (e) => {
+    const el = e.target.closest?.('[data-tip]');
+    if (el && el.contains(e.relatedTarget)) return;
+    hideTip();
+    if (el) tipTimer = setTimeout(showTip, performance.now() - tipHidden < 300 ? 0 : 400, el);
+  });
+  document.addEventListener('mousedown', hideTip, true);
+  document.documentElement.addEventListener('mouseleave', hideTip);
 
   // ---------- 专注与打字机模式 ----------
   let focusMode = false;
@@ -3759,7 +4617,33 @@
       special.set(el, `${special.get(el) ?? styles.p}margin-bottom:0;`);
     }
     for (const el of root.querySelectorAll('.mp-date')) special.set(el, 'float:right;font-weight:400;font-size:.88em;color:#6B6F7B;');
-    for (const el of root.querySelectorAll('.mp-photo')) special.set(el, 'float:right;width:98px;height:137px;object-fit:cover;margin:0 0 8px 16px;');
+    // 粘贴的目标大多不支持裁切和旋转，本地图片交给原生代码按参数生成一张
+    for (const el of root.querySelectorAll('.mp-photo')) {
+      const img = el.querySelector('img');
+      const width = Math.round(resume.photoWidth * 96 / 25.4);
+      const [tall, radius] = PHOTO_SHAPES[resume.photoShape];
+      if (img.src.startsWith('file:')) img.setAttribute('src', `${img.getAttribute('src')}#mp-photo=${photoCrop()}`);
+      img.removeAttribute('style');
+      special.set(img, `float:${resume.photoSide};width:${width}px;height:${Math.round(width * tall)}px;object-fit:cover;border-radius:${radius};margin:0 ${resume.photoSide === 'left' ? '16px 8px 0' : '0 8px 16px'};`);
+      el.replaceWith(img);
+    }
+    for (const img of root.querySelectorAll('img')) {
+      if (special.has(img)) continue;
+      const attr = (img.getAttribute('width') || '').trim();
+      const turn = turnOf(img);
+      const wide = turn ? parseFloat(img.style.getPropertyValue('--turn-w')) || 1 : 1;
+      for (const name of ['--turn-w', '--turn-x', '--turn-y', ...(turn ? ['max-width'] : [])]) img.style.removeProperty(name);
+      if (turn && img.src.startsWith('file:')) {
+        img.style.removeProperty('transform');
+        img.setAttribute('src', `${img.getAttribute('src')}#mp-turn=${turn}`);
+        for (const name of ['width', 'height']) img.removeAttribute(name);
+        if (parseFloat(attr)) img.style.width = attr.endsWith('%') ? `${Math.min(100, parseFloat(attr) * wide).toFixed(1)}%` : `${Math.round(parseFloat(attr) * wide)}px`;
+      } else if (parseFloat(attr)) img.style.width = attr.endsWith('%') ? attr : `${parseFloat(attr)}px`;
+      const side = /^(left|right)$/i.exec(img.getAttribute('align') || '')?.[1].toLowerCase();
+      if (side) img.style.cssText += `float:${side};margin:.3em ${side === 'left' ? '1.2em .6em 0' : '0 .6em 1.2em'};`;
+      if (!img.getAttribute('style')) img.removeAttribute('style');
+    }
+    root.querySelectorAll('p[align], div[align]').forEach((el) => { el.style.textAlign = el.getAttribute('align'); });
     for (const el of root.querySelectorAll('.mp-footnotes')) {
       special.set(el, 'margin-top:2.4em;padding-top:1em;border-top:1px solid #E7E4DC;font-size:.88em;color:#5F6370;');
     }
@@ -3900,7 +4784,9 @@
     if (!editable && !moved && anchor > 0) restoreAnchor();
   }
   document.addEventListener('load', (event) => {
-    if (!(event.target instanceof HTMLImageElement) || !$content()?.contains(event.target)) return;
+    if (!(event.target instanceof HTMLImageElement)) return;
+    if (event.target.closest('.mp-photo')) fitPhoto(event.target); else fitImage(event.target);
+    if (!$content()?.contains(event.target)) return;
     scheduleLayout();
     settle();
   }, true);
@@ -3957,6 +4843,7 @@
     resolveURLs(root);
     decorate(root, null);
     await enhance(root, () => false, () => {}).catch(() => {});
+    await settleImages(root);
     return root;
   }
 
@@ -4048,7 +4935,7 @@
         else if (node.classList.contains('mp-photo')) continue;
         else if (node.tagName === 'IMG') {
           const alt = node.getAttribute('alt') || '';
-          into.push(node.naturalWidth && shot(node, { alt, src: node.src }) || { text: alt || '图片' });
+          into.push(node.naturalWidth && shot(node, { alt, src: turnOf(node) ? undefined : node.src }) || { text: alt || '图片' });
         } else if (node.tagName === 'svg' || node.tagName === 'SVG') into.push(shot(node, { alt: '' }) || { text: '' });
         else if (node.tagName === 'A' && node.getAttribute('href')) {
           const href = node.getAttribute('data-mp-href') || node.getAttribute('href');
@@ -4131,20 +5018,22 @@
     return { left, top, width, height };
   }
 
+  function rewriteSource(next) {
+    flushEdits();
+    if (rejected || next === markdown) return;
+    const change = textChange(markdown, next);
+    const baseLength = markdown.length;
+    undoStack.push({ offset: change.offset, removed: markdown.slice(change.offset, change.offset + change.length), inserted: change.replacement, time: -Infinity });
+    redoStack.length = 0;
+    render(next, baseHref, editable, renderRevision);
+    post({ type: 'edited', revision: renderRevision, sequence: ++editSequence, baseLength, ...change });
+    reportState();
+  }
+
   window.MarkPeak = {
     toggleOutline, refreshImages, ready, markTargets, pageBreaks, wordModel, shotRect, sheets,
     // 修改文首信息、修正文字：和可视化编辑走同一条写回通道，可以撤销
-    rewrite(next) {
-      flushEdits();
-      if (rejected || next === markdown) return;
-      const change = textChange(markdown, next);
-      const baseLength = markdown.length;
-      undoStack.push({ offset: change.offset, removed: markdown.slice(change.offset, change.offset + change.length), inserted: change.replacement, time: -Infinity });
-      redoStack.length = 0;
-      render(next, baseHref, editable, renderRevision);
-      post({ type: 'edited', revision: renderRevision, sequence: ++editSequence, baseLength, ...change });
-      reportState();
-    },
+    rewrite: rewriteSource, tunePhoto,
     openAt(line) { anchor = line; },
     reveal(line) { scrollToLine(line, false); anchor = line; },
     restyled() { restoreAnchor(); scheduleThumb(); },
@@ -4210,7 +5099,7 @@
       const copy = document.createElement('div');
       if (editable || !blank) copy.innerHTML = root.innerHTML;
       // 简历的样式、疏密写在正文容器上，导出后保持同样的版面
-      const cv = resume && { style: resume.style, photo: !!resume.photo, vars: ($content().style.cssText.match(/--cv-[^;]+/g) || []).join('; ') };
+      const cv = resume && { style: resume.style, photo: !!resume.photo, left: resume.photoSide === 'left', vars: ($content().style.cssText.match(/--cv-[^;]+/g) || []).join('; ') };
       return { body: clean(copy).innerHTML, title, images, cv };
     },
   };

@@ -120,59 +120,56 @@ struct ContentView: View {
     @ToolbarContentBuilder
     private var toolbarContent: some ToolbarContent {
         ToolbarItem(placement: .navigation) {
-            Button { browser.sidebarVisible.toggle() } label: { Label("文件夹侧栏", systemImage: "folder") }
-                .pointingHandCursor()
-                .help(browser.sidebarVisible ? "收起文件夹侧栏（⌃⌘S）" : "显示文件夹侧栏（⌃⌘S）")
+            Button { browser.sidebarVisible.toggle() } label: { Image(systemName: "folder") }
+                .buttonStyle(ToolButtonStyle(active: browser.sidebarVisible, size: 15))
+                .accessibilityLabel("文件夹侧栏")
+                .hint(browser.sidebarVisible ? "收起文件夹侧栏（⌃⌘S）" : "显示文件夹侧栏（⌃⌘S）")
         }
         ToolbarItem(placement: .principal) {
             Picker("模式", selection: $session.mode) {
                 ForEach(DocumentSession.Mode.allCases) { mode in
                     Text(mode.title).tag(mode)
-                        .help(mode.isEditable ? "编辑文档（⌘2）" : "只读预览（⌘1）")
                 }
             }
             .pickerStyle(.segmented)
             .frame(width: 124)
             .pointingHandCursor()
-            .help("只读预览 ⌘1 · 编辑文档 ⌘2")
+            .hint("只读预览 ⌘1 · 编辑文档 ⌘2")
         }
-        ToolbarItemGroup(placement: .primaryAction) {
-            Button(action: session.toggleOutline) { Label("文档大纲", systemImage: "list.bullet.indent") }
-                .keyboardShortcut("o", modifiers: [.command, .shift]).help("切换文档大纲 ⇧⌘O")
-            Button {
-                AppearanceMode.set(colorScheme == .dark ? .light : .dark)
-            } label: {
-                Label("切换外观", systemImage: colorScheme == .dark ? "sun.max" : "moon")
+        // 放在同一项里，按钮大小和间距才一致
+        ToolbarItem(placement: .primaryAction) {
+            HStack(spacing: 4) {
+                Button(action: session.toggleOutline) { Image(systemName: "list.bullet.indent") }
+                    .keyboardShortcut("o", modifiers: [.command, .shift])
+                    .accessibilityLabel("文档大纲")
+                    .hint("文档大纲（⇧⌘O）")
+                Button { AppearanceMode.set(colorScheme == .dark ? .light : .dark) } label: { Image(systemName: colorScheme == .dark ? "sun.max" : "moon") }
+                    .accessibilityLabel("切换外观")
+                    .hint(colorScheme == .dark ? "切换为浅色" : "切换为深色")
+                Button { session.copyRich() } label: { Image(systemName: "doc.on.doc") }
+                    .contextMenu { CopyThemePicker() }
+                    .accessibilityLabel("复制为富文本")
+                    .hint("复制为富文本，右键选择样式（⇧⌘C）")
+                Menu {
+                    Button("导出 PDF…") { session.exportPDF() }
+                    Button("导出 Word…") { session.exportWord() }
+                    Button("导出 HTML…") { session.exportHTML() }
+                    Button("导出长图…") { session.exportImage() }
+                    Button("打印…") { session.printDocument() }
+                    Divider()
+                    Menu("富文本样式") { CopyThemePicker() }
+                    Button("字数与阅读时间") { session.statistics() }
+                    if session.sourceVisible { Toggle("预览滚动同步到源码", isOn: $session.reverseScroll) }
+                } label: {
+                    Image(systemName: "square.and.arrow.up").offset(y: -1)
+                }
+                .menuStyle(.button)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .accessibilityLabel("导出")
+                .hint("导出 PDF、Word、HTML、长图或打印")
             }
-            .pointingHandCursor()
-            .help(colorScheme == .dark ? "切换为浅色" : "切换为深色")
-
-            Menu {
-                CopyThemePicker()
-            } label: {
-                Label("复制为富文本", systemImage: "doc.on.doc")
-            } primaryAction: {
-                session.copyRich()
-            }
-            .pointingHandCursor()
-            .help("复制为富文本（⇧⌘C）：有选中内容时只复制选中部分。按住可选择排版样式")
-
-            Menu {
-                Button("字数与阅读时间") { session.statistics() }
-                if session.sourceVisible { Toggle("预览滚动同步到源码", isOn: $session.reverseScroll) }
-                Divider()
-                Button("导出 PDF…") { session.exportPDF() }
-                Button("导出 Word…") { session.exportWord() }
-                Button("导出 HTML…") { session.exportHTML() }
-                Button("导出长图…") { session.exportImage() }
-                Divider()
-                Button("打印…") { session.printDocument() }
-            } label: {
-                Label("导出", systemImage: "square.and.arrow.up")
-            }
-            .pointingHandCursor()
-            .accessibilityLabel("导出")
-            .help("导出 PDF、Word、HTML、长图或打印")
+            .buttonStyle(ToolButtonStyle(size: 15))
         }
     }
 
@@ -338,18 +335,18 @@ private struct FindBar: View {
                 .foregroundStyle(.secondary)
                 .frame(minWidth: 46)
             Button(action: session.findPrevious) { Image(systemName: "chevron.up") }
-                .help("查找上一个匹配（⇧⌘G）")
+                .hint("查找上一个匹配（⇧⌘G）")
                 .pointingHandCursor()
                 .disabled(session.findCount == 0)
             Button(action: session.findNext) { Image(systemName: "chevron.down") }
-                .help("查找下一个匹配（⌘G）")
+                .hint("查找下一个匹配（⌘G）")
                 .pointingHandCursor()
                 .disabled(session.findCount == 0)
             if session.sourceVisible {
                 Menu {
                     Toggle("区分大小写", isOn: $search.matchCase)
                     Toggle("正则表达式", isOn: $search.regex)
-                } label: { Image(systemName: "textformat") }.fixedSize()
+                } label: { Image(systemName: "textformat") }.fixedSize().hint("查找选项：区分大小写、正则")
                   .onChange(of: search.matchCase) { session.performFind() }
                   .onChange(of: search.regex) { session.performFind() }
                 TextField("替换为", text: $replacement).frame(width: 110)
@@ -357,7 +354,7 @@ private struct FindBar: View {
                 Button("全部替换") { session.replaceFound(with: replacement, all: true) }.disabled(search.count == 0)
             }
             Button(action: session.hideFind) { Image(systemName: "xmark") }
-                .help("关闭查找（Esc）")
+                .hint("关闭查找（Esc）")
                 .pointingHandCursor()
         }
         .buttonStyle(.borderless)
@@ -481,7 +478,7 @@ private struct FormatBar: View {
                 .menuStyle(.borderlessButton)
                 .fixedSize()
                 .padding(.horizontal, 6)
-                .help("段落样式：正文 ⌥⌘0 · 标题 ⌥⌘1–6")
+                .hint("段落样式：正文 ⌥⌘0 · 标题 ⌥⌘1–6")
                 .pointingHandCursor()
                 .disabled(inCode)
                 separator
@@ -516,11 +513,11 @@ private struct FormatBar: View {
                     Image(systemName: "tablecells")
                 }
                 .accessibilityLabel("表格")
-                .menuStyle(.borderlessButton)
+                .menuStyle(.button)
+                .buttonStyle(ToolButtonStyle(active: state.table))
+                .menuIndicator(.hidden)
                 .fixedSize()
-                .padding(.horizontal, 6)
-                .help(state.table ? "表格：插入 / 删除行和列（Tab 切换单元格）" : "插入表格")
-                .pointingHandCursor()
+                .hint(state.table ? "插入或删除行和列" : "插入表格")
                 .disabled(inCode)
                 tool("minus", "插入分割线", disabled: inCode) { session.format("hr") }
                 tool("photo", "从文件插入图片") { session.insertImage() }
@@ -549,29 +546,32 @@ private struct FormatBar: View {
         Button(action: action) {
             Image(systemName: symbol)
         }
-        .buttonStyle(FormatButtonStyle(active: active))
+        .buttonStyle(ToolButtonStyle(active: active))
         .disabled(disabled)
-        .help(help)
+        .hint(help)
         .accessibilityLabel(help.components(separatedBy: "（").first ?? help)
     }
 }
 
-private struct FormatButtonStyle: ButtonStyle {
-    let active: Bool
+/// 窗口工具栏和格式工具栏共用：图标按钮同样大小，悬停时加底色
+private struct ToolButtonStyle: ButtonStyle {
+    var active = false
+    var size: CGFloat = 13
 
     func makeBody(configuration: Configuration) -> some View {
-        FormatButtonBody(configuration: configuration, active: active)
+        ToolButtonBody(configuration: configuration, active: active, size: size)
     }
 
-    private struct FormatButtonBody: View {
+    private struct ToolButtonBody: View {
         let configuration: ButtonStyleConfiguration
         let active: Bool
+        let size: CGFloat
         @Environment(\.isEnabled) private var isEnabled
         @State private var hovering = false
 
         var body: some View {
             configuration.label
-                .font(.system(size: 13, weight: .medium))
+                .font(.system(size: size, weight: size > 13 ? .regular : .medium))
                 .frame(width: 30, height: 26)
                 .foregroundStyle(active ? Color.accentColor : Color.primary.opacity(isEnabled ? 0.78 : 0.25))
                 .background(

@@ -68,26 +68,13 @@ struct DocxWriter {
     private var contentEMU: Double { Double(contentTwips) * 635 }
     private var accent: String { String((resume?.color ?? "#1F4E8C").dropFirst()) }
 
-    init(title: String, resume: ResumeState? = nil, photo: Data? = nil) {
+    init(title: String, resume: ResumeState? = nil, photo: (data: Data, ext: String)? = nil) {
         self.title = title
         self.resume = resume
         if let photo {
-            media.append(("photo.jpeg", photo))
+            media.append(("photo.\(photo.ext)", photo.data))
             self.photo = 0
         }
-    }
-
-    /// 证件照按 5:7 居中裁切，缩到打印够用的大小
-    static func portrait(_ url: URL) -> Data? {
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
-              let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceCreateThumbnailWithTransform: true,
-                                                                         kCGImageSourceThumbnailMaxPixelSize: 1400] as CFDictionary) else { return nil }
-        let width = min(CGFloat(image.width), CGFloat(image.height) * 5 / 7), height = width * 7 / 5
-        guard let cropped = image.cropping(to: CGRect(x: (CGFloat(image.width) - width) / 2, y: (CGFloat(image.height) - height) / 2, width: width, height: height)) else { return nil }
-        let data = NSMutableData()
-        guard let target = CGImageDestinationCreateWithData(data, UTType.jpeg.identifier as CFString, 1, nil) else { return nil }
-        CGImageDestinationAddImage(target, cropped, [kCGImageDestinationLossyCompressionQuality: 0.92] as CFDictionary)
-        return CGImageDestinationFinalize(target) ? data as Data : nil
     }
 
     mutating func add(_ data: Data, ext: String, for shot: Int, key: String?) {
@@ -260,17 +247,19 @@ struct DocxWriter {
             + "<pic:spPr><a:xfrm><a:off x=\"0\" y=\"0\"/><a:ext \(size)/></a:xfrm><a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>"
     }
 
-    /// 页头和证件照放进一行无边框表格：照片不会压到下面的栏目，各种软件里位置都一致
+    /// 页头和形象照放进一行无边框表格：照片不会压到下面的栏目，各种软件里位置都一致
     private mutating func header(_ blocks: [WordBlock]) -> String {
         guard let photo, let resume else { return "" }
         let side = Int(resume.photoWidth * 56.7) + 200
         // 居中的页头在左侧留出同样的宽度，姓名才在页面正中
-        let widths = resume.style == .modern ? [contentTwips - side, side] : [side, contentTwips - side * 2, side]
+        var widths = resume.style == .modern ? [contentTwips - side, side] : [side, contentTwips - side * 2, side]
         var cells = resume.style == .modern ? [] : ["<w:p/>"]
         let text = blocks.map { xml(for: $0) }.joined()
         cells.append(text.isEmpty ? "<w:p/>" : text)
         let pixels = resume.photoWidth * 96 / 25.4
-        cells.append("<w:p><w:pPr><w:spacing w:after=\"0\"/><w:jc w:val=\"right\"/></w:pPr>" + drawing(WordRun(width: pixels, height: pixels * 7 / 5, alt: "证件照"), media: photo) + "</w:p>")
+        cells.append("<w:p><w:pPr><w:spacing w:after=\"0\"/><w:jc w:val=\"\(resume.photoLeft ? "left" : "right")\"/></w:pPr>"
+                     + drawing(WordRun(width: pixels, height: pixels * resume.crop.shape.tall, alt: "形象照"), media: photo) + "</w:p>")
+        if resume.photoLeft { widths.reverse(); cells.reverse() }
         return "<w:tbl><w:tblPr><w:tblW w:w=\"\(contentTwips)\" w:type=\"dxa\"/><w:tblLayout w:type=\"fixed\"/><w:tblCellMar><w:left w:w=\"0\" w:type=\"dxa\"/><w:right w:w=\"0\" w:type=\"dxa\"/></w:tblCellMar></w:tblPr><w:tblGrid>"
             + widths.map { "<w:gridCol w:w=\"\($0)\"/>" }.joined() + "</w:tblGrid><w:tr>"
             + zip(widths, cells).map { "<w:tc><w:tcPr><w:tcW w:w=\"\($0)\" w:type=\"dxa\"/></w:tcPr>\($1)</w:tc>" }.joined() + "</w:tr></w:tbl>"

@@ -22,6 +22,8 @@ struct ResumeState: Equatable {
     var color = "#1F4E8C"
     var photo = ""
     var photoWidth = 26.0
+    var crop = PictureCrop.Photo()
+    var photoLeft = false
     var onePage = false
     var job = ""
     /// 针对岗位的版本记录主简历的文件名，主简历为空
@@ -39,6 +41,10 @@ struct ResumeState: Equatable {
         color = dict["color"] as? String ?? color
         photo = dict["photo"] as? String ?? ""
         photoWidth = (dict["photoWidth"] as? NSNumber)?.doubleValue ?? photoWidth
+        let number = { (key: String, fallback: Double) in (dict[key] as? NSNumber)?.doubleValue ?? fallback }
+        crop = PictureCrop.Photo(zoom: number("photoZoom", 1), turn: number("photoTurn", 0), x: number("photoX", 50), y: number("photoY", 50),
+                                 shape: PictureCrop.Photo.Shape(rawValue: dict["photoShape"] as? String ?? "") ?? .rect)
+        photoLeft = dict["photoSide"] as? String == "left"
         onePage = dict["onePage"] as? Bool ?? false
         job = dict["job"] as? String ?? ""
         base = dict["base"] as? String ?? ""

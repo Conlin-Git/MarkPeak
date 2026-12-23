@@ -50,7 +50,7 @@ enum ResumeCheck {
         }
         if headerText.range(of: email, options: .regularExpression) == nil { issues.append(ResumeIssue(level: .problem, line: nil, message: "页头没有找到邮箱")) }
         if headerText.range(of: phone, options: .regularExpression) == nil { issues.append(ResumeIssue(level: .problem, line: nil, message: "页头没有找到手机号")) }
-        if photoMissing { issues.append(ResumeIssue(level: .problem, line: nil, message: "证件照文件不存在，请重新选择")) }
+        if photoMissing { issues.append(ResumeIssue(level: .problem, line: nil, message: "形象照文件不存在，请重新选择")) }
         if pages > 2 { issues.append(ResumeIssue(level: .advice, line: nil, message: "一共 \(pages) 页，建议控制在两页以内")) }
 
         // 模板里还没替换的内容

@@ -207,11 +207,11 @@ final class ExportPage: NSObject, WKNavigationDelegate {
     // MARK: Word
 
     func word(title: String, resume: ResumeState? = nil) async throws -> Data {
-        var photo: Data?
-        if resume != nil {
+        var photo: (data: Data, ext: String)?
+        if let resume {
             _ = try await sheets()
-            if let src = try await call("return document.querySelector('.mp-photo')?.src || ''") as? String, let url = URL(string: src), url.isFileURL {
-                photo = DocxWriter.portrait(url)
+            if let src = try await call("return document.querySelector('.mp-photo img')?.src || ''") as? String, let url = URL(string: src), url.isFileURL {
+                photo = PictureCrop.render(url, photo: resume.crop)
             }
         }
         guard let json = try await call("return JSON.stringify(MarkPeak.wordModel())") as? String else { throw Failure(message: "没有可以导出的内容。") }

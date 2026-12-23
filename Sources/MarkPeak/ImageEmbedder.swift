@@ -134,12 +134,33 @@ enum ImageEmbedder {
 
     private static func openImage(_ raw: String) -> (file: FileHandle, size: Int, mime: String)? {
         let unescaped = raw.replacingOccurrences(of: "&amp;", with: "&")
+        if let crop = unescaped.range(of: "#mp-") {
+            if let image = openCropped(String(unescaped[..<crop.lowerBound]), String(unescaped[crop.upperBound...])) { return image }
+            return openImage(String(unescaped[..<crop.lowerBound]))
+        }
         guard let url = URL(string: unescaped), url.isFileURL,
               let values = try? url.resolvingSymlinksInPath().resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
               values.isRegularFile == true, let size = values.fileSize, size <= maxBytes,
               let type = imageType(of: url),
               let file = try? FileHandle(forReadingFrom: url) else { return nil }
         return (file, size, type.preferredMIMEType ?? "application/octet-stream")
+    }
+
+    /// 旋转过的图片和形象照：地址后面带着参数，先按参数生成一张再内嵌
+    private static func openCropped(_ address: String, _ options: String) -> (file: FileHandle, size: Int, mime: String)? {
+        guard let url = URL(string: address), url.isFileURL, imageType(of: url) != nil,
+              let size = try? url.resolvingSymlinksInPath().resourceValues(forKeys: [.fileSizeKey]).fileSize, size <= maxBytes else { return nil }
+        let parts = options.components(separatedBy: "=")
+        guard parts.count == 2 else { return nil }
+        let result = parts[0] == "photo" ? PictureCrop.Photo(parts[1]).flatMap { PictureCrop.render(url, photo: $0) }
+            : Double(parts[1]).flatMap { PictureCrop.render(url, turn: $0) }
+        guard let result else { return nil }
+        let temporary = FileManager.default.temporaryDirectory.appendingPathComponent("markpeak-\(UUID().uuidString)")
+        guard (try? result.data.write(to: temporary)) != nil else { return nil }
+        // 打开后就删掉文件名，读完自动释放
+        defer { try? FileManager.default.removeItem(at: temporary) }
+        guard let file = try? FileHandle(forReadingFrom: temporary) else { return nil }
+        return (file, result.data.count, "image/\(result.ext)")
     }
 
     /// 只内嵌图片。文稿里的 <img> 可以指向任何本地文件，导出后再分享会带出文件内容。
