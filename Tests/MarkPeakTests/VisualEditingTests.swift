@@ -52,6 +52,37 @@ final class VisualEditingTests: WebScriptTestCase {
           """#)
     }
 
+    func testEmptyNestedItemDoesNotChangeTheLineAbove() async throws {
+        try await check(#"""
+          const clear = (needle) => () => { getSelection().selectAllChildren(textNode(needle).parentElement); document.execCommand('delete'); };
+          // 重新打开后仍是列表：上一行没有变成标题，也没有并进编号
+          const reopen = (name, text, items) => {
+            MarkPeak.render(text, '', true, ++revision);
+            expect(name + '：没有标题', String(!!root.querySelector('h1, h2')), 'false');
+            expect(name + '：列表项', JSON.stringify(Array.from(root.querySelectorAll('li'), (li) => li.textContent.replace(/\s+/g, ''))), JSON.stringify(items));
+          };
+          for (const [name, source, wanted, items] of [
+            ['第一项', '- 乙\n  - x\n  - 丙\n', '- 乙\n\n  -\n  - 丙\n', ['乙丙', '', '丙']],
+            ['唯一项', '* 乙\n  * x\n* 丁\n', '* 乙\n\n  -\n* 丁\n', ['乙', '', '丁']],
+            ['有序', '1. 乙\n   1. x\n   2. 丙\n', '1. 乙\n\n   1.\n   2. 丙\n', ['乙丙', '', '丙']],
+            ['引用里', '> - 乙\n>   - x\n', '> - 乙\n>\n>   -\n', ['乙', '']],
+            ['不在文字下面时不加空行', '- 乙\n  - 甲\n  - x\n', '- 乙\n  - 甲\n  -\n', ['乙甲', '甲', '']],
+          ]) {
+            const text = edit(source, clear('x'));
+            expect(name, text, wanted);
+            reopen(name, text, items);
+          }
+          // 上一项也是空的：空行会让它们断开
+          const nested = edit('- 甲\n- 乙\n- 丙\n', () => { clear('乙')(); clear('丙')(); document.execCommand('indent'); });
+          expect('上一项也是空的', nested, '- 甲\n-\n  -\n');
+          reopen('上一项也是空的', nested, ['甲', '', '']);
+          const text = edit('- 乙\n', () => { caret('乙'); document.execCommand('insertParagraph'); document.execCommand('indent'); });
+          expect('回车后缩进', text, '- 乙\n\n  -\n');
+          type('新');
+          expect('输入后恢复紧凑', written(), '- 乙\n  - 新\n');
+          """#)
+    }
+
     func testCommandKeyWritesPendingInputAtOnce() async throws {
         try await check(#"""
           const press = (key) => root.dispatchEvent(new KeyboardEvent('keydown', { key, metaKey: true, bubbles: true, cancelable: true }));

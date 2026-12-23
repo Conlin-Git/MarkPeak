@@ -2542,16 +2542,23 @@
         // 缩进命令产生的 ul > ul，挂到上一项下面
         const last = items[items.length - 1];
         const pad = ' '.repeat(last.indent);
-        last.text += `\n${listMd(child).split('\n').map((l) => (l ? pad + l : l)).join('\n')}`;
+        const nested = listMd(child);
+        last.text += `${EMPTY_ITEM.test(last.text) ? '\n' : afterText(nested)}${nested.split('\n').map((l) => (l ? pad + l : l)).join('\n')}`;
       }
     }
     return items.map((it) => it.text).join(loose ? '\n\n' : '\n');
   }
 
+  // 空的列表项不能紧跟在文字下面：- 会把上一行变成标题，1. 会并进上一行。中间空一行
+  const EMPTY_ITEM = /^(?:[-*+]|\d{1,9}[.)])(?:\n|$)/;
+  const afterText = (md) => (EMPTY_ITEM.test(md) ? '\n\n' : '\n');
+
   function liMd(li, marker, loose) {
     const box = li.querySelector(':scope > input[type="checkbox"], :scope > p:first-child > input[type="checkbox"]');
     const task = box ? (box.checked ? '[x] ' : '[ ] ') : '';
-    const lines = blocksMd(li, loose ? '\n\n' : '\n').split('\n');
+    const body = loose ? blocksMd(li) : blockUnits(li).map(unitMd).filter((s) => s.trim())
+      .reduce((text, part) => (text ? text + afterText(part) + part : part), '');
+    const lines = body.split('\n');
     const pad = ' '.repeat(marker.length);
     const first = `${marker}${task}${lines[0] || ''}`.trimEnd();
     return { text: [first, ...lines.slice(1).map((l) => (l ? pad + l : l))].join('\n'), indent: marker.length };
