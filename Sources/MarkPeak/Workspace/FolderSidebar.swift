@@ -98,6 +98,7 @@ struct FolderSidebar: View {
     @FocusState private var searchFocused: Bool
     @State private var selecting = false
     @State private var selection = FolderSelection()
+    @State private var drag = FolderDrag()
     @State private var printing: [URL] = []
     private var hasQuery: Bool { !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
 
@@ -116,12 +117,9 @@ struct FolderSidebar: View {
                 .padding(.bottom, 6)
             CategoryBar(category: $category)
             ScrollViewReader { proxy in
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 1) {
-                        if hasQuery { results(files) } else { tree(rows, files) }
-                    }
-                    .padding(.horizontal, 6)
-                    .padding(.bottom, 10)
+                FolderDragList(drag: drag, selection: $selection, enabled: !files.isEmpty && printing.isEmpty,
+                               rows: { dragRows(rows) }) {
+                    if hasQuery { results(files) } else { tree(rows, files) }
                 }
                 .onAppear { reveal(proxy) }
                 .onChange(of: fileURL) { reveal(proxy) }
@@ -133,9 +131,10 @@ struct FolderSidebar: View {
             }
         }
         .focusedSceneValue(\.folderPrint, selecting || !selected.isEmpty || !printing.isEmpty ? command : nil)
-        .onChange(of: files) { selection.retainVisible(files) }
-        .onChange(of: query) { result = nil; selection = FolderSelection() }
-        .onChange(of: category) { result = nil; selection = FolderSelection() }
+        .onChange(of: result) { drag.cancel() }
+        .onChange(of: files) { drag.cancel(); selection.retainVisible(files) }
+        .onChange(of: query) { drag.cancel(); result = nil; selection = FolderSelection() }
+        .onChange(of: category) { drag.cancel(); result = nil; selection = FolderSelection() }
         .onChange(of: store.content.files) { result = nil }
         .task(id: printing) { await printFiles(printing) }
         .onReceive(store.searchableContentChanged) { if hasQuery { searchRevision &+= 1 } }
@@ -186,6 +185,13 @@ struct FolderSidebar: View {
         .padding(.vertical, 9)
     }
 
+    private func dragRows(_ rows: [FolderStore.Row]) -> [URL?] {
+        if hasQuery {
+            return result?.hits.flatMap { Array(repeating: Optional($0.file.url), count: 1 + $0.lines.count) } ?? []
+        }
+        return rows.map { $0.node.children == nil ? $0.node.url : nil }
+    }
+
     @ViewBuilder private func tree(_ rows: [FolderStore.Row], _ files: [URL]) -> some View {
         if rows.isEmpty { note(!store.loaded ? "正在读取…" : category == .all ? "没有能打开的文件" : "没有\(category.title)") }
         ForEach(rows) { row in
@@ -201,8 +207,9 @@ struct FolderSidebar: View {
     }
 
     private func fileRow(_ url: URL, kind: FileKind, depth: Int, help: String, files: [URL]) -> some View {
-        let marked = selection.contains(url)
-        return SidebarRow(title: url.lastPathComponent, symbol: kind.symbol, depth: depth, current: isCurrent(url),
+        let display = drag.preview ?? selection
+        let marked = display.contains(url)
+        return SidebarRow(title: url.lastPathComponent, symbol: kind.symbol, depth: depth, current: display.marked.isEmpty && isCurrent(url),
                           marked: marked, selecting: selecting, help: help) { activate(url, in: files) }
             .contextMenu {
                 if marked && selection.marked.contains(where: FolderPrint.supports) {
@@ -272,7 +279,7 @@ struct FolderSidebar: View {
                 }
                 HStack(spacing: 5) {
                     if !picking {
-                        Button("多选") { selecting = true }.hint("点选多个文件，或按住 ⌘ 点选、⇧ 连选")
+                        Button("多选") { selecting = true }.hint("拖动框选多个文件，⌘ 切换选择，⇧ 追加选择")
                     } else if selected.count == 2 {
                         Button("对比") { compare() }
                     }
@@ -338,6 +345,7 @@ struct FolderSidebar: View {
                 fileRow(hit.file.url, kind: hit.file.kind, depth: 0, help: hit.file.path, files: files)
                 ForEach(Array(hit.lines.enumerated()), id: \.offset) { _, line in
                     SidebarRow(title: line.label.isEmpty ? line.text : "\(line.label)  \(line.text)", symbol: nil, depth: 1, current: false,
+                               marked: (drag.preview ?? selection).contains(hit.file.url),
                                help: line.label.isEmpty ? "第 \(line.number + 1) 行" : line.label) { activate(hit.file.url, in: files, line: line) }
                 }
             }
@@ -426,7 +434,7 @@ private struct SidebarRow: View {
             }
             .padding(.leading, CGFloat(depth) * 14 + (symbol == nil ? 12 : 6))
             .padding(.trailing, 6)
-            .padding(.vertical, 4)
+            .frame(height: FolderMarquee.rowHeight)
             .background(RoundedRectangle(cornerRadius: 6).fill(marked ? Color.accentColor.opacity(0.32) : current && !selecting ? Color.accentColor.opacity(0.18) : hovering ? Color.primary.opacity(0.06) : .clear))
             .contentShape(Rectangle())
         }

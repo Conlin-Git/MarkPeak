@@ -25,6 +25,19 @@ struct FolderSelection {
         for file in files[min(start, end)...max(start, end)] where members.insert(file).inserted { marked.append(file) }
     }
 
+    mutating func addGroup(_ files: [URL]) {
+        for file in files where members.insert(file).inserted { marked.append(file) }
+        if let first = files.first { anchor = first }
+    }
+
+    mutating func toggleGroup(_ files: [URL]) {
+        let added = files.filter { !members.contains($0) }
+        members.formSymmetricDifference(files)
+        marked.removeAll { !members.contains($0) }
+        marked += added
+        if let first = files.first { anchor = first }
+    }
+
     mutating func selectAll(_ files: [URL]) {
         marked = files
         members = Set(files)
