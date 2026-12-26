@@ -179,7 +179,7 @@ struct PlainTextCanvas: NSViewRepresentable {
         session.textView = view
         apply(view)
         context.coordinator.recolor(now: true)
-        session.validate(text)
+        context.coordinator.syncStatus()
         return scroll
     }
 
@@ -189,13 +189,16 @@ struct PlainTextCanvas: NSViewRepresentable {
         apply(view)
         guard !view.hasMarkedText(), !Coordinator.same(context.coordinator.synced, text) else { return }
         // 磁盘上的文件被改写或还原到旧版本
+        context.coordinator.reloading = true
+        defer { context.coordinator.reloading = false }
+        session.invalidateFind()
         let selection = view.selectedRange()
         view.string = text
         context.coordinator.synced = Coordinator.contiguous(text)
         view.setSelectedRange(NSRange(location: min(selection.location, (text as NSString).length), length: 0))
         context.coordinator.undo.removeAllActions()
         context.coordinator.recolor(now: true)
-        session.validate(text)
+        context.coordinator.syncStatus()
         (scroll.verticalRulerView as? LineNumbers)?.changed()
     }
 
@@ -217,6 +220,18 @@ struct PlainTextCanvas: NSViewRepresentable {
         /// 与文稿的撤销记录分开，外部改动后清空
         let undo = UndoManager()
         private var coloring: Task<Void, Never>?
+        var reloading = false
+
+        /// 等 SwiftUI 完成本轮更新，再根据当时的文稿和光标重算状态。
+        func syncStatus() {
+            DispatchQueue.main.async { [weak self] in
+                guard let self, let view, parent.session.textView === view else { return }
+                let session = parent.session
+                session.moved(to: view.selectedRange().location, in: view.string as NSString)
+                session.validate(synced)
+                if session.search.visible { session.find(from: view.selectedRange().location) }
+            }
+        }
         /// 视图里现在的文字。视图给出的字符串逐字节读取很慢，转成连续存放后留一份，比较和 JSON 解析都快几十倍
         var synced = ""
 
@@ -256,7 +271,7 @@ struct PlainTextCanvas: NSViewRepresentable {
         }
 
         func textViewDidChangeSelection(_ notification: Notification) {
-            guard let view else { return }
+            guard !reloading, let view else { return }
             parent.session.moved(to: view.selectedRange().location, in: view.string as NSString)
         }
 

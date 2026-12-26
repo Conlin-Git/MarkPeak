@@ -78,6 +78,16 @@ final class WorkspaceTests: XCTestCase {
         XCTAssertEqual(FolderNode.filter(scan.nodes, .all), scan.nodes)
     }
 
+    func testRegressionSearchLimitsTheFinalFile() async throws {
+        for i in 0..<26 {
+            _ = try write(String(format: "%03d.txt", i), String(repeating: "目标\n", count: i == 0 ? 19 : 20))
+        }
+        let result = await FolderSearch.run("目标", in: FolderScanner.scan(folder).files)
+        XCTAssertEqual(result.hits.flatMap(\.lines).count, FolderSearch.totalLines)
+        XCTAssertEqual(result.hits.last?.lines.count, 1)
+        XCTAssertTrue(result.truncated)
+    }
+
     func testSearchReadsPDFWordAndSlides() async throws {
         _ = try write("a.pdf", Self.pdf(["第一页 普通", "第二页 有关键词 Needle 在这里"]))
         let word = try write("b.docx", Self.docx(["开头", "段落里的needle被拆成两段"]))

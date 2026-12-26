@@ -70,7 +70,11 @@ enum UnsavedChanges {
 
     static func saveNow(_ session: any SavableSession) {
         Task {
-            do { try await session.save(); update(session); session.shell.flash("已保存") } catch { session.shell.present(error) }
+            do {
+                try await session.save()
+                update(session)
+                session.shell.flash(session.hasUnsavedChanges ? "仍有未保存的修改" : "已保存")
+            } catch { session.shell.present(error) }
         }
     }
 
@@ -78,8 +82,9 @@ enum UnsavedChanges {
 
     /// 退出前逐个询问。返回 true 时可以退出
     static func confirmAll() async -> Bool {
-        for session in pending { if await !confirm(session) { return false } }
-        return true
+        for session in pending where session.hasUnsavedChanges { if await !confirm(session) { return false } }
+        // 等待其他窗口保存期间，先前确认过的文稿可能又被编辑。
+        return pending.isEmpty
     }
 
     /// 返回 true 表示可以关闭
@@ -94,7 +99,12 @@ enum UnsavedChanges {
         if let window = session.shell.window { answer = await alert.beginSheetModal(for: window) } else { answer = alert.runModal() }
         switch answer {
         case .alertFirstButtonReturn:
-            do { try await session.save(); update(session); return true } catch { session.shell.present(error); return false }
+            do {
+                try await session.save()
+                update(session)
+                if session.hasUnsavedChanges { session.shell.flash("仍有未保存的修改，请再次保存"); return false }
+                return true
+            } catch { session.shell.present(error); return false }
         case .alertThirdButtonReturn: session.discardChanges(); update(session); return true
         default: return false
         }

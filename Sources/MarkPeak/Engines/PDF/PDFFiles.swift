@@ -15,6 +15,7 @@ enum PDFFiles {
         /// 把签名和印章画进页面内容
         var flattens = false
         var removesPassword = false
+        var expected: FileRevision?
     }
 
     /// 先写到同一磁盘的临时位置，确认能重新打开再替换，中途失败时原文件不受影响。
@@ -54,6 +55,7 @@ enum PDFFiles {
             guard withExtendedLifetime(used, { copy.write(to: output) }) else { throw Failure.write }
         }
         guard try reopen(output, password: options.password).pageCount == draft.pageCount else { throw Failure.write }
+        try options.expected?.check(url)
         if files.fileExists(atPath: url.path) { _ = try files.replaceItemAt(url, withItemAt: output) } else { try files.moveItem(at: output, to: url) }
     }
 

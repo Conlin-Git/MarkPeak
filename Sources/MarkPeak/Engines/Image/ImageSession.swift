@@ -20,6 +20,7 @@ final class ImageSession: SavableSession {
     @Published private(set) var picture: LoadedPicture?
     @Published private(set) var failed = false
     @Published private(set) var loading = true
+    @Published private(set) var saving = false
     @Published private(set) var siblings: [URL] = []
     @Published private(set) var scale = 1.0
     @Published private(set) var fits = true
@@ -144,7 +145,7 @@ final class ImageSession: SavableSession {
         guard let image else { if !loaded.isFull { refresh() }; return }
         // RAW 冲洗后的尺寸可能与文件里登记的略有出入
         info.size = CGSize(width: image.width, height: image.height)
-        picture = LoadedPicture(url: loaded.url, content: loaded.content, live: loaded.live, image: image, info: info, isFull: true, modified: loaded.modified)
+        picture = LoadedPicture(url: loaded.url, content: loaded.content, live: loaded.live, image: image, info: info, isFull: true, revision: loaded.revision)
         // 换屏幕时重新解码的是同一张图，已识别的文字和选中的内容都留着
         refresh(reads: !loaded.isFull)
     }
@@ -160,7 +161,16 @@ final class ImageSession: SavableSession {
     }
 
     private func decode(_ target: URL, _ priority: TaskPriority) -> Task<LoadedPicture?, Never> {
-        if let ready = cache[target] { return ready }
+        if let ready = cache[target] {
+            guard priority == .userInitiated else { return ready }
+            // 预加载后图片可能已被其他程序替换。重新显示前在后台核对版本。
+            let checked: Task<LoadedPicture?, Never> = Task.detached(priority: priority) { [hdr] in
+                if let loaded = await ready.value, let saved = loaded.revision, saved == FileRevision(target) { return loaded }
+                return Task.isCancelled ? nil : ImageDecoder.load(target, hdr: hdr)
+            }
+            cache[target] = checked
+            return checked
+        }
         guard target.pathExtension.lowercased() != "svg" else { return Task { nil } }
         let task = Task.detached(priority: priority) { [hdr] in Task.isCancelled ? nil : ImageDecoder.load(target, hdr: hdr) }
         cache[target] = task
@@ -241,7 +251,10 @@ final class ImageSession: SavableSession {
         Task { if await leave() { show(url, page: info.page + delta) } }
     }
 
-    private func leave() async -> Bool { hasUnsavedChanges ? await UnsavedChanges.confirm(self) : true }
+    private func leave() async -> Bool {
+        guard !saving else { return false }
+        return hasUnsavedChanges ? await UnsavedChanges.confirm(self) : true
+    }
 
     /// 标题、代理图标、侧栏选中项和文件信息都跟着窗口的文稿走。快速翻看时停下来再改
     private func rename() {
@@ -434,7 +447,7 @@ final class ImageSession: SavableSession {
     // MARK: 编辑
 
     var hasUnsavedChanges: Bool { !edit.isIdentity && edit != exported }
-    var canEdit: Bool { picture != nil && !isVector && !isEmbedded }
+    var canEdit: Bool { picture != nil && !isVector && !isEmbedded && !saving && !loading }
 
     func change(_ update: (inout Edit) -> Void) {
         guard canEdit else { return }
@@ -447,7 +460,7 @@ final class ImageSession: SavableSession {
     }
 
     func undo(redo: Bool) {
-        guard draft == nil, let next = redo ? redoStack.popLast() : undoStack.popLast() else { return }
+        guard !saving, !loading, draft == nil, let next = redo ? redoStack.popLast() : undoStack.popLast() else { return }
         if redo { undoStack.append(edit) } else { redoStack.append(edit) }
         set(next)
     }
@@ -539,6 +552,7 @@ final class ImageSession: SavableSession {
 
     /// ⌘S 和关闭前的保存：先建议另存，确认后才覆盖原图。同一张图确认过一次后不再问
     func save() async throws {
+        guard !saving, !loading, draft == nil else { throw CancellationError() }
         guard hasUnsavedChanges else { return }
         guard canOverwrite else { try await saveCopy(); return }
         if overwriting != url {
@@ -567,13 +581,16 @@ final class ImageSession: SavableSession {
     }
 
     func overwrite() async throws {
-        guard let picture, let format, canOverwrite else { return }
-        let target = url, edit = edit
-        if let now = ImageDecoder.date(target), now != picture.modified {
-            cache[target] = nil
-            throw PictureWriter.Failure(errorDescription: "「\(target.lastPathComponent)」已被其他应用修改，没有覆盖。请重新打开这张图片再编辑。")
-        }
-        try await Task.detached(priority: .userInitiated) { try PictureWriter.write(picture.content, info: picture.info, edit: edit, format: format, quality: nil, to: target) }.value
+        guard !saving, !loading, draft == nil, let picture, let format, canOverwrite else { throw CancellationError() }
+        guard let expected = picture.revision else { throw FileRevision.Conflict(name: url.lastPathComponent) }
+        let target = url, edit = edit, current = shown
+        try expected.check(target)
+        saving = true
+        defer { saving = false }
+        try await Task.detached(priority: .userInitiated) {
+            try PictureWriter.write(picture.content, info: picture.info, edit: edit, format: format, quality: nil, to: target, expected: expected)
+        }.value
+        guard current == shown, target == url else { return }
         overwriting = target
         await reload(page: picture.info.page)
     }
@@ -589,17 +606,26 @@ final class ImageSession: SavableSession {
     }
 
     func saveCopy() async throws {
-        guard let picture else { return }
+        guard !saving, !loading, draft == nil, let picture else { throw CancellationError() }
+        let current = shown
+        saving = true
+        defer { saving = false }
         let options = ExportOptions(session: self)
         guard let target = await ask(name: stem, types: [options.format.type], options: options) else { throw CancellationError() }
+        guard current == shown else { throw CancellationError() }
         try await export(to: target, format: options.format, quality: options.quality)
+        guard current == shown else { return }
         if Self.same(target, url) { await reload(page: picture.info.page) } else { exported = edit; UnsavedChanges.update(self) }
         flash("已存为「\(target.lastPathComponent)」")
     }
 
     func export(to target: URL, format: PictureFormat, quality: Double) async throws {
         let source = try await exportSource(), edit = edit
-        try await Task.detached(priority: .userInitiated) { try PictureWriter.write(source.content, info: source.info, edit: edit, format: format, quality: quality, to: target) }.value
+        let expected = Self.same(target, source.url) ? source.revision : nil
+        try await Task.detached(priority: .userInitiated) {
+            try source.revision?.check(source.url)
+            try PictureWriter.write(source.content, info: source.info, edit: edit, format: format, quality: quality, to: target, expected: expected)
+        }.value
     }
 
     func encode(_ format: PictureFormat, quality: Double) async throws -> Data {

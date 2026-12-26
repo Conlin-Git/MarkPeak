@@ -130,12 +130,13 @@ enum OfficeFiles {
         return Stamp(date: values?.contentModificationDate, size: values?.fileSize)
     }
 
-    static func replace(_ url: URL, with data: Data) throws {
+    static func replace(_ url: URL, with data: Data, expected: Stamp? = nil) throws {
         let target = url.resolvingSymlinksInPath(), manager = FileManager.default
         let folder = try manager.url(for: .itemReplacementDirectory, in: .userDomainMask, appropriateFor: target, create: true)
         defer { try? manager.removeItem(at: folder) }
         let draft = folder.appendingPathComponent(target.lastPathComponent)
         try data.write(to: draft)
+        if let expected, stamp(url) != expected { throw FileRevision.Conflict(name: url.lastPathComponent) }
         _ = try manager.replaceItemAt(target, withItemAt: draft)
     }
 

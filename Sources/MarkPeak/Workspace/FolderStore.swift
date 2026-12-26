@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 
 /// 侧栏里的一个文件夹或能打开的文件
 struct FolderNode: Identifiable, Equatable, Sendable {
@@ -124,6 +125,7 @@ final class FolderStore: ObservableObject {
     }
 
     let root: URL
+    let searchableContentChanged = PassthroughSubject<Void, Never>()
     @Published private(set) var content = FolderScanner.Result()
     @Published private(set) var loaded = false
     @Published private(set) var expanded: Set<String> = []
@@ -138,7 +140,10 @@ final class FolderStore: ObservableObject {
         self.root = root
         self.scanner = scanner
         refresh()
-        watcher = FolderWatcher(root) { [weak self] in self?.refresh() }
+        watcher = FolderWatcher(root) { [weak self] structural in
+            if structural { self?.refresh() }
+            self?.searchableContentChanged.send()
+        }
     }
 
     deinit { scan?.cancel() }
@@ -203,14 +208,14 @@ final class FolderStore: ObservableObject {
     }
 }
 
-/// 只关心增删和改名，内容改动不需要重新列目录
+/// 增删和改名需要重新列目录，单纯写入只通知正在搜索的侧栏。
 private final class FolderWatcher {
     private var stream: FSEventStreamRef?
-    private let onChange: @MainActor () -> Void
+    private let onChange: @MainActor (Bool) -> Void
     /// 事件在主线程送达，监听却可能在别的线程释放。交给系统的是这个盒子，由系统持有，监听没了就什么也不做
     private final class Box { weak var watcher: FolderWatcher? }
 
-    init(_ folder: URL, onChange: @escaping @MainActor () -> Void) {
+    init(_ folder: URL, onChange: @escaping @MainActor (Bool) -> Void) {
         self.onChange = onChange
         let box = Box()
         var context = FSEventStreamContext(version: 0, info: Unmanaged.passUnretained(box).toOpaque(),
@@ -220,9 +225,10 @@ private final class FolderWatcher {
             guard let info else { return }
             let changed = kFSEventStreamEventFlagItemCreated | kFSEventStreamEventFlagItemRemoved | kFSEventStreamEventFlagItemRenamed
                 | kFSEventStreamEventFlagMustScanSubDirs | kFSEventStreamEventFlagRootChanged
-            guard (0..<count).contains(where: { Int(flags[$0]) & changed != 0 }) else { return }
+            let structural = (0..<count).contains { Int(flags[$0]) & changed != 0 }
+            guard structural || (0..<count).contains(where: { Int(flags[$0]) & kFSEventStreamEventFlagItemModified != 0 }) else { return }
             guard let watcher = Unmanaged<Box>.fromOpaque(info).takeUnretainedValue().watcher else { return }
-            MainActor.assumeIsolated { watcher.onChange() }
+            MainActor.assumeIsolated { watcher.onChange(structural) }
         }
         stream = FSEventStreamCreate(nil, callback, &context, [folder.path] as CFArray, FSEventStreamEventId(kFSEventStreamEventIdSinceNow), 0.8,
                                      FSEventStreamCreateFlags(kFSEventStreamCreateFlagFileEvents | kFSEventStreamCreateFlagWatchRoot))
@@ -324,6 +330,13 @@ enum FolderSearch {
                     ready += 1
                     guard let hit else { continue }
                     guard total < totalLines else { result.truncated = true; group.cancelAll(); return result }
+                    let remaining = totalLines - total
+                    if hit.lines.count > remaining {
+                        result.hits.append(Hit(file: hit.file, lines: Array(hit.lines.prefix(remaining))))
+                        result.truncated = true
+                        group.cancelAll()
+                        return result
+                    }
                     total += max(1, hit.lines.count)
                     result.hits.append(hit)
                 }

@@ -49,19 +49,20 @@ enum PictureWriter {
     }
 
     /// 先写到临时文件，成功后再替换，失败时原文件不受影响
-    static func replace(_ target: URL, _ write: (URL) throws -> Bool) throws {
+    static func replace(_ target: URL, expected: FileRevision? = nil, _ write: (URL) throws -> Bool) throws {
         let folder = try FileManager.default.url(for: .itemReplacementDirectory, in: .userDomainMask, appropriateFor: target, create: true)
         defer { try? FileManager.default.removeItem(at: folder) }
         let temporary = folder.appendingPathComponent(target.lastPathComponent)
         guard try write(temporary) else { throw Failure.write }
+        try expected?.check(target)
         if FileManager.default.fileExists(atPath: target.path) { _ = try FileManager.default.replaceItemAt(target, withItemAt: temporary) }
         else { try FileManager.default.moveItem(at: temporary, to: target) }
     }
 
     /// quality 为 nil 时表示写回原文件：能无损就无损
-    static func write(_ content: URL, info: PictureInfo, edit: PictureCrop.Edit, format: PictureFormat, quality: Double?, to target: URL) throws {
+    static func write(_ content: URL, info: PictureInfo, edit: PictureCrop.Edit, format: PictureFormat, quality: Double?, to target: URL, expected: FileRevision? = nil) throws {
         let data = try encode(content, info: info, edit: edit, format: format, quality: quality)
-        try replace(target) { try data.write(to: $0); return true }
+        try replace(target, expected: expected) { try data.write(to: $0); return true }
     }
 
     static func encode(_ content: URL, info: PictureInfo, edit: PictureCrop.Edit, format: PictureFormat, quality: Double?) throws -> Data {

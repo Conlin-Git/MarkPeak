@@ -31,6 +31,26 @@ final class DelimitedTextTests: XCTestCase {
         XCTAssertEqual(table.fields(1), ["\"没有配对", "2"])
     }
 
+    func testRegressionSimpleCellEditsMatchFullScan() {
+        var table = DelimitedText("name,value\r\n1,\"二\"\r\n3,4\r\n5,6")
+        for index in 0..<120 {
+            let value = ["", "longer", "新", "a,b", "1\n2", "5", "\"", "x"][index % 8]
+            table.set([.init(row: index % 3 + 1, column: (index / 3) % 2, value: value)])
+            let rescanned = DelimitedText(table.text)
+            XCTAssertEqual(table.starts, rescanned.starts)
+            XCTAssertEqual(table.columns, rescanned.columns)
+            XCTAssertEqual(table.packed(), rescanned.packed())
+        }
+    }
+
+    func testRegressionTSVWithThousandsSeparators() {
+        var table = DelimitedText("2026\t1,234,567\n2025\t2,345,678\n", tabs: true)
+        XCTAssertEqual(table.fields(0), ["2026", "1,234,567"])
+        table.set([.init(row: 1, column: 1, value: "5,000")])
+        XCTAssertEqual(table.text, "2026\t1,234,567\n2025\t5,000\n")
+        XCTAssertEqual(DelimitedText("a,b\n1,2", tabs: true).separator, 44)
+    }
+
     func testDetectsSeparator() {
         for (text, separator) in [("a;b;c\n1,5;2;3\n", ";"), ("a\tb\n1,2\t3\n", "\t"), ("a|b|c\n1|2|3", "|"), ("名,值\n甲,1", ","), ("只有一列\n内容", ","), ("sep=;\na,b;c\n", ";")] {
             XCTAssertEqual(DelimitedText(text).separator, Array(separator.utf8)[0], text)
@@ -352,6 +372,31 @@ final class WorkbookTests: XCTestCase {
         try await during()
         _ = try await run(session, "window.go(); delete window.go")
         try await work.value
+    }
+
+    func testRegressionDirtyWorkbookWithoutPageMustNotReportSuccess() async throws {
+        let url = try await workbook("crash.xlsx"), session = try await open(url)
+        let original = try Data(contentsOf: url)
+        _ = try await run(session, "Sheet.grid.events.edit([[1, 0, '修改']])")
+        try await wait { session.dirty }
+        let web = try XCTUnwrap(session.canvas.web)
+        web.navigationDelegate?.webViewWebContentProcessDidTerminate?(web)
+        try await wait { session.phase == .unreadable }
+        do { try await session.save(); XCTFail("页面已退出，不能报告保存成功") } catch {}
+        XCTAssertTrue(session.hasUnsavedChanges)
+        XCTAssertEqual(try Data(contentsOf: url), original)
+    }
+
+    func testRegressionLongCellContinuesOnNextPage() async throws {
+        let csv = folder.appendingPathComponent("long.csv"), pdf = folder.appendingPathComponent("long.pdf")
+        let body = "A,B\nx,HEADMARK " + String(repeating: "abcdef ", count: 700) + "ENDMARK\ny,FINALROW\n"
+        try Data(body.utf8).write(to: csv)
+        let session = try await open(csv, text: body)
+        try await session.writePDF(to: pdf)
+        let document = try XCTUnwrap(PDFDocument(url: pdf))
+        let text = try XCTUnwrap(document.string)
+        XCTAssertGreaterThan(document.pageCount, 1)
+        for marker in ["HEADMARK", "ENDMARK", "FINALROW"] { XCTAssertEqual(text.components(separatedBy: marker).count, 2, marker) }
     }
 
     func testClosingStateWhileSaving() async throws {

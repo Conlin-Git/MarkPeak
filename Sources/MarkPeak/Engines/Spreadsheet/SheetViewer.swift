@@ -5,7 +5,7 @@ struct SheetViewer: View {
     let url: URL
     var document: Binding<EditableTextDocument>?
     /// 更大的文本表格读进网页会占用几个 GB 内存，改为按行浏览
-    static let textLimit = 100 * 1024 * 1024
+    static let textLimit = EditableTextDocument.tableLimit
 
     init(url: URL, document: Binding<EditableTextDocument>? = nil) {
         self.url = url

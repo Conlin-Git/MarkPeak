@@ -61,6 +61,20 @@ final class ArchiveTests: XCTestCase {
     }
     private func read(_ url: URL, _ path: String) -> String? { try? String(contentsOf: url.appendingPathComponent(path), encoding: .utf8) }
 
+    func testRegressionEmptySparseTarEntryKeepsLogicalSize() throws {
+        let original = file("holes.bin"), archive = file("holes.tar"), output = file("out")
+        try Data().write(to: original)
+        let handle = try FileHandle(forWritingTo: original)
+        try handle.truncate(atOffset: 4 << 20)
+        try handle.close()
+        try run("/usr/bin/tar", ["--format", "pax", "-cf", archive.path, original.lastPathComponent])
+        try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
+        let listing = try ArchiveReader.list(archive)
+        let report = try ArchiveReader.extract(archive, [0: ["restored"]], listing: listing, into: output, password: nil, limit: 8 << 20)
+        XCTAssertEqual(report.written, 1)
+        XCTAssertTrue(try Data(contentsOf: output.appendingPathComponent("restored")) == Data(contentsOf: original))
+    }
+
     func testFormatsListAndExtract() throws {
         let root = try source()
         try run("/usr/bin/zip", ["-qry", "../a.zip", "."], in: root)

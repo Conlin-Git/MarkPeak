@@ -70,6 +70,20 @@ final class FolderBrowser: ObservableObject {
     }
 }
 
+/// 有选择时让文件菜单和侧栏使用同一批文件。没有选择时保留文稿自己的 ⌘P。
+struct FolderPrintCommand: FocusedValueKey {
+    typealias Value = FolderPrintCommand
+    let enabled: Bool
+    let perform: () -> Void
+}
+
+extension FocusedValues {
+    var folderPrint: FolderPrintCommand? {
+        get { self[FolderPrintCommand.self] }
+        set { self[FolderPrintCommand.self] = newValue }
+    }
+}
+
 struct FolderSidebar: View {
     @ObservedObject var store: FolderStore
     @ObservedObject var browser: FolderBrowser
@@ -80,11 +94,18 @@ struct FolderSidebar: View {
     @AppStorage("folderCategory") private var category = FileCategory.all
     @State private var result: FolderSearch.Result?
     @State private var searching = false
+    @State private var searchRevision = 0
     @FocusState private var searchFocused: Bool
-    /// 按住 ⌘ 点选的文件，选中两个可以对比
-    @State private var marked: [URL] = []
+    @State private var selecting = false
+    @State private var selection = FolderSelection()
+    @State private var printing: [URL] = []
+    private var hasQuery: Bool { !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
 
     var body: some View {
+        let rows = hasQuery ? [] : store.rows(category)
+        let files = hasQuery ? (result?.hits.map(\.file.url) ?? []) : rows.compactMap { $0.node.children == nil ? $0.node.url : nil }
+        let selected = selection.ordered(in: files)
+        let command = FolderPrintCommand(enabled: printing.isEmpty && selected.contains(where: FolderPrint.supports)) { printing = selected }
         VStack(spacing: 0) {
             header
             TextField("搜索文件名和正文", text: $query)
@@ -94,18 +115,10 @@ struct FolderSidebar: View {
                 .padding(.horizontal, 10)
                 .padding(.bottom, 6)
             CategoryBar(category: $category)
-            if !marked.isEmpty {
-                HStack(spacing: 6) {
-                    Text(marked.count == 2 ? "已选两个文件" : "按住 ⌘ 再选一个").font(.system(size: 11.5)).foregroundStyle(.secondary)
-                    Spacer(minLength: 0)
-                    if marked.count == 2 { Button("对比") { CompareWindows.open(marked[0], marked[1], beside: shell.window); marked = [] }.controlSize(.small) }
-                    Button("取消") { marked = [] }.controlSize(.small)
-                }.padding(.horizontal, 12).padding(.bottom, 7)
-            }
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 1) {
-                        if query.trimmingCharacters(in: .whitespaces).isEmpty { tree } else { results }
+                        if hasQuery { results(files) } else { tree(rows, files) }
                     }
                     .padding(.horizontal, 6)
                     .padding(.bottom, 10)
@@ -114,8 +127,19 @@ struct FolderSidebar: View {
                 .onChange(of: fileURL) { reveal(proxy) }
                 .onChange(of: store.loaded) { reveal(proxy) }
             }
+            if !files.isEmpty || selecting || !printing.isEmpty {
+                Divider()
+                actions(files, selected: selected, command: command)
+            }
         }
-        .task(id: SearchKey(query: query, files: store.content.files.count, category: category)) { await search() }
+        .focusedSceneValue(\.folderPrint, selecting || !selected.isEmpty || !printing.isEmpty ? command : nil)
+        .onChange(of: files) { selection.retainVisible(files) }
+        .onChange(of: query) { result = nil; selection = FolderSelection() }
+        .onChange(of: category) { result = nil; selection = FolderSelection() }
+        .onChange(of: store.content.files) { result = nil }
+        .task(id: printing) { await printFiles(printing) }
+        .onReceive(store.searchableContentChanged) { if hasQuery { searchRevision &+= 1 } }
+        .task(id: SearchKey(query: query, files: store.content.files, category: category, revision: searchRevision)) { await search() }
         .task(id: store.content.files.count) {
             // 等列表稳定后再在后台解析正文
             try? await Task.sleep(for: .seconds(1.5))
@@ -134,8 +158,9 @@ struct FolderSidebar: View {
 
     private struct SearchKey: Equatable {
         let query: String
-        let files: Int
+        let files: [FolderFile]
         let category: FileCategory
+        let revision: Int
     }
 
     private var header: some View {
@@ -161,44 +186,159 @@ struct FolderSidebar: View {
         .padding(.vertical, 9)
     }
 
-    @ViewBuilder private var tree: some View {
-        let rows = store.rows(category)
+    @ViewBuilder private func tree(_ rows: [FolderStore.Row], _ files: [URL]) -> some View {
         if rows.isEmpty { note(!store.loaded ? "正在读取…" : category == .all ? "没有能打开的文件" : "没有\(category.title)") }
         ForEach(rows) { row in
-            let current = row.node.children == nil && isCurrent(row.node.url)
-            SidebarRow(title: row.node.name,
-                       symbol: row.node.children == nil ? row.node.kind.symbol : store.expanded.contains(row.node.id) ? "chevron.down" : "chevron.right",
-                       depth: row.depth, current: current, marked: marked.contains(row.node.url), help: row.node.url.path) {
-                if row.node.children != nil { store.toggle(row.node) } else if NSEvent.modifierFlags.contains(.command) { mark(row.node.url) } else { marked = []; open(row.node.url) }
-            }
-            .contextMenu {
-                if row.node.children == nil { compareItems(row.node.url) }
-                Button("在访达中显示") { NSWorkspace.shared.activateFileViewerSelecting([row.node.url]) }
+            if row.node.children == nil {
+                fileRow(row.node.url, kind: row.node.kind, depth: row.depth, help: row.node.url.path, files: files)
+            } else {
+                SidebarRow(title: row.node.name, symbol: store.expanded.contains(row.node.id) ? "chevron.down" : "chevron.right",
+                           depth: row.depth, current: false, help: row.node.url.path) { store.toggle(row.node) }
+                    .contextMenu { Button("在访达中显示") { Workspace.reveal(row.node.url) } }
             }
         }
         if store.content.truncated { note("文件太多，只列出前 \(FolderScanner.fileLimit.formatted()) 篇") }
     }
 
-    private func mark(_ url: URL) {
-        if let index = marked.firstIndex(of: url) { marked.remove(at: index) } else { marked = Array((marked + [url]).suffix(2)) }
+    private func fileRow(_ url: URL, kind: FileKind, depth: Int, help: String, files: [URL]) -> some View {
+        let marked = selection.contains(url)
+        return SidebarRow(title: url.lastPathComponent, symbol: kind.symbol, depth: depth, current: isCurrent(url),
+                          marked: marked, selecting: selecting, help: help) { activate(url, in: files) }
+            .contextMenu {
+                if marked && selection.marked.contains(where: FolderPrint.supports) {
+                    Button("打印所选文件…") { printing = selection.ordered(in: files) }.disabled(!printing.isEmpty)
+                } else if FolderPrint.supports(url) {
+                    Button("打印此文件…") { printing = [url] }.disabled(!printing.isEmpty)
+                }
+                if marked && selection.marked.count == 2 {
+                    Button("对比选中的两个文件") { compare() }
+                } else if let fileURL, !isCurrent(url) {
+                    Button("与当前文件对比") { CompareWindows.open(fileURL, url, beside: shell.window) }
+                }
+                Button("在访达中显示") { Workspace.reveal(url) }
+            }
     }
 
-    @ViewBuilder private func compareItems(_ url: URL) -> some View {
-        if marked.count == 2, marked.contains(url) {
-            Button("对比选中的两个文件") { CompareWindows.open(marked[0], marked[1], beside: shell.window); marked = [] }
-        } else if let fileURL, !isCurrent(url) {
-            Button("与当前文件对比") { CompareWindows.open(fileURL, url, beside: shell.window) }
+    private func activate(_ url: URL, in files: [URL], line: FolderSearch.Line? = nil) {
+        let flags = NSEvent.modifierFlags
+        if flags.contains(.shift) {
+            selection.extend(to: url, in: files, current: fileURL)
+        } else if selecting || flags.contains(.command) {
+            selection.toggle(url)
+        } else {
+            selection = FolderSelection()
+            open(url, line: line)
         }
     }
 
-    @ViewBuilder private var results: some View {
+    private func compare() {
+        let marked = selection.marked
+        guard marked.count == 2 else { return }
+        CompareWindows.open(marked[0], marked[1], beside: shell.window)
+        cancelSelection()
+    }
+
+    private func cancelSelection() {
+        selecting = false
+        selection = FolderSelection()
+    }
+
+    private func actions(_ files: [URL], selected: [URL], command: FolderPrintCommand) -> some View {
+        let picking = selecting || !selected.isEmpty
+        let targets = picking ? selected : files
+        let printable = targets.filter(FolderPrint.supports)
+        let filtered = hasQuery || category != .all || store.content.truncated
+        let title = picking ? "打印所选" : filtered ? "打印结果" : "打印全部"
+        return VStack(spacing: 8) {
+            if !printing.isEmpty {
+                HStack {
+                    ProgressView().controlSize(.small)
+                    Text("正在准备打印…")
+                    Spacer(minLength: 0)
+                    Button("取消") { printing = [] }
+                }
+            } else {
+                if picking {
+                    HStack {
+                        Text("已选 \(selected.count) 个").foregroundStyle(.secondary)
+                        Spacer(minLength: 0)
+                        if selected.count == files.count && !files.isEmpty {
+                            Button("清空") { selection = FolderSelection(); selecting = true }
+                        } else {
+                            Button("全选") { selection.selectAll(files); selecting = true }.disabled(files.isEmpty)
+                        }
+                        Button("取消") { cancelSelection() }
+                    }
+                }
+                HStack(spacing: 5) {
+                    if !picking {
+                        Button("多选") { selecting = true }.hint("点选多个文件，或按住 ⌘ 点选、⇧ 连选")
+                    } else if selected.count == 2 {
+                        Button("对比") { compare() }
+                    }
+                    Spacer(minLength: 0)
+                    Button {
+                        if picking { command.perform() } else { printing = printable }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "printer")
+                            Text(printable.isEmpty ? title : "\(title) (\(printable.count))")
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(printable.isEmpty)
+                    .hint("按列表顺序打印\(picking ? "所选" : "当前列出")的 PDF 和图片，使用已保存的版本")
+                }
+                if printable.count < targets.count {
+                    Text("批量打印支持 PDF 和图片").font(.caption).foregroundStyle(.secondary)
+                }
+            }
+        }
+        .controlSize(.small)
+        .buttonStyle(.borderless)
+        .font(.system(size: 12))
+        .padding(.horizontal, 10).padding(.vertical, 9)
+    }
+
+    private func printFiles(_ files: [URL]) async {
+        guard !files.isEmpty else { return }
+        defer { if !Task.isCancelled { printing = [] } }
+        guard let window = shell.window else { return }
+        do {
+            let unsaved = Set(UnsavedChanges.pending.compactMap(\.fileURL))
+            if files.contains(where: unsaved.contains) {
+                let alert = NSAlert()
+                alert.messageText = "部分文件有未保存的修改"
+                alert.informativeText = "批量打印使用上次保存的版本。要包含最新修改，请先取消并保存文件。"
+                alert.addButton(withTitle: "打印已保存的版本")
+                alert.addButton(withTitle: "取消")
+                guard await alert.beginSheetModal(for: window) == .alertFirstButtonReturn else { return }
+            }
+            let job = try await FolderPrint.prepare(files)
+            try Task.checkCancellation()
+            let count = files.count - job.skipped.count
+            if !job.skipped.isEmpty {
+                let alert = NSAlert()
+                alert.messageText = count == 0 ? "没有可打印的文件" : "有 \(job.skipped.count) 个文件无法打印"
+                alert.informativeText = job.skipped.prefix(6).joined(separator: "\n") + (job.skipped.count > 6 ? "\n…" : "")
+                if count > 0 { alert.addButton(withTitle: "继续打印 \(count) 个文件") }
+                alert.addButton(withTitle: count > 0 ? "取消" : "好")
+                guard await alert.beginSheetModal(for: window) == .alertFirstButtonReturn, count > 0 else { return }
+            }
+            try Task.checkCancellation()
+            let title = files.count == 1 ? files[0].lastPathComponent : "\(store.root.lastPathComponent) · \(count) 个文件 · \(job.pageCount) 页"
+            try job.operation(title: title).runModal(for: window, delegate: nil, didRun: nil, contextInfo: nil)
+        } catch { shell.present(error) }
+    }
+
+    @ViewBuilder private func results(_ files: [URL]) -> some View {
         if let result {
             if result.hits.isEmpty { note(searching ? "正在搜索…" : "没有找到") }
             ForEach(result.hits) { hit in
-                SidebarRow(title: hit.file.name, symbol: hit.file.kind.symbol, depth: 0, current: isCurrent(hit.file.url), help: hit.file.path) { open(hit.file.url) }
+                fileRow(hit.file.url, kind: hit.file.kind, depth: 0, help: hit.file.path, files: files)
                 ForEach(Array(hit.lines.enumerated()), id: \.offset) { _, line in
                     SidebarRow(title: line.label.isEmpty ? line.text : "\(line.label)  \(line.text)", symbol: nil, depth: 1, current: false,
-                               help: line.label.isEmpty ? "第 \(line.number + 1) 行" : line.label) { open(hit.file.url, line: line) }
+                               help: line.label.isEmpty ? "第 \(line.number + 1) 行" : line.label) { activate(hit.file.url, in: files, line: line) }
                 }
             }
             if result.truncated { note("结果太多，只显示前 \(FolderSearch.totalLines) 处") }
@@ -228,7 +368,7 @@ struct FolderSidebar: View {
     }
 
     private func search() async {
-        guard !query.trimmingCharacters(in: .whitespaces).isEmpty else { result = nil; return }
+        guard hasQuery else { result = nil; searching = false; return }
         searching = true
         try? await Task.sleep(for: .milliseconds(200))
         guard !Task.isCancelled else { return }
@@ -267,6 +407,7 @@ private struct SidebarRow: View {
     let depth: Int
     let current: Bool
     var marked = false
+    var selecting = false
     let help: String
     let action: () -> Void
     @State private var hovering = false
@@ -274,6 +415,10 @@ private struct SidebarRow: View {
     var body: some View {
         Button(action: action) {
             HStack(spacing: 6) {
+                if selecting {
+                    Image(systemName: marked ? "checkmark.circle.fill" : "circle")
+                        .foregroundStyle(marked ? Color.accentColor : Color.secondary)
+                }
                 if let symbol { Image(systemName: symbol).font(.system(size: 11)).foregroundStyle(.secondary).frame(width: 14) }
                 Text(title).font(.system(size: symbol == nil ? 11.5 : 12.5)).foregroundStyle(symbol == nil ? .secondary : .primary)
                     .lineLimit(1).truncationMode(symbol == nil ? .tail : .middle)
@@ -282,13 +427,13 @@ private struct SidebarRow: View {
             .padding(.leading, CGFloat(depth) * 14 + (symbol == nil ? 12 : 6))
             .padding(.trailing, 6)
             .padding(.vertical, 4)
-            .background(RoundedRectangle(cornerRadius: 6).fill(marked ? Color.accentColor.opacity(0.32) : current ? Color.accentColor.opacity(0.18) : hovering ? Color.primary.opacity(0.06) : .clear))
+            .background(RoundedRectangle(cornerRadius: 6).fill(marked ? Color.accentColor.opacity(0.32) : current && !selecting ? Color.accentColor.opacity(0.18) : hovering ? Color.primary.opacity(0.06) : .clear))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .onHover { hovering = $0 }
         .help(help)
-        .accessibilityAddTraits(current ? .isSelected : [])
+        .accessibilityAddTraits(marked || (current && !selecting) ? .isSelected : [])
     }
 }
 

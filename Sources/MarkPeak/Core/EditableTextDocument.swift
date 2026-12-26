@@ -53,6 +53,7 @@ struct EditableTextDocument: FileDocument {
     private static let gb18030 = Format(encoding: chinese)
     /// 超过这个大小的纯文本不读进内存，只读浏览
     static let editLimit = 5 * 1024 * 1024
+    static let tableLimit = 100 * 1024 * 1024
     /// 不当文本编辑：太大，或者内容其实不是文本
     enum Refusal { case oversized, binary }
     private(set) var refusal: Refusal?
@@ -79,7 +80,8 @@ struct EditableTextDocument: FileDocument {
     init(configuration: ReadConfiguration) throws {
         let kind = FileKindRouter.kind(named: configuration.file.filename ?? "")
         let size = (configuration.file.fileAttributes[FileAttributeKey.size.rawValue] as? NSNumber)?.intValue ?? 0
-        if kind != .markdown, kind != .spreadsheet, size > Self.editLimit {
+        let limit = kind == .spreadsheet ? Self.tableLimit : Self.editLimit
+        if kind != .markdown, size > limit {
             self.init(text: "")
             refusal = .oversized
             return
@@ -114,7 +116,10 @@ struct EditableTextDocument: FileDocument {
                 (text, format.crlf) = Self.unifiedLineBreaks(decoded)
                 return
             }
-        } else if !data.contains(0) {
+        } else if !data.withUnsafeBytes({ (bytes: UnsafeRawBufferPointer) in
+            guard let base = bytes.baseAddress else { return false }
+            return memchr(base, 0, bytes.count) != nil
+        }) {
             if let decoded = Self.losslessText(data, format: format) {
                 (text, format.crlf) = Self.unifiedLineBreaks(decoded)
                 return
@@ -169,9 +174,17 @@ struct EditableTextDocument: FileDocument {
 
     private static func losslessText(_ data: Data, format: Format) -> String? {
         if format.encoding == .utf8 {
-            // 保留正文开头的 U+FEFF，并通过逐字节比较拒绝被替换过的输入。
-            let text = String(decoding: data, as: UTF8.self)
-            return text.utf8.elementsEqual(data) ? text : nil
+            // 校验 UTF-8，保留正文开头的 U+FEFF，不接受用替代字符修补的输入。
+            return data.withUnsafeBytes { raw in
+                let bytes = raw.bindMemory(to: UInt8.self)
+                let text = String(decoding: bytes, as: UTF8.self)
+                guard text.utf8.count == bytes.count else { return nil }
+                guard let source = bytes.baseAddress, !bytes.isEmpty else { return text }
+                let same = text.utf8.withContiguousStorageIfAvailable { buffer in
+                    buffer.baseAddress.map { memcmp($0, source, buffer.count) == 0 } ?? false
+                } ?? text.utf8.elementsEqual(bytes)
+                return same ? text : nil
+            }
         }
         guard let text = String(data: data, encoding: format.encoding), (try? format.bytes(for: text)) == data else {
             return nil

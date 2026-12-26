@@ -23,6 +23,7 @@ final class LargeTextSession: ViewerSession {
         Task { [weak self] in
             let index = await Task.detached(priority: .userInitiated) { LineIndex(url) }.value
             self?.index = index
+            if let self, !self.query.isEmpty { self.search() }
         }
     }
 
@@ -70,6 +71,7 @@ final class LargeTextSession: ViewerSession {
 /// 每行的起点。行内容在用到时才解码
 final class LineIndex: @unchecked Sendable {
     private let data: Data
+    let readFailed: Bool
     private let starts: [UInt64]
     private let encoding: String.Encoding
     var count: Int { starts.count }
@@ -78,13 +80,32 @@ final class LineIndex: @unchecked Sendable {
         // 本机磁盘上映射是安全的，日志被截断或轮转后仍读到打开时的内容。移动硬盘和网络盘断开时，读映射的内容会让应用崩溃，
         // mappedIfSafe 遇到这类磁盘会读进内存。特别大的读不起，仍用映射
         let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
-        let data = (try? Data(contentsOf: url, options: size > 1 << 30 ? .alwaysMapped : .mappedIfSafe)) ?? Data()
-        var starts: [UInt64] = [0]
+        let contents = try? Data(contentsOf: url, options: size > 1 << 30 ? .alwaysMapped : .mappedIfSafe)
+        readFailed = contents == nil
+        let data = contents ?? Data()
+        // 先匹配较长的 BOM。UTF-16/32 中的 0x0A 也可能只是一个字的一部分。
+        let markers: [([UInt8], String.Encoding, Int)] = [
+            ([0xff, 0xfe, 0, 0], .utf32LittleEndian, 4), ([0, 0, 0xfe, 0xff], .utf32BigEndian, 4),
+            ([0xff, 0xfe], .utf16LittleEndian, 2), ([0xfe, 0xff], .utf16BigEndian, 2),
+            ([0xef, 0xbb, 0xbf], .utf8, 1)
+        ]
+        let marker = markers.first { data.starts(with: $0.0) }
+        let width = marker?.2 ?? 1
+        var starts: [UInt64] = [UInt64(marker?.0.count ?? 0)]
         data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
             guard let base = raw.baseAddress else { return }
-            var at = 0
+            var at = Int(starts[0])
+            let newline = Array("\n".data(using: marker?.1 ?? .utf8) ?? Data([10]))
+            let offset = newline.firstIndex(of: 10) ?? 0
             while at < raw.count, let found = memchr(base + at, 10, raw.count - at) {
-                at = base.distance(to: UnsafeRawPointer(found)) + 1
+                let position = base.distance(to: UnsafeRawPointer(found))
+                at = position + 1
+                if width > 1 {
+                    let start = position - offset
+                    guard start >= 0, start % width == 0, start + width <= raw.count,
+                          raw[start..<(start + width)].elementsEqual(newline) else { continue }
+                    at = start + width
+                }
                 if at < raw.count { starts.append(UInt64(at)) }
             }
         }
@@ -92,7 +113,11 @@ final class LineIndex: @unchecked Sendable {
         self.starts = starts
         let head = data.prefix(64 * 1024)
         let cut = head.lastIndex(of: 10).map { head[..<$0] } ?? head
-        encoding = String(data: cut, encoding: .utf8) != nil ? .utf8 : EditableTextDocument.chinese
+        if let marker { encoding = marker.1 }
+        else {
+            let partial = cut.count == head.count && head.count < data.count
+            encoding = (0...(partial ? 3 : 0)).contains { String(data: cut.dropLast($0), encoding: .utf8) != nil } ? .utf8 : EditableTextDocument.chinese
+        }
     }
 
     private func bytes(_ row: Int) -> Data {
@@ -101,8 +126,14 @@ final class LineIndex: @unchecked Sendable {
     }
 
     func line(_ row: Int, limit: Int = 4_000) -> String {
-        let text = String(data: bytes(row).prefix(limit * 4), encoding: encoding) ?? String(decoding: bytes(row).prefix(limit), as: UTF8.self)
-        return String(text.prefix(limit)).trimmingCharacters(in: .newlines)
+        let all = bytes(row), prefix = all.prefix(limit * 4)
+        // 截断可能正好落在一个多字节字符中间。最多回退三个字节，不把整行降级成乱码。
+        for cut in 0...(prefix.count < all.count ? 3 : 0) {
+            if let text = String(data: prefix.dropLast(cut), encoding: encoding) {
+                return String(text.prefix(limit)).trimmingCharacters(in: .newlines)
+            }
+        }
+        return String(String(decoding: prefix, as: UTF8.self).prefix(limit)).trimmingCharacters(in: .newlines)
     }
 
     func lines(containing query: String, limit: Int = 100_000) -> [Int] {
@@ -110,8 +141,8 @@ final class LineIndex: @unchecked Sendable {
         // 先按字节找，纯英文查询忽略大小写时再逐行比较
         let needle = Data(query.data(using: encoding) ?? Data(query.utf8))
         let folded = query.lowercased() != query.uppercased()
-        if !folded {
-            var from = data.startIndex, row = 0
+        if !folded, encoding == .utf8 || encoding == EditableTextDocument.chinese {
+            var from = data.startIndex + Int(starts[0]), row = 0
             while !Task.isCancelled, found.count < limit, let range = data.range(of: needle, in: from..<data.endIndex) {
                 let at = UInt64(range.lowerBound - data.startIndex)
                 while row + 1 < starts.count, starts[row + 1] <= at { row += 1 }
@@ -161,7 +192,7 @@ struct LargeTextView: View {
         AssetShell(url: url, session: session) {
             VStack(spacing: 0) {
                 ViewerBar {
-                    Text(session.index.map { "\($0.count.formatted()) 行 · 只读" } ?? "正在读取…").font(.system(size: 12)).foregroundStyle(.secondary)
+                    Text(session.index.map { $0.readFailed ? "无法读取文件" : "\($0.count.formatted()) 行 · 只读" } ?? "正在读取…").font(.system(size: 12)).foregroundStyle(.secondary)
                     if session.findVisible {
                         ViewerSeparator()
                         TextField("查找", text: $session.query).textFieldStyle(.roundedBorder).controlSize(.small).frame(width: 200).focused($focused)
@@ -172,7 +203,10 @@ struct LargeTextView: View {
                         ViewerTool("chevron.down", "下一个（⌘G）", disabled: session.hits.isEmpty) { session.findNext() }
                     }
                 }
-                if let index = session.index { LineTable(index: index, session: session) } else { ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity) }
+                if let index = session.index {
+                    if index.readFailed { ContentUnavailableView("无法读取文件，请检查文件位置和访问权限", systemImage: "doc.badge.ellipsis") }
+                    else { LineTable(index: index, session: session) }
+                } else { ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity) }
             }
             .background(Color(nsColor: .markpeakPaper))
             .onChange(of: session.query) { session.search() }

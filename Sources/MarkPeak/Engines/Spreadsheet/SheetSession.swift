@@ -173,7 +173,7 @@ final class SheetSession: SavableSession, Suspendable {
         // 载入时崩溃的只再试一次，内容太大时会一直崩下去
         let again = phase == .ready || !retried
         retried = phase != .ready
-        guard !dirty, again else { phase = .unreadable; return }
+        guard !dirty, !typing, again else { phase = .unreadable; return }
         phase = .loading
         rebuild()
     }
@@ -312,7 +312,11 @@ final class SheetSession: SavableSession, Suspendable {
     }
 
     private func write() async throws {
-        guard let page, !isText else { return }
+        guard !isText else { return }
+        guard let page else {
+            if hasUnsavedChanges { throw OfficePage.Failure(message: "表格页面已退出，未保存的修改无法写入。原文件没有改动。") }
+            return
+        }
         saving = true
         defer {
             saving = false
@@ -325,9 +329,9 @@ final class SheetSession: SavableSession, Suspendable {
         }
         // 生成内容可能要几秒，期间文件也可能被改
         try checkConflict()
-        let url = url
+        let url = url, expected = stamp
         let written = try await Task.detached(priority: .userInitiated) {
-            try OfficeFiles.replace(url, with: data)
+            try OfficeFiles.replace(url, with: data, expected: expected)
             return OfficeFiles.stamp(url)
         }.value
         // 期间放弃修改、重新载入过的，由新页面自己记

@@ -28,7 +28,7 @@ struct SheetPDF: @unchecked Sendable {
         // 网页里是像素，纸面是磅
         self.widths = widths.map { CGFloat($0.doubleValue) * 0.75 }
         self.heights = heights.map { CGFloat($0.doubleValue) * 0.75 }
-        head = (info["head"] as? NSNumber)?.intValue ?? 0
+        head = min(heights.count, max(0, (info["head"] as? NSNumber)?.intValue ?? 0))
         rows = text.split(separator: "\u{1e}", omittingEmptySubsequences: false)
         self.looks = looks.split(separator: ";", omittingEmptySubsequences: false)
         let decoded = (try? JSONDecoder().decode([Readable].self, from: Data((info["styles"] as? String ?? "[]").utf8))) ?? []
@@ -52,7 +52,7 @@ struct SheetPDF: @unchecked Sendable {
         return Look(attributes: attributes, style: style, height: ceil(font.ascender - font.descender + 2))
     }
 
-    /// 一格里排好的文字。放不下的折行，太长的截断，免得一格占掉好几页
+    /// 一格里排好的文字。放不下的折行，跨页时按完整的文字行拆分
     private func lines(_ text: Substring, _ look: Look, width: CGFloat) -> [CTLine] {
         guard !text.isEmpty else { return [] }
         if look.style.number == true, let font = look.attributes[.init(kCTFontAttributeName as String)] as? NSFont {
@@ -63,13 +63,13 @@ struct SheetPDF: @unchecked Sendable {
             return [CTLineCreateWithAttributedString(NSAttributedString(string: String(text), attributes: small))]
         }
         var result: [CTLine] = []
-        for part in text.prefix(4000).split(separator: "\n", omittingEmptySubsequences: false) {
+        for part in text.split(separator: "\n", omittingEmptySubsequences: false) {
             let string = NSAttributedString(string: String(part), attributes: look.attributes)
             let line = CTLineCreateWithAttributedString(string)
             if CTLineGetTypographicBounds(line, nil, nil, nil) <= width { result.append(line); continue }
             let setter = CTTypesetterCreateWithAttributedString(string)
             var start = 0
-            while start < string.length, result.count < 40 {
+            while start < string.length {
                 let count = max(1, CTTypesetterSuggestLineBreak(setter, start, width))
                 result.append(CTTypesetterCreateLine(setter, CFRange(location: start, length: count)))
                 start += count
@@ -108,8 +108,12 @@ struct SheetPDF: @unchecked Sendable {
         func layout(_ row: Int) -> (cells: [Cell], height: CGFloat) {
             let corners = Dictionary((byRow[row] ?? []).map { ($0.column, $0) }, uniquingKeysWith: { first, _ in first })
             let cells = cells(row, covered[row] ?? [], corners)
-            let needed = cells.filter { ($0.merge?.height ?? 1) == 1 }.map { CGFloat($0.lines.count) * $0.look.height + 6 }.max() ?? 0
-            return (cells, min(room * 0.9, max(18, heights[row], needed)))
+            let needed = cells.map { cell in
+                let end = min(heights.count, row + (cell.merge?.height ?? 1))
+                let extra = end > row + 1 ? heights[(row + 1)..<end].reduce(0, +) : 0
+                return CGFloat(cell.lines.count) * cell.look.height + 6 - extra
+            }.max() ?? 0
+            return (cells, max(min(room * 0.9, max(18, heights[row])), needed))
         }
 
         var y: CGFloat = 0, started = false
@@ -142,6 +146,33 @@ struct SheetPDF: @unchecked Sendable {
 
         let heading = (0..<(merges.contains { $0.row < head && $0.row + $0.height > head } ? 0 : head)).map(layout)
         let headingHeight = heading.map(\.height).reduce(0, +), repeats = headingHeight < room * 0.4
+        func nextPage(_ row: Int) {
+            if started { context.endPDFPage() }
+            begin()
+            if repeats, row >= heading.count { place(0, heading) }
+        }
+
+        // 单行超过一页时，各列独立记录进度。短列只画一次，续页保留列宽、边框和表头。
+        func placeLongRow(_ row: Int, _ cells: [Cell]) throws {
+            var offsets = Array(repeating: 0, count: cells.count)
+            while true {
+                try Task.checkCancellation()
+                var height: CGFloat = 18, more = false
+                let fragment = cells.enumerated().map { index, cell in
+                    let start = offsets[index]
+                    let capacity = max(1, Int((room - y - 6) / cell.look.height))
+                    let end = min(cell.lines.count, start + capacity)
+                    offsets[index] = end
+                    if end < cell.lines.count { more = true }
+                    height = max(height, CGFloat(end - start) * cell.look.height + 6)
+                    return Cell(column: cell.column, look: cell.look, lines: Array(cell.lines[start..<end]), merge: cell.merge)
+                }
+                place(row, [(fragment, height)])
+                if !more { break }
+                nextPage(row)
+            }
+        }
+
         var row = 0
         while row < rows.count {
             try autoreleasepool {
@@ -150,13 +181,17 @@ struct SheetPDF: @unchecked Sendable {
                 var end = row + 1, scan = row
                 while scan < end { for merge in byRow[scan] ?? [] { end = min(rows.count, max(end, merge.row + merge.height)) }; scan += 1 }
                 var block = (row..<end).map(layout)
-                if block.map(\.height).reduce(0, +) > room - headingHeight { block = [block[0]]; end = row + 1 }
-                if !started { begin() } else if y + block.map(\.height).reduce(0, +) > room {
-                    context.endPDFPage()
-                    begin()
-                    if repeats, row >= heading.count { place(0, heading) }
+                let available = room - (repeats && row >= heading.count ? headingHeight : 0)
+                if block.map(\.height).reduce(0, +) > available {
+                    let cells = block[0].cells
+                    let fullHeight = cells.map { CGFloat($0.lines.count) * $0.look.height + 6 }.max() ?? 0
+                    block = [(cells, max(fullHeight, block[0].height))]
+                    end = row + 1
                 }
-                place(row, block)
+                if !started || y + block.map(\.height).reduce(0, +) > room { nextPage(row) }
+                if block.count == 1, block[0].height > room - y {
+                    try placeLongRow(row, block[0].cells)
+                } else { place(row, block) }
                 row = end
             }
         }

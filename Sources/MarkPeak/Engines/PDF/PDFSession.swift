@@ -76,7 +76,7 @@ final class PDFSession: SavableSession {
     private(set) var history = PDFHistory()
     private(set) var scanned = false
     private var password: String?
-    private var diskDate: Date?
+    private var diskRevision: FileRevision?
     private var markupColors: [PDFMarkup: NSColor] = [:]
     /// 合并进来的文件，页面内容还在里面
     private var sources: [PDFDocument] = []
@@ -89,7 +89,7 @@ final class PDFSession: SavableSession {
 
     func load() async {
         guard let url = fileURL else { return }
-        diskDate = Self.date(url)
+        diskRevision = FileRevision(url)
         // 只读目录和交叉引用表，页面内容到显示时才读
         let loaded = await Task.detached { Loaded(document: PDFDocument(url: url)) }.value
         retire()
@@ -167,7 +167,6 @@ final class PDFSession: SavableSession {
         scanned = true
     }
 
-    private static func date(_ url: URL) -> Date? { (try? FileManager.default.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date }
 
     /// 文件设了限制，而且打开时没有用权限密码
     var isRestricted: Bool {
@@ -492,18 +491,21 @@ final class PDFSession: SavableSession {
     /// flattens：把签名画进页面内容，保存后不能再移动，也不能撤销
     func save(flattens: Bool) async throws {
         guard let url = fileURL else { return }
-        guard diskDate == nil || Self.date(url) == nil || Self.date(url) == diskDate else {
-            throw PDFFiles.Failure(message: "「\(url.lastPathComponent)」已被其他应用修改。为避免覆盖，请用「另存为」保存。")
-        }
-        try await write(to: url, .init(password: password, flattens: flattens))
-        diskDate = Self.date(url)
+        try await write(to: url, flattens: flattens)
+        diskRevision = FileRevision(url)
         if flattens { await reload() } else { history.markSaved() }
         changed()
     }
 
     /// 写到别处，当前窗口和未保存状态不变
     func write(to url: URL, flattens: Bool = false, removesPassword: Bool = false) async throws {
-        try await write(to: url, .init(password: password, flattens: flattens, removesPassword: removesPassword))
+        var options = PDFFiles.Options(password: password, flattens: flattens, removesPassword: removesPassword)
+        if url.resolvingSymlinksInPath() == fileURL?.resolvingSymlinksInPath() {
+            guard let expected = diskRevision else { throw FileRevision.Conflict(name: url.lastPathComponent) }
+            try expected.check(url)
+            options.expected = expected
+        }
+        try await write(to: url, options)
     }
 
     private func write(to url: URL, _ options: PDFFiles.Options) async throws {

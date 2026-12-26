@@ -114,7 +114,10 @@ private struct ImageBar: View {
                     Button("导出为静态图…") { session.run(session.saveCopy) }
                 }
             }
-            if session.canEdit {
+            if session.saving {
+                ProgressView().controlSize(.small)
+                Text("正在保存…").font(.caption)
+            } else if session.canEdit {
                 ViewerSeparator()
                 ViewerTool("rotate.right", "向右旋转 90°") { session.change { $0.turnRight() } }
                 ViewerTool("crop", "裁剪、拉直和翻转") { session.beginCrop() }
@@ -137,8 +140,8 @@ private struct ImageBar: View {
             ViewerTool("text.below.photo", "插入最近使用的 Markdown", disabled: info == nil) { session.insertIntoMarkdown() }
             ViewerTool("camera.aperture", showsDetails ? "收起拍摄信息" : "显示拍摄信息", active: showsDetails && info?.isVector == false, disabled: info?.isVector != false) { showsDetails.toggle() }
             ViewerSeparator()
-            Button("另存为…") { session.run(session.saveCopy) }.controlSize(.small).disabled(info == nil).pointingHandCursor().hint("转换格式、压缩画质并另存")
-            if session.hasUnsavedChanges, session.canOverwrite {
+            Button("另存为…") { session.run(session.saveCopy) }.controlSize(.small).disabled(info == nil || session.saving || session.loading).pointingHandCursor().hint("转换格式、压缩画质并另存")
+            if session.hasUnsavedChanges, session.canOverwrite, !session.saving {
                 Button("保存") { UnsavedChanges.saveNow(session) }.controlSize(.small).padding(.leading, 4).pointingHandCursor().hint("保存修改（⌘S）")
             }
         }

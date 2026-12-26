@@ -80,6 +80,8 @@ final class SQLiteSession: ViewerSession {
     private func run() {
         [work, turning, counting].forEach { $0?.cancel() }
         guard let reader, let query else { return }
+        // 新查询的行号尚未就绪，旧排序不能用于新表或新筛选。
+        order = nil
         busy = true
         work = Task { [weak self] in
             do {
@@ -103,7 +105,7 @@ final class SQLiteSession: ViewerSession {
     }
 
     func go(to target: Int) {
-        guard let reader, let query, target >= 0, total == nil || target < pages, target != page else { return }
+        guard !busy, let reader, let query, target >= 0, total == nil || target < pages, target != page else { return }
         turning?.cancel()
         let order = order
         turning = Task { [weak self] in
@@ -206,7 +208,7 @@ struct SQLiteViewer: View {
                              }
                          }, sorted: session.query?.sort.map { ($0.column, $0.ascending) }, sort: session.sort)
                     .id(session.query?.table.name)
-                PageBar(session: session)
+                PageBar(session: session).disabled(session.busy)
             }
         }
     }

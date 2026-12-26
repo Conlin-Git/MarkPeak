@@ -253,6 +253,58 @@ final class PlainTextTests: XCTestCase {
     // MARK: 大日志
 
     /// 日志在看的时候被截断或轮转：仍显示打开时的内容，不崩溃
+    @MainActor func testRegressionFindFollowsReloadedDocument() {
+        let bench = Bench("before needle")
+        bench.session.search.query = "needle"
+        bench.session.showFind()
+        XCTAssertEqual(bench.session.search.ranges, [NSRange(location: 7, length: 6)])
+        bench.model.text = "needle moved"
+        bench.settle()
+        XCTAssertEqual(bench.session.search.ranges, [NSRange(location: 0, length: 6)])
+        bench.model.text = "x"
+        bench.settle()
+        XCTAssertTrue(bench.session.search.ranges.isEmpty)
+    }
+
+    @MainActor func testRegressionSearchDuringIndexing() async throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        try Data("first\nneedle\nlast".utf8).write(to: url)
+        let session = LargeTextSession(url: url)
+        session.query = "needle"
+        session.search()
+        for _ in 0..<100 where session.hits.isEmpty { try await Task.sleep(for: .milliseconds(20)) }
+        XCTAssertEqual(session.hits, [1])
+    }
+
+    func testRegressionMissingLogDiffersFromEmptyLog() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        XCTAssertTrue(LineIndex(url).readFailed)
+        try Data().write(to: url)
+        defer { try? FileManager.default.removeItem(at: url) }
+        XCTAssertFalse(LineIndex(url).readFailed)
+    }
+
+    func testRegressionLongUnicodeLogLines() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let encodings: [(String.Encoding, [UInt8])] = [
+            (.utf8, []), (.utf8, [0xef, 0xbb, 0xbf]),
+            (.utf16LittleEndian, [0xff, 0xfe]), (.utf16BigEndian, [0xfe, 0xff]),
+            (.utf32LittleEndian, [0xff, 0xfe, 0, 0]), (.utf32BigEndian, [0, 0, 0xfe, 0xff])
+        ]
+        for (encoding, bom) in encodings {
+            let long = String(repeating: "中", count: 6_000)
+            let text = "标题上\r\n" + long + "\n目标内容"
+            try (Data(bom) + XCTUnwrap(text.data(using: encoding))).write(to: url, options: .atomic)
+            let index = LineIndex(url)
+            XCTAssertEqual(index.count, 3)
+            XCTAssertEqual(index.line(0), "标题上")
+            XCTAssertTrue(index.line(1) == String(long.prefix(4_000)))
+            XCTAssertEqual(index.lines(containing: "目标"), [2])
+        }
+    }
+
     func testLogSurvivesTruncationAndRotation() throws {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("log-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)

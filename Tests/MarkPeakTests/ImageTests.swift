@@ -335,6 +335,52 @@ final class ImageTests: XCTestCase {
         watch.cancel()
     }
 
+    @MainActor func testRegressionEditLockedOnlyWhileSaving() async throws {
+        let first = F.write([F.quadrants(1200, 800)], "public.png", to: file("1.png"))
+        let session = ImageSession(url: first)
+        await wait("打开") { session.canEdit }
+        session.change { $0.turnRight() }
+        let save = Task { try await session.overwrite() }
+        await wait("开始写盘") { session.saving }
+        XCTAssertFalse(session.canEdit)
+        let snapshot = session.edit
+        session.change { $0.turnRight() }
+        XCTAssertEqual(session.edit, snapshot)
+        session.undo(redo: false)
+        XCTAssertEqual(session.edit, snapshot)
+        try await save.value
+        XCTAssertTrue(session.canEdit)
+        XCTAssertEqual(session.size, CGSize(width: 800, height: 1200))
+        session.change { $0.turnRight() }
+        XCTAssertTrue(session.hasUnsavedChanges)
+    }
+
+    func testRegressionImageRechecksRevisionBeforeReplace() throws {
+        let target = F.write([F.quadrants(600, 400)], "public.png", to: file("original.png"))
+        let revision = try XCTUnwrap(FileRevision(target))
+        let other = Data("external content".utf8)
+        XCTAssertThrowsError(try PictureWriter.replace(target, expected: revision) { draft in
+            try Data("local".utf8).write(to: draft)
+            try other.write(to: target, options: .atomic)
+            return true
+        }) { XCTAssertTrue($0 is FileRevision.Conflict) }
+        XCTAssertEqual(try Data(contentsOf: target), other)
+    }
+
+    @MainActor func testRegressionRevisitEditedNeighbour() async throws {
+        let first = F.write([F.quadrants(320, 160)], "public.png", to: file("1.png"))
+        try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -60)], ofItemAtPath: first.path)
+        F.write([F.quadrants(280, 150)], "public.png", to: file("2.png"))
+        let s = ImageSession(url: first)
+        await wait("列表") { s.siblings.count == 2 && !s.loading }
+        s.step(1)
+        await wait("第二张") { s.index == 1 && !s.loading }
+        F.write([F.quadrants(100, 200)], "public.png", to: first)
+        s.step(-1)
+        await wait("第一张") { s.index == 0 && !s.loading }
+        XCTAssertEqual(s.size, CGSize(width: 100, height: 200))
+    }
+
     @MainActor func testStepsUndoAndOverwrite() async throws {
         for (index, name) in ["1.png", "2.jpg", "10.png"].enumerated() { F.write([F.quadrants(200 + index * 20, 100)], name.hasSuffix("jpg") ? "public.jpeg" : "public.png", to: file(name)) }
         let session = ImageSession(url: file("1.png"))

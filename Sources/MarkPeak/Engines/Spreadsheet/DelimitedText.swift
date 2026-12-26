@@ -42,6 +42,7 @@ struct DelimitedText: Sendable {
                 rows += 1
             }
             guard rows > 0, let (width, agreed) = widths.filter({ $0.key > 1 }).max(by: { ($0.value, $0.key) < ($1.value, $1.key) }) else { continue }
+            if tabs, separator == 9, agreed == rows { return separator }
             let score = Double(agreed) / Double(rows) + Double(min(width, 50)) / 1000
             if score > best.score { best = (score, separator) }
         }
@@ -179,8 +180,25 @@ struct DelimitedText: Sendable {
 
     struct Edit { let row: Int, column: Int, value: String }
 
+    /// 修改一个普通字段时只移动受影响的行偏移量。涉及引号、清空、新增行列时仍做完整解析。
+    private mutating func replaceSimpleField(_ edit: Edit) -> Bool {
+        guard (0..<count).contains(edit.row), !edit.value.isEmpty else { return false }
+        let fields = Self.ranges(bytes, starts[edit.row], separator).fields
+        guard fields.indices.contains(edit.column) else { return false }
+        let range = fields[edit.column]
+        let replacement = encoded(edit.value, quoted: false)
+        guard replacement.first != Self.quote, !bytes[range].contains(Self.quote) else { return false }
+        let delta = replacement.count - range.count
+        bytes.replaceSubrange(range, with: replacement)
+        if delta != 0 {
+            for index in (edit.row + 1)..<starts.count { starts[index] += delta }
+        }
+        return true
+    }
+
     /// 一次写入一批单元格。超出范围时补齐空行和分隔符
     mutating func set(_ edits: [Edit]) {
+        if edits.count == 1, replaceSimpleField(edits[0]) { return }
         guard let last = edits.map(\.row).max() else { return }
         if last >= count { append(last + 1 - count) }
         var output: [UInt8] = [], copied = 0

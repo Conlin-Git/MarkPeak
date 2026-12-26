@@ -85,6 +85,7 @@ struct MarkPeakCommands: Commands {
     @FocusedObject private var session: MarkdownSession?
     /// 任意格式的当前窗口，通用操作按它支持的能力启用
     @FocusedObject private var viewer: ActiveViewer?
+    @FocusedValue(\.folderPrint) private var folderPrint
     private func can(_ capability: ViewerCapabilities) -> Bool { viewer?.can(capability) == true }
     @AppStorage(AppearanceMode.storageKey) private var appearance = AppearanceMode.system.rawValue
     @ObservedObject private var launchAtLogin = LaunchAtLogin.shared
@@ -130,9 +131,11 @@ struct MarkPeakCommands: Commands {
         }
 
         CommandGroup(replacing: .printItem) {
-            Button("打印…") { viewer?.session.printDocument() }
-                .keyboardShortcut("p")
-                .disabled(!can(.printable))
+            Button(folderPrint == nil ? "打印…" : "打印所选文件…") {
+                if let folderPrint { folderPrint.perform() } else { viewer?.session.printDocument() }
+            }
+            .keyboardShortcut("p")
+            .disabled(!(folderPrint?.enabled ?? can(.printable)))
         }
 
         CommandGroup(after: .pasteboard) {

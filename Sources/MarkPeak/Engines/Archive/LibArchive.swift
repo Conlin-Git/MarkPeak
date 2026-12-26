@@ -28,6 +28,7 @@ enum LibArchive {
     static let permissions: @convention(c) (Entry) -> mode_t = symbol("archive_entry_perm")
     static let hasSize: @convention(c) (Entry) -> Int32 = symbol("archive_entry_size_is_set")
     static let size: @convention(c) (Entry) -> Int64 = symbol("archive_entry_size")
+    static let sparseCount: @convention(c) (Entry) -> Int32 = symbol("archive_entry_sparse_count")
     static let hasDate: @convention(c) (Entry) -> Int32 = symbol("archive_entry_mtime_is_set")
     static let date: @convention(c) (Entry) -> time_t = symbol("archive_entry_mtime")
     static let encrypted: @convention(c) (Entry) -> Int32 = symbol("archive_entry_is_encrypted")

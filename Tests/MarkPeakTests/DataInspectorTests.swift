@@ -31,6 +31,35 @@ final class DataInspectorTests: XCTestCase {
     CREATE VIEW 视图 AS SELECT 姓名 FROM "人 员" WHERE 分数 > 50;
     """
 
+    @MainActor func testRegressionPageNeverUsesAnotherTablesSortOrder() async throws {
+        let url = try database("switch.db", """
+        CREATE TABLE A(id INTEGER PRIMARY KEY);
+        WITH RECURSIVE gen(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM gen WHERE x<2500) INSERT INTO A SELECT x FROM gen;
+        CREATE TABLE B(id INTEGER PRIMARY KEY);
+        INSERT INTO B SELECT * FROM A;
+        """)
+        let session = SQLiteSession(url: url)
+        func waitForPage(_ index: Int) async throws {
+            for _ in 0..<300 {
+                if !session.busy, !session.rows.isEmpty, session.page == index { return }
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            XCTFail("等待翻页超时")
+        }
+        try await waitForPage(0)
+        session.sort(0)
+        session.sort(0)
+        try await waitForPage(0)
+        XCTAssertEqual(session.rows.first?.first?.display, "2500")
+        session.open(try XCTUnwrap(session.tables?.last))
+        XCTAssertTrue(session.busy)
+        session.go(to: 1)
+        try await waitForPage(0)
+        session.go(to: 1)
+        try await waitForPage(1)
+        XCTAssertEqual(session.rows.first?.first?.display, "501")
+    }
+
     func testSQLiteStructureAndPages() async throws {
         let url = try database("甲 #1%.db", Self.sample), before = files
         let reader = try SQLiteReader(url), tables = try await reader.tables()

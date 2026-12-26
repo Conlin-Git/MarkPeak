@@ -28,11 +28,11 @@ final class LoadedPicture: @unchecked Sendable {
     let image: CGImage
     let info: PictureInfo
     let isFull: Bool
-    /// 读取时文件的修改时间，覆盖原图前用来判断有没有被别的应用改过
-    let modified: Date?
+    /// 读取时文件的版本，覆盖原图前用来判断有没有被别的应用改过
+    let revision: FileRevision?
 
-    init(url: URL, content: URL, live: LivePair?, image: CGImage, info: PictureInfo, isFull: Bool, modified: Date? = nil) {
-        (self.url, self.content, self.live, self.image, self.info, self.isFull, self.modified) = (url, content, live, image, info, isFull, modified)
+    init(url: URL, content: URL, live: LivePair?, image: CGImage, info: PictureInfo, isFull: Bool, revision: FileRevision? = nil) {
+        (self.url, self.content, self.live, self.image, self.info, self.isFull, self.revision) = (url, content, live, image, info, isFull, revision)
     }
 }
 
@@ -45,19 +45,17 @@ enum ImageDecoder {
         if url.pathExtension.lowercased() == "livp", let pair = try? LivePair.unpack(url) {
             (content, live) = (pair.still, pair)
         } else { live = LivePair.beside(url) }
-        let modified = date(content)
+        let revision = FileRevision(url)
         guard let source = CGImageSourceCreateWithURL(content as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary) else { return nil }
         var info = info(source, page: page)
         info.showsHDR = info.isHDR && hdr
         guard info.size.width > 0, info.size.height > 0 else { return nil }
         let small = !info.isRaw && max(info.size.width, info.size.height) <= Double(previewLimit)
-        if small, let image = full(source, info) { return LoadedPicture(url: url, content: content, live: live, image: image, info: info, isFull: true, modified: modified) }
+        if small, let image = full(source, info) { return LoadedPicture(url: url, content: content, live: live, image: image, info: info, isFull: true, revision: revision) }
         let quick = info.isRaw ? RawPreview.image(content, orientation: info.orientation, limit: previewLimit) : nil
         guard let image = quick ?? preview(source, info) ?? full(source, info) else { return nil }
-        return LoadedPicture(url: url, content: content, live: live, image: image, info: info, isFull: false, modified: modified)
+        return LoadedPicture(url: url, content: content, live: live, image: image, info: info, isFull: false, revision: revision)
     }
-
-    static func date(_ url: URL) -> Date? { (try? FileManager.default.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date }
 
     static func info(_ source: CGImageSource, page: Int? = nil) -> PictureInfo {
         let count = CGImageSourceGetCount(source), type = (CGImageSourceGetType(source) as String?).flatMap { UTType($0) }

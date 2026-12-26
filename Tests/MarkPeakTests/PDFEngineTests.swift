@@ -100,6 +100,22 @@ final class PDFEngineTests: XCTestCase {
         for (x, y) in [(a.minX, b.minX), (a.minY, b.minY), (a.maxX, b.maxX), (a.maxY, b.maxY)] { XCTAssertEqual(x, y, accuracy: 0.008, message, file: file, line: line) }
     }
 
+    func testFolderPrintKeepsRotatedCropAndText() async throws {
+        let url = try raw()
+        let original = try XCTUnwrap(PDFDocument(url: url))
+        let job = try await FolderPrint.prepare([url])
+        let output = try XCTUnwrap(PDFDocument(data: XCTUnwrap(job.data)))
+        XCTAssertEqual(output.pageCount, 4)
+        let blue = { (r: Int, g: Int, b: Int) in r < 80 && g < 80 && b > 180 }
+        for index in 0..<4 {
+            let before = try XCTUnwrap(original.page(at: index)), after = try XCTUnwrap(output.page(at: index))
+            let size = index % 2 == 0 ? CGSize(width: 500, height: 660) : CGSize(width: 660, height: 500)
+            XCTAssertEqual(after.bounds(for: .cropBox).size, size)
+            XCTAssertTrue(after.string?.contains("Needle\(index)") == true)
+            assertClose(region(before, blue), region(after, blue), "打印第 \(index + 1) 页")
+        }
+    }
+
     // MARK: 签名与固化
 
     func testFlattenedSignatureKeepsPositionTextAndGeometry() async throws {
@@ -701,6 +717,20 @@ final class PDFEngineTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: file), original)
         XCTAssertTrue(session.hasUnsavedChanges)
         XCTAssertFalse(session.isBusy)
+    }
+
+    func testRegressionPDFRechecksRevisionAfterDraft() throws {
+        let file = try raw(rotates: [0])
+        let revision = try XCTUnwrap(FileRevision(file))
+        let draft = try PDFFiles.draft(XCTUnwrap(PDFDocument(url: file)), for: file)
+        let other = try Data(contentsOf: raw(rotates: [0, 90]))
+        try other.write(to: file, options: .atomic)
+        try FileManager.default.setAttributes([.modificationDate: revision.date], ofItemAtPath: file.path)
+        XCTAssertThrowsError(try PDFFiles.finish(draft, to: file, options: .init(expected: revision))) {
+            XCTAssertTrue($0 is FileRevision.Conflict)
+        }
+        XCTAssertEqual(try Data(contentsOf: file), other)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: draft.folder.path))
     }
 
     func testRefusesToOverwriteFileChangedElsewhere() async throws {

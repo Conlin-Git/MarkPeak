@@ -135,9 +135,13 @@ final class PlainTextSession: ViewerSession {
     func findNext() { step(1) }
     func findPrevious() { step(-1) }
 
+    private var matchesCurrentDocument = false
+    func invalidateFind() { matchesCurrentDocument = false }
+
     /// 文字或选项变化后重新查找
     func find(from location: Int = 0) {
         guard search.visible, let textView else { return }
+        matchesCurrentDocument = true
         guard let found = TextSearch.matches(search.query, in: textView.string, matchCase: search.matchCase, regex: search.regex) else {
             search.set([], invalid: true)
             textView.showMatches([], current: nil)
@@ -150,6 +154,7 @@ final class PlainTextSession: ViewerSession {
 
     private func step(_ delta: Int) {
         guard search.visible else { showFind(); return }
+        guard matchesCurrentDocument else { find(); return }
         guard !search.ranges.isEmpty else { return }
         search.index = (search.index - 1 + delta + search.ranges.count) % search.ranges.count + 1
         reveal()
@@ -170,8 +175,10 @@ final class PlainTextSession: ViewerSession {
             find()
             return
         }
+        if !matchesCurrentDocument { find(); return }
         guard search.ranges.indices.contains(search.index - 1) else { return }
         let range = search.ranges[search.index - 1]
+        guard NSMaxRange(range) <= (textView.string as NSString).length else { find(); return }
         let text = TextSearch.replacement(search.replacement, query: search.query, for: range, in: textView.string, matchCase: search.matchCase, regex: search.regex)
         textView.insertText(text, replacementRange: range)
         find(from: range.location + (text as NSString).length)

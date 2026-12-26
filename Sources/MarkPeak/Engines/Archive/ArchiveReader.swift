@@ -210,7 +210,7 @@ enum ArchiveReader {
                 case .hardlink(let source): try prepare(target); copies.append((target, source))
                 case .file:
                     try prepare(target)
-                    written[index] = try write(archive, entry: entry, to: target, report: &report, limit: limit, password: password, progress: progress)
+                    written[index] = try write(archive, entry: entry, sparse: LibArchive.sparseCount(header) > 0, to: target, report: &report, limit: limit, password: password, progress: progress)
                     if let mark { setQuarantine(mark, on: written[index]!) }
                     report.written += 1
                 }
@@ -256,7 +256,7 @@ enum ArchiveReader {
         return String(cString: real)
     }
 
-    private static func write(_ archive: LibArchive.Handle, entry: ArchiveEntry, to wanted: URL, report: inout ArchiveReport, limit: Int64, password: String?, progress: (Int64) -> Void) throws -> URL {
+    private static func write(_ archive: LibArchive.Handle, entry: ArchiveEntry, sparse: Bool, to wanted: URL, report: inout ArchiveReport, limit: Int64, password: String?, progress: (Int64) -> Void) throws -> URL {
         var target = wanted
         var file = open(target.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
         if file < 0, errno == EEXIST {
@@ -287,7 +287,10 @@ enum ArchiveReader {
                 progress(report.bytes)
             }
             // 末尾是空洞的稀疏文件，补足长度
-            if let size = entry.size, size > end, size <= limit, end > 0 || size < 1 << 20 { ftruncate(file, size) }
+            if let size = entry.size, size > end, sparse || end > 0 || size < 1 << 20 {
+                guard size <= limit else { throw ArchiveError.tooLarge(limit) }
+                guard ftruncate(file, size) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+            }
         } catch {
             unlink(target.path)
             throw error
