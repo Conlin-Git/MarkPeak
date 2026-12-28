@@ -19,17 +19,40 @@ enum TextSearch {
     }
 
     /// 正则替换支持 $1，普通替换按原文
-    static func replacement(_ template: String, query: String, for range: NSRange, in text: String, matchCase: Bool, regex: Bool) -> String {
-        guard regex, let expression = try? NSRegularExpression(pattern: query, options: matchCase ? [.anchorsMatchLines] : [.anchorsMatchLines, .caseInsensitive]),
-              let match = expression.firstMatch(in: text, range: NSRange(location: range.location, length: (text as NSString).length - range.location)), match.range == range else { return template }
-        return expression.replacementString(for: match, in: text, offset: 0, template: template)
+    static func replacement(_ template: String, query: String, for range: NSRange, in text: String, matchCase: Bool, regex: Bool) -> String? {
+        guard regex else { return template }
+        guard let expression = try? NSRegularExpression(pattern: query, options: matchCase ? [.anchorsMatchLines] : [.anchorsMatchLines, .caseInsensitive]) else { return nil }
+        // 和查找时一样从全文匹配，不能把命中位置当成行首，或截掉前面的回顾断言。
+        var replacement: String?
+        expression.enumerateMatches(in: text, range: NSRange(location: 0, length: (text as NSString).length)) { match, _, stop in
+            guard let match, match.range.location >= range.location else { return }
+            stop.pointee = true
+            if match.range == range { replacement = expression.replacementString(for: match, in: text, offset: 0, template: template) }
+        }
+        return replacement
     }
 
     static func replaceAll(_ query: String, with template: String, in text: String, matchCase: Bool, regex: Bool) -> (text: String, count: Int)? {
         guard let expression = try? NSRegularExpression(pattern: regex ? query : NSRegularExpression.escapedPattern(for: query),
                                                         options: matchCase ? [.anchorsMatchLines] : [.anchorsMatchLines, .caseInsensitive]) else { return nil }
-        let result = NSMutableString(string: text)
-        let count = expression.replaceMatches(in: result, range: NSRange(location: 0, length: result.length), withTemplate: regex ? template : NSRegularExpression.escapedTemplate(for: template))
+        let source = text as NSString
+        let all = NSRange(location: 0, length: source.length)
+        if !regex {
+            let result = NSMutableString(string: text)
+            let count = expression.replaceMatches(in: result, range: all, withTemplate: NSRegularExpression.escapedTemplate(for: template))
+            return (result as String, count)
+        }
+        // 只替换查找会高亮的非空命中，遍历全文，不受导航条数上限影响。
+        let result = NSMutableString(capacity: source.length)
+        var copied = 0, count = 0
+        expression.enumerateMatches(in: text, range: all) { match, _, _ in
+            guard let match, match.range.length > 0 else { return }
+            result.append(source.substring(with: NSRange(location: copied, length: match.range.location - copied)))
+            result.append(expression.replacementString(for: match, in: text, offset: 0, template: template))
+            copied = NSMaxRange(match.range)
+            count += 1
+        }
+        result.append(source.substring(from: copied))
         return (result as String, count)
     }
 }
@@ -92,7 +115,11 @@ enum JSONText {
         init(_ text: String) { bytes = Array(text.utf8) }
 
         func fail(_ message: String) -> Problem {
-            Problem(line: bytes.prefix(min(index, bytes.count)).reduce(1) { $0 + ($1 == 10 ? 1 : 0) }, message: message)
+            var line = 1
+            // JSON 字符串允许真正的 Unicode 分行符，提示必须与编辑器行号一致。
+            let prefix = String(decoding: bytes.prefix(index), as: UTF8.self) as NSString
+            prefix.eachLineStart(upTo: prefix.length) { _ in line += 1 }
+            return Problem(line: line, message: message)
         }
         mutating func space() { while index < bytes.count, [32, 9, 10, 13].contains(bytes[index]) { index += 1 } }
         mutating func document() throws {

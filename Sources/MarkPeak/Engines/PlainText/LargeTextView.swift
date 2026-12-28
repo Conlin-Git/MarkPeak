@@ -94,29 +94,46 @@ final class LineIndex: @unchecked Sendable {
         var starts: [UInt64] = [UInt64(marker?.0.count ?? 0)]
         data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
             guard let base = raw.baseAddress else { return }
-            var at = Int(starts[0])
             let newline = Array("\n".data(using: marker?.1 ?? .utf8) ?? Data([10]))
             let offset = newline.firstIndex(of: 10) ?? 0
-            while at < raw.count, let found = memchr(base + at, 10, raw.count - at) {
-                let position = base.distance(to: UnsafeRawPointer(found))
-                at = position + 1
-                if width > 1 {
+            var carriage = newline
+            carriage[offset] = 13
+            func next(_ marker: [UInt8], from start: Int) -> Int {
+                var at = start
+                while at < raw.count, let found = memchr(base + at, Int32(marker[offset]), raw.count - at) {
+                    let position = base.distance(to: UnsafeRawPointer(found))
+                    if width == 1 { return position }
                     let start = position - offset
-                    guard start >= 0, start % width == 0, start + width <= raw.count,
-                          raw[start..<(start + width)].elementsEqual(newline) else { continue }
-                    at = start + width
+                    if start >= 0, start % width == 0, start + width <= raw.count,
+                       raw[start..<(start + width)].elementsEqual(marker) { return start }
+                    at = position + 1
                 }
-                if at < raw.count { starts.append(UInt64(at)) }
+                return raw.count
+            }
+            // 分别向前扫描一次，避免每遇到一个 LF 都重新在剩余全文中找 CR。
+            var cr = next(carriage, from: Int(starts[0])), lf = next(newline, from: Int(starts[0]))
+            while min(cr, lf) < raw.count {
+                let end = cr < lf && cr + width == lf ? lf + width : min(cr, lf) + width
+                guard end < raw.count else { break }
+                starts.append(UInt64(end))
+                if cr < end { cr = next(carriage, from: end) }
+                if lf < end { lf = next(newline, from: end) }
             }
         }
         self.data = data
         self.starts = starts
-        let head = data.prefix(64 * 1024)
-        let cut = head.lastIndex(of: 10).map { head[..<$0] } ?? head
         if let marker { encoding = marker.1 }
         else {
-            let partial = cut.count == head.count && head.count < data.count
-            encoding = (0...(partial ? 3 : 0)).contains { String(data: cut.dropLast($0), encoding: .utf8) != nil } ? .utf8 : EditableTextDocument.chinese
+            // 很长的纯 ASCII 前缀无法区分两种编码。按 8 字节跳过它，直到出现非 ASCII 字节。
+            let start = data.withUnsafeBytes { raw -> Int in
+                var i = 0
+                while i + 8 <= raw.count, raw.loadUnaligned(fromByteOffset: i, as: UInt64.self) & 0x8080808080808080 == 0 { i += 8 }
+                return i
+            }
+            // 若样本切在 UTF-8 字符中间，向后补齐，不能丢掉末尾完整的国标汉字和换行。
+            let sample = data.dropFirst(start), size = min(sample.count, 64 * 1024)
+            let utf8 = (size...min(sample.count, size + 3)).contains { String(data: sample.prefix($0), encoding: .utf8) != nil }
+            encoding = utf8 ? .utf8 : EditableTextDocument.chinese
         }
     }
 
@@ -137,6 +154,7 @@ final class LineIndex: @unchecked Sendable {
     }
 
     func lines(containing query: String, limit: Int = 100_000) -> [Int] {
+        guard !query.isEmpty, limit > 0 else { return [] }
         var found: [Int] = []
         // 先按字节找，纯英文查询忽略大小写时再逐行比较
         let needle = Data(query.data(using: encoding) ?? Data(query.utf8))
@@ -146,6 +164,20 @@ final class LineIndex: @unchecked Sendable {
             while !Task.isCancelled, found.count < limit, let range = data.range(of: needle, in: from..<data.endIndex) {
                 let at = UInt64(range.lowerBound - data.startIndex)
                 while row + 1 < starts.count, starts[row + 1] <= at { row += 1 }
+                if encoding == EditableTextDocument.chinese {
+                    // GB18030 的尾字节也能组成另一个字。只对候选行检查字符边界，
+                    // 误命中时从下个完整字符继续，不能跳过同一行后面的真命中。
+                    var pos = max(from, data.startIndex + Int(starts[row]))
+                    while pos < range.lowerBound {
+                        if (0x81...0xfe).contains(data[pos]) {
+                            pos += (0x30...0x39).contains(data[pos + 1]) ? 4 : 2
+                        } else { pos += 1 }
+                    }
+                    if pos > range.lowerBound {
+                        from = min(pos, data.endIndex)
+                        continue
+                    }
+                }
                 found.append(row)
                 guard row + 1 < starts.count else { break }
                 from = data.startIndex + Int(starts[row + 1])

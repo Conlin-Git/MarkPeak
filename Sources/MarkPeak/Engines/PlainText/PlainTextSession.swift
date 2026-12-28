@@ -13,6 +13,7 @@ final class PlainTextSession: ViewerSession {
     @Published private(set) var line = 1
     @Published private(set) var column = 1
     @Published private(set) var problem: JSONText.Problem?
+    @Published private(set) var jsonValidated = false
     let search = TextFindState()
     weak var textView: PlainTextEditor?
 
@@ -64,26 +65,16 @@ final class PlainTextSession: ViewerSession {
 
     /// 光标所在的行号，和最近一个换行符之后的位置。行尾的写法与系统按行遍历时相同，\r\n 算一个
     nonisolated static func line(at end: Int, in text: NSString) -> (line: Int, start: Int) {
-        var breaks = 0, start = 0, last: unichar = 0
-        text.eachBlock(upTo: end) { offset, block in
-            for (index, unit) in block.enumerated() {
-                switch unit {
-                case 10:
-                    if last != 13 { breaks += 1 }
-                    start = offset + index + 1
-                case 13, 0x85, 0x2028, 0x2029: breaks += 1
-                default: break
-                }
-                last = unit
-            }
-        }
-        // 光标紧跟在 \n 以外的行尾后面时，还算在这一行
-        return ([13, 0x85, 0x2028, 0x2029].contains(last) ? breaks : breaks + 1, start)
+        var line = 1, start = 0
+        text.eachLineStart(upTo: end) { line += 1; start = $0 }
+        return (line, start)
     }
 
     func validate(_ text: String) {
-        let found = isJSON && !text.isEmpty && text.utf8.count < 2_000_000 ? JSONText.check(text) : nil
+        let check = isJSON && text.utf8.count < 2_000_000
+        let found = check ? JSONText.check(text) : nil
         if problem != found { problem = found }
+        if jsonValidated != check { jsonValidated = check }
     }
 
     func go(toLine target: Int) {
@@ -179,21 +170,30 @@ final class PlainTextSession: ViewerSession {
         guard search.ranges.indices.contains(search.index - 1) else { return }
         let range = search.ranges[search.index - 1]
         guard NSMaxRange(range) <= (textView.string as NSString).length else { find(); return }
-        let text = TextSearch.replacement(search.replacement, query: search.query, for: range, in: textView.string, matchCase: search.matchCase, regex: search.regex)
+        guard let text = TextSearch.replacement(search.replacement, query: search.query, for: range, in: textView.string, matchCase: search.matchCase, regex: search.regex) else { find(); return }
         textView.insertText(text, replacementRange: range)
         find(from: range.location + (text as NSString).length)
     }
 }
 
 extension NSString {
-    /// 分块取出字符，比逐行查找快得多
-    func eachBlock(upTo end: Int, _ use: (Int, UnsafeBufferPointer<unichar>) -> Void) {
+    /// 行号栏和光标共用系统的换行规则。CRLF 可能跨块，也可能正好被光标分开。
+    func eachLineStart(upTo end: Int, _ visit: (Int) -> Void) {
         withUnsafeTemporaryAllocation(of: unichar.self, capacity: 16_384) { buffer in
             var at = 0
             while at < end {
                 let count = min(buffer.count, end - at)
                 getCharacters(buffer.baseAddress!, range: NSRange(location: at, length: count))
-                use(at, UnsafeBufferPointer(rebasing: buffer[..<count]))
+                for i in 0..<count {
+                    switch buffer[i] {
+                    case 10, 0x85, 0x2028, 0x2029: visit(at + i + 1)
+                    case 13:
+                        let next = at + i + 1
+                        let paired = i + 1 < count ? buffer[i + 1] == 10 : next < length && character(at: next) == 10
+                        if !paired { visit(next) }
+                    default: break
+                    }
+                }
                 at += count
             }
         }

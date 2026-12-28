@@ -121,22 +121,14 @@ final class OfficeCanvas: NSView {
 
 /// 写盘：先写临时文件再替换，保留标签、权限等属性；失败时原文件不受影响
 enum OfficeFiles {
-    struct Stamp: Equatable { let date: Date?, size: Int? }
-
-    static func stamp(_ url: URL) -> Stamp {
-        var url = url
-        url.removeAllCachedResourceValues()
-        let values = try? url.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
-        return Stamp(date: values?.contentModificationDate, size: values?.fileSize)
-    }
-
-    static func replace(_ url: URL, with data: Data, expected: Stamp? = nil) throws {
+    static func replace(_ url: URL, with data: Data, expected: FileRevision? = nil) throws {
         let target = url.resolvingSymlinksInPath(), manager = FileManager.default
         let folder = try manager.url(for: .itemReplacementDirectory, in: .userDomainMask, appropriateFor: target, create: true)
         defer { try? manager.removeItem(at: folder) }
         let draft = folder.appendingPathComponent(target.lastPathComponent)
         try data.write(to: draft)
-        if let expected, stamp(url) != expected { throw FileRevision.Conflict(name: url.lastPathComponent) }
+        try expected?.check(url)
+        try Task.checkCancellation()
         _ = try manager.replaceItemAt(target, withItemAt: draft)
     }
 

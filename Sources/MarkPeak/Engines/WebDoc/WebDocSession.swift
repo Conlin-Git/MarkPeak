@@ -58,6 +58,9 @@ final class WebDocSession: ViewerSession, Suspendable {
     private var closing: CloseWatch?
     private var work: Task<Void, Never>?
     private var searching: Task<Void, Never>?
+    /// 首屏加载、XHTML 兼容重载不算用户翻页。每次查找只在页面就绪后发起一次全书扫描。
+    private var navigationRevision = 0
+    private var pendingBookSearch: Int?
     private var saving: Task<Void, Never>?
 
     init(url: URL, text: String?) {
@@ -218,11 +221,33 @@ final class WebDocSession: ViewerSession, Suspendable {
 
     // MARK: 章节
 
+    private func beginBookNavigation(samePage: Bool) {
+        navigationRevision += 1
+        find.fromEnd = nil
+        guard find.visible else { return }
+        find.index = 0
+        if !samePage { find.count = 0; return }
+        // 同章锚点不触发新页面查找。保留全部匹配，去掉旧位置的单独高亮。
+        let revision = navigationRevision
+        Task {
+            guard revision == navigationRevision, find.visible, find.index == 0, find.count > 0 else { return }
+            await script("if (globalThis.CSS?.highlights) CSS.highlights.delete('ap-now'); else getSelection().removeAllRanges()")
+        }
+    }
+
     func open(chapter target: Int, fragment: String = "") {
         guard let book, book.chapters.indices.contains(target) else { return }
+        beginBookNavigation(samePage: target == chapter && loaded)
         // 同一页里跳转不会重新加载，直接滚过去
         if target == chapter, loaded {
-            Task { position = min(0.999, await script("AP.anchor(\(Self.literal(fragment)))") as? Double ?? 0); savePosition() }
+            let revision = navigationRevision
+            Task {
+                guard revision == navigationRevision, find.index == 0 else { return }
+                let place = await script("AP.anchor(\(Self.literal(fragment)))") as? Double ?? 0
+                guard revision == navigationRevision, find.index == 0 else { return }
+                position = min(0.999, place)
+                savePosition()
+            }
             return
         }
         (chapter, position) = (target, 0)
@@ -260,7 +285,11 @@ final class WebDocSession: ViewerSession, Suspendable {
             let path = String(target.path.drop { $0 == "/" })
             if inFrame { return true }
             // 每次加载只放行一次，之后只响应页内链接，网页不能自己反复刷新
-            if path == expected { defer { requested = false }; return requested || clicked }
+            if path == expected {
+                if clicked, format == .epub { beginBookNavigation(samePage: loaded) }
+                defer { requested = false }
+                return requested || clicked
+            }
             guard clicked else { return false }
             follow(path, fragment: target.fragment?.removingPercentEncoding ?? "")
             return false
@@ -312,50 +341,77 @@ final class WebDocSession: ViewerSession, Suspendable {
     func hideFind() {
         source.hideFind()
         guard find.visible else { return }
+        searching?.cancel()
+        searching = nil
+        pendingBookSearch = nil
         find.visible = false
-        Task { await script("AP.find('')") }
+        find.chapters = []
+        find.count = 0
+        find.index = 0
+        find.fromEnd = nil
+        Task { if !find.visible { await script("AP.find('')") } }
     }
     func findNext() { mode == .source ? source.findNext() : step(1) }
     func findPrevious() { mode == .source ? source.findPrevious() : step(-1) }
 
     private func search() {
         searching?.cancel()
+        guard find.visible else { return }
         find.chapters = []
+        find.count = 0
+        find.index = 0
+        find.fromEnd = nil
+        pendingBookSearch = format == .epub && !find.query.isEmpty ? navigationRevision : nil
+        // 首次加载或翻章期间，由 finished 在正确的页面上继续本次查找。
+        guard loaded else { return }
+        let navigation = current
         searching = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(150))
-            guard !Task.isCancelled, let self else { return }
+            guard !Task.isCancelled, let self, self.current === navigation else { return }
             await self.runFind()
-            guard let book = self.book, !self.find.query.isEmpty else { return }
-            let query = self.find.query.trimmingCharacters(in: .whitespaces)
-            let scan = Task.detached(priority: .userInitiated) { book.chapters.indices.filter { !Task.isCancelled && book.text($0).range(of: query, options: .caseInsensitive) != nil } }
-            let found = await withTaskCancellationHandler { await scan.value } onCancel: { scan.cancel() }
-            guard !Task.isCancelled else { return }
-            self.find.chapters = found
-            // 本章没有就直接翻到下一处所在的章节
-            if self.find.count == 0, let next = found.first(where: { $0 > self.chapter }) ?? found.first { self.jump(to: next, last: false) }
         }
     }
 
     private func runFind() async {
-        let count = await script("AP.find(\(Self.literal(find.query)))") as? Int ?? 0
+        guard loaded, find.visible else { return }
+        let query = find.query, navigation = current
+        let count = await script("AP.find(\(Self.literal(query)))") as? Int ?? 0
+        // 章节加载完成时也会查找，关闭查找条或切换章节后不能用旧结果滚动页面。
+        guard !Task.isCancelled, find.visible, query == find.query, navigation === current else { return }
+        let origin = pendingBookSearch
+        pendingBookSearch = nil
+        // 手动选择的章节只标出匹配，不滚动、也不把第一处算作已经定位。
+        let locate = format != .epub || origin == navigationRevision || find.fromEnd != nil
         find.count = count
-        find.index = count == 0 ? 0 : find.fromEnd ? count : 1
-        find.fromEnd = false
-        if count > 0 { await script("AP.go(\(find.index - 1))") }
+        find.index = count == 0 || !locate ? 0 : find.fromEnd == true ? count : 1
+        find.fromEnd = nil
+        if let origin, let book {
+            let term = query.trimmingCharacters(in: .whitespaces)
+            searching = Task { [weak self] in
+                let scan = Task.detached(priority: .userInitiated) { book.chapters.indices.filter { !Task.isCancelled && book.text($0).range(of: term, options: .caseInsensitive) != nil } }
+                let found = await withTaskCancellationHandler { await scan.value } onCancel: { scan.cancel() }
+                guard !Task.isCancelled, let self, find.visible, find.query == query else { return }
+                find.chapters = found
+                // 手动翻章后仍保留全书命中，下一次显式查找才跳转。
+                guard navigationRevision == origin, find.count == 0 else { return }
+                if let next = found.first(where: { $0 > self.chapter }) ?? found.first { jump(to: next, last: false) }
+            }
+        }
+        if find.index > 0 { await script("AP.go(\(find.index - 1))") }
     }
 
     private func step(_ delta: Int) {
         guard find.visible else { showFind(); return }
-        let next = find.index + delta
+        let next = find.index == 0 && delta < 0 ? find.count : find.index + delta
         if find.count > 0, (1...find.count).contains(next) || find.chapters.allSatisfy({ $0 == chapter }) {
             find.index = (next - 1 + find.count) % find.count + 1
-            Task { await script("AP.go(\(find.index - 1))") }
+            Task { if find.visible, find.index > 0 { await script("AP.go(\(find.index - 1))") } }
         } else if let target = delta > 0 ? find.chapters.first(where: { $0 > chapter }) ?? find.chapters.first : find.chapters.last(where: { $0 < chapter }) ?? find.chapters.last { jump(to: target, last: delta < 0) }
     }
 
     private func jump(to target: Int, last: Bool) {
-        find.fromEnd = last
         open(chapter: target)
+        find.fromEnd = last
     }
 
     // MARK: 后台释放
@@ -414,12 +470,14 @@ final class PageFindState: ObservableObject {
     @Published var count = 0
     /// 电子书里含有关键字的章节
     @Published var chapters: [Int] = []
-    var fromEnd = false
+    /// 只有查找触发的翻章需要定位到首处或末处，手动翻章保留阅读位置。
+    var fromEnd: Bool?
     var changed: () -> Void = {}
 
     var status: String {
         if query.isEmpty { return "" }
         let others = chapters.count > 1 ? " · \(chapters.count) 章" : ""
+        if count > 0, index == 0 { return "共 \(count) 处" + others }
         return count == 0 ? (chapters.isEmpty ? "无结果" : "") : "\(index)/\(count)" + others
     }
 }

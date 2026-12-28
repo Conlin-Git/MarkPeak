@@ -43,7 +43,7 @@ window.SpreadsheetAdapter = (() => {
       this.sheet.table = { render: () => this.paint(), resetData: () => this.paint() };
       this.sheet.selector.br.useHideInput = false; // 它会抢走编辑框的焦点
       Object.defineProperty(this.sheet, 'focusing', { get: () => false, set() {} }); // 键盘由这里处理
-      const selected = () => { this.commit(); this.place(); this.focus(); events.select(); };
+      const selected = () => { this.pastedEnds = null; this.commit(); this.place(); this.focus(); events.select(); };
       this.sheet.on('cell-selected', selected).on('cells-selected', selected);
       this.colors = {};
       this.makeEditor();
@@ -54,14 +54,14 @@ window.SpreadsheetAdapter = (() => {
 
     load(source, { readonly, freeze = source.freeze ?? [0, 0] }) {
       this.cancel();
-      Object.assign(this, { source, readonly, view: null, filtering: null });
+      Object.assign(this, { source, readonly, view: null, filtering: null, pastedEnds: null });
       this.editor.readOnly = readonly;
       this.build(freeze);
       this.select(0, 0);
     }
 
     /** 换数据、筛选或增减行列后重建。选区和滚动位置尽量保持 */
-    build(freeze = this.data.freeze) {
+    build(freeze = this.data.freeze, previousView = this.view) {
       const { source, view } = this, before = this.data;
       this.rows = new Axis(view ? view.length : source.rowCount, (i) => source.rowHeight(view ? view[i] : i) ?? ROW);
       this.cols = new Axis(source.colCount, (i) => source.colWidth(i));
@@ -80,15 +80,43 @@ window.SpreadsheetAdapter = (() => {
       this.sheet.reload();
       if (before?.selector && rows.count && cols.count) {
         const { ri, ci, range } = before.selector;
-        this.select(Math.min(ri, rows.count - 1), Math.min(ci, cols.count - 1), Math.min(range.eri, rows.count - 1), Math.min(range.eci, cols.count - 1), false);
+        // 反向框选时锚点在下方或右侧，不能把结束位置也设成同一格。
+        const endRow = ri === range.eri ? range.sri : range.eri, endCol = ci === range.eci ? range.sci : range.eci;
+        const [first, last] = this.restoreRows(previousView, ri, endRow);
+        this.select(first, Math.min(ci, cols.count - 1), last, Math.min(endCol, cols.count - 1), false, this.pastedEnds);
         this.scrollTo(before.scroll.x, before.scroll.y);
       }
+    }
+
+    // 筛选、撤销和取消筛选都按数据行恢复选区。矩形中若会夹入未选中的行，只保留锚点所在行。
+    restoreRows(previous, start, end) {
+      const clamp = i => Math.max(0, Math.min(i, this.rows.count - 1));
+      if (previous === this.view) return [clamp(start), clamp(end)];
+      const oldRow = i => previous ? previous[i] : i;
+      const map = i => this.view ? this.view.indexOf(oldRow(i)) : oldRow(i);
+      const first = map(start), last = map(end);
+      if (!(first >= 0)) {
+        const fallback = last >= 0 ? clamp(last) : clamp(start);
+        return [fallback, fallback];
+      }
+      if (!(last >= 0)) return [clamp(first), clamp(first)];
+      if (previous && start !== end) {
+        const step = Math.sign(end - start);
+        for (let i = start, j = first; j !== last; i += step, j += step) {
+          if (i === end || oldRow(i + step) !== this.rowOf(j + step)) return [first, first];
+        }
+      }
+      return [clamp(first), clamp(last)];
     }
 
     refresh() { this.sheet.reload(); this.place(); }
     setFreeze(freeze) { this.data.freeze = [Math.min(freeze[0], this.rows.count), Math.min(freeze[1], this.cols.count)]; this.refresh(); }
     /** 只显示这些行；null 恢复全部 */
-    setRows(view) { this.view = view; this.build(); }
+    setRows(view) {
+      const previous = this.view;
+      this.view = view;
+      this.build(this.data.freeze, previous);
+    }
     rowOf(r) { return this.view ? this.view[r] : r; }
 
     // ---- 选区和滚动 ----
@@ -96,11 +124,18 @@ window.SpreadsheetAdapter = (() => {
     /** 界面上的行号，筛选后与原行号不同 */
     get selection() { const { ri, ci, range } = this.data.selector; return { r: ri, c: ci, top: range.sri, left: range.sci, bottom: range.eri, right: range.eci }; }
 
-    select(r, c, r2 = r, c2 = c, reveal = true) {
+    // 不等宽粘贴形成的外框可能包含未写入的格。按原数据行记录短行的末列，主动重选时解除。
+    selectedRight(r, right) {
+      if (this.source.rowHeight(this.rowOf(r)) === 0) return -1;
+      return Math.min(right, this.pastedEnds?.get(this.rowOf(r)) ?? right);
+    }
+
+    select(r, c, r2 = r, c2 = c, reveal = true, pastedEnds = null) {
       if (!this.rows.count || !this.cols.count) return;
       const { selector } = this.sheet;
       selector.set(r, c);
       if (r2 !== r || c2 !== c) selector.setEnd(r2, c2, false);
+      this.pastedEnds = pastedEnds;
       if (reveal) this.reveal(r, c);
       this.paint(); this.place(); this.events.select();
     }
@@ -290,7 +325,8 @@ window.SpreadsheetAdapter = (() => {
     begin(mode) {
       if (this.editing || this.readonly) return;
       const { r, c } = this.selection;
-      this.editing = { r, c, mode };
+      // 输入过程中筛选可能重新排列可见行。写回始终使用开始编辑时的原始行号。
+      this.editing = { r, c, mode, row: this.rowOf(r) };
       this.editor.classList.add('on');
       if (mode === 'edit') { this.editor.value = this.source.input(this.rowOf(r), c); this.editor.select(); this.editor.selectionStart = this.editor.value.length; }
       this.reveal(r, c); this.place(); this.grow(); this.events.editing(true);
@@ -302,7 +338,7 @@ window.SpreadsheetAdapter = (() => {
     /** 写入修改。内容没变时什么也不做 */
     commit() {
       if (!this.editing) return;
-      const { r, c } = this.editing, value = this.editor.value.replace(/\r\n?/g, '\n'), row = this.rowOf(r);
+      const { row, c } = this.editing, value = this.editor.value.replace(/\r\n?/g, '\n');
       this.end();
       if (value !== this.source.input(row, c)) this.events.edit([[row, c, value]]);
     }
@@ -393,24 +429,42 @@ window.SpreadsheetAdapter = (() => {
       const { r, c, top, left, bottom, right } = this.selection, { rows, cols, source } = this;
       let [ar, ac] = extend ? [r === bottom ? top : bottom, c === right ? left : right] : [r, c];
       if (!extend && this.mergeAt(r, c)) { if (dr > 0) ar = bottom; if (dc > 0) ac = right; }
-      const clamp = (v, axis) => Math.max(0, Math.min(axis.count - 1, v));
-      if (far) {
+      // 按键只移动一个方向。原文件隐藏的行列和不再匹配的暂留行都不能成为落点。
+      const axis = dr ? rows : cols, delta = dr || dc, dir = Math.sign(delta);
+      const held = dr && !extend && this.filtering?.held?.length ? new Set(this.filtering.held) : null;
+      const visible = i => axis.size(i) && !held?.has(this.rowOf(i));
+      let at = dr ? ar : ac;
+      const next = (start, distance) => {
+        const target = Math.max(0, Math.min(axis.count - 1, start + distance));
+        for (let i = target; i >= 0 && i < axis.count; i += dir) if (visible(i)) return i;
+        // 翻页或跳到末尾遇到隐藏行时，在本次移动范围内找最后一个可见位置。
+        for (let i = target - dir; (i - start) * dir > 0; i -= dir) if (visible(i)) return i;
+        return start;
+      };
+      if (far && dir) {
         // 与 Excel 一样跳到连续数据的边缘
-        const full = (y, x) => source.text(this.rowOf(y), x) !== '', inside = (y, x) => y >= 0 && x >= 0 && y < rows.count && x < cols.count;
-        const start = inside(ar + dr, ac + dc) && full(ar, ac) && full(ar + dr, ac + dc);
-        while (inside(ar + dr, ac + dc) && (start ? full(ar + dr, ac + dc) : true)) { ar += dr; ac += dc; if (!start && full(ar, ac)) break; }
-      } else {
-        const step = (at, by, axis) => { let next = clamp(at + by, axis); while (by && Number.isFinite(by) && next + Math.sign(by) >= 0 && next + Math.sign(by) < axis.count && !axis.size(next)) next += Math.sign(by); return next; };
-        ar = step(ar, dr, rows); ac = step(ac, dc, cols);
-      }
+        const full = i => source.text(this.rowOf(dr ? i : ar), dr ? ac : i) !== '';
+        let target = next(at, dir);
+        const continuous = full(at) && full(target);
+        while (target !== at && (!continuous || full(target))) {
+          at = target;
+          if (!continuous && full(at)) break;
+          target = next(at, dir);
+        }
+      } else if (dir) at = next(at, delta);
+      if (dr) ar = at; else ac = at;
       if (!extend) { this.select(ar, ac); return; }
+      this.pastedEnds = null;
       this.sheet.selector.setEnd(ar, ac, false);
       this.reveal(ar, ac); this.paint(); this.events.select();
     }
 
     clear() {
       const { top, left, bottom, right } = this.selection, edits = [];
-      for (let r = top; r <= bottom; r++) for (let c = left; c <= right; c++) if (this.source.input(this.rowOf(r), c) !== '') edits.push([this.rowOf(r), c, '']);
+      for (let r = top; r <= bottom; r++) {
+        const end = this.selectedRight(r, right);
+        for (let c = left; c <= end; c++) if (this.source.input(this.rowOf(r), c) !== '') edits.push([this.rowOf(r), c, '']);
+      }
       if (edits.length) this.events.edit(edits);
     }
   };

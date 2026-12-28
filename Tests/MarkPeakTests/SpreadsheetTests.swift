@@ -51,6 +51,71 @@ final class DelimitedTextTests: XCTestCase {
         XCTAssertEqual(DelimitedText("a,b\n1,2", tabs: true).separator, 44)
     }
 
+    func testBoundaryTSVWithBlankWindowsLinesAndThousandsSeparators() {
+        let text = "2025\t1,234,567\r\n\r\n2026\t2,345,678\r\n"
+        var table = DelimitedText(text, tabs: true)
+        XCTAssertEqual(table.fields(0), ["2025", "1,234,567"])
+        table.set([.init(row: 2, column: 1, value: "9,000")])
+        XCTAssertEqual(table.text, "2025\t1,234,567\r\n\r\n2026\t9,000\r\n")
+    }
+
+    func testBoundaryTSVWithShortLastRecord() {
+        for tail in ["0", "0\n", "尾行\r\n"] {
+            var table = DelimitedText("2025\t1,234,567\n2026\t2,345,678\n" + tail, tabs: true)
+            XCTAssertEqual(table.fields(0), ["2025", "1,234,567"])
+            table.set([.init(row: 0, column: 1, value: "9000")])
+            XCTAssertEqual(table.text, "2025\t9000\n2026\t2,345,678\n" + tail)
+        }
+    }
+
+    func testBoundaryRaggedTSVMaintainsAmountColumn() {
+        let input = "2025\t1,234,567\t甲\n2026\t2,345,678\t乙\n2027\t3,456,789"
+        var table = DelimitedText(input, tabs: true)
+        XCTAssertEqual(table.fields(0), ["2025", "1,234,567", "甲"])
+        table.set([.init(row: 0, column: 1, value: "9000")])
+        XCTAssertEqual(table.text, input.replacingOccurrences(of: "1,234,567", with: "9000"))
+        XCTAssertEqual(DelimitedText("id,description\n1,\"中文\t制表符\"\n2,plain", tabs: true).separator, 44)
+    }
+
+    func testBoundaryQuotedTabsInCommaSeparatedTSV() {
+        for content in ["1,\"x\ty\"\n2,\"x\ty\tz\"", "1,\"x\ty\"\n2,\"x\tz\""] {
+            var table = DelimitedText(content, tabs: true)
+            XCTAssertEqual(table.separator, 44)
+            table.set([.init(row: 1, column: 1, value: "new")])
+            XCTAssertEqual(table.text, "1,\"x\ty\"\n2,\"new\"")
+        }
+        let tabs = DelimitedText("1\t\"x,y\"\n2\t\"x,y,z\"", tabs: true)
+        XCTAssertEqual(tabs.fields(1), ["2", "x,y,z"])
+    }
+
+    func testBoundaryDecimalCommaAndQuotedTabInOtherFormats() {
+        for separator in [";", "|"] {
+            for header in ["", "名称;数量;单价\n"] {
+                let text = (header + "\"x\ty\";3;4,56\n\"y\tz\";1;1,23").replacingOccurrences(of: ";", with: separator)
+                var table = DelimitedText(text, tabs: true)
+                let row = header.isEmpty ? 0 : 1
+                XCTAssertEqual(table.fields(row), ["x\ty", "3", "4,56"])
+                table.set([.init(row: row, column: 1, value: "999")])
+                XCTAssertEqual(table.text, text.replacingOccurrences(of: "\(separator)3\(separator)", with: "\(separator)999\(separator)"))
+            }
+        }
+    }
+
+    func testBoundaryEmptyLastFieldKeepsItsRecord() {
+        for prefix in ["", "上行\n", "上行\r\n", "上行\r\n\r\n"] {
+            var table = DelimitedText(prefix + "尾行")
+            let count = table.count
+            table.set([.init(row: count - 1, column: 0, value: "")])
+            XCTAssertEqual(table.count, count)
+            XCTAssertEqual(table.text, prefix + "\"\"")
+            XCTAssertEqual(DelimitedText(table.text).count, count)
+        }
+        var table = DelimitedText("甲,乙\r\n,尾行")
+        table.deleteColumns(1..<2)
+        XCTAssertEqual(table.text, "甲\r\n\"\"")
+        XCTAssertEqual(table.count, 2)
+    }
+
     func testDetectsSeparator() {
         for (text, separator) in [("a;b;c\n1,5;2;3\n", ";"), ("a\tb\n1,2\t3\n", "\t"), ("a|b|c\n1|2|3", "|"), ("名,值\n甲,1", ","), ("只有一列\n内容", ","), ("sep=;\na,b;c\n", ";")] {
             XCTAssertEqual(DelimitedText(text).separator, Array(separator.utf8)[0], text)
@@ -366,11 +431,12 @@ final class WorkbookTests: XCTestCase {
 
     /// 在页面里把一次保存停在写盘之前，做完 during 再继续
     private func save(_ session: SheetSession, during: () async throws -> Void) async throws {
+        let web = try XCTUnwrap(session.canvas.web)
         _ = try await run(session, "const real = Sheet.save; Sheet.save = async () => { Sheet.save = real; const text = await real(); await new Promise((go) => { window.go = go; }); return text; }")
         let work = Task { try await session.save() }
         try await wait { try await self.run(session, "return !!window.go") as? Bool == true }
         try await during()
-        _ = try await run(session, "window.go(); delete window.go")
+        _ = try await web.callAsyncJavaScript("window.go(); delete window.go", arguments: [:], in: nil, contentWorld: .page)
         try await work.value
     }
 
@@ -577,6 +643,40 @@ final class WorkbookTests: XCTestCase {
         XCTAssertFalse(session.hasUnsavedChanges)
         let shown = try await run(session, "return Sheet.grid.source.text(0, 0)") as? String
         XCTAssertEqual(shown, "9")
+    }
+
+    func testBoundarySameSizeAndDateWorkbookReplacement() async throws {
+        let url = try await workbook("same.xlsx")
+        let files = try await parts(url)
+        let original = WorkspaceTests.zip(files.map { ($0.key, $0.value) })
+        let theirs = WorkspaceTests.zip(files.map { ($0.key, $0.value.replacingOccurrences(of: "张三", with: "李四")) })
+        XCTAssertNotEqual(original, theirs)
+        XCTAssertEqual(original.count, theirs.count)
+        try original.write(to: url)
+        let date = Date(timeIntervalSince1970: 1_700_000_000)
+        try FileManager.default.setAttributes([.modificationDate: date], ofItemAtPath: url.path)
+        let session = try await open(url)
+        _ = try await run(session, "Sheet.grid.events.edit([[1, 0, '本地修改']])")
+        try await wait { session.dirty }
+        // 用另一份同长度的有效工作簿替换，模拟保留原时间的同步工具。
+        try theirs.write(to: url, options: .atomic)
+        try FileManager.default.setAttributes([.modificationDate: date], ofItemAtPath: url.path)
+        do { try await session.save(); XCTFail("不应该覆盖替换进来的工作簿") } catch { XCTAssertTrue(session.conflict) }
+        XCTAssertEqual(try Data(contentsOf: url), theirs)
+        XCTAssertTrue(session.hasUnsavedChanges)
+    }
+
+    func testBoundaryDiscardDuringWorkbookGeneration() async throws {
+        let url = try await workbook("discard.xlsx"), original = try Data(contentsOf: url)
+        let session = try await open(url)
+        _ = try await run(session, "Sheet.grid.events.edit([[1, 0, '不保存']])")
+        try await wait { session.dirty }
+        do {
+            try await save(session) { session.discardChanges() }
+        } catch is CancellationError {}
+        try await wait { session.phase == .ready }
+        XCTAssertFalse(session.hasUnsavedChanges)
+        XCTAssertEqual(try Data(contentsOf: url), original)
     }
 
     func testInputFollowsCellFormat() async throws {
@@ -818,6 +918,465 @@ final class WorkbookTests: XCTestCase {
         for index in 0..<document.pageCount { XCTAssertTrue(document.page(at: index)?.string?.contains("编号") == true, "标题行每页重复") }
         XCTAssertTrue(document.string?.contains("第 300 行") == true)
         XCTAssertFalse(document.string?.contains("第 299 行") == true)
+    }
+
+    func testBoundaryPastingNonTextLeavesSelectedCellsIntact() async throws {
+        let url = folder.appendingPathComponent("paste.csv"), source = "标题,值\n甲,乙"
+        try Data(source.utf8).write(to: url)
+        var text = source
+        let session = try await open(url, text: source) { text = $0 }
+        let shown = try await run(session, """
+        Sheet.grid.select(1, 0, 1, 1);
+        const send = (type, value) => {
+          const data = new DataTransfer();
+          data.setData(type, value);
+          window.dispatchEvent(new ClipboardEvent('paste', { clipboardData: data, cancelable: true }));
+        };
+        send('text/html', '<img>');
+        const before = Sheet.copyText();
+        send('text/plain', '替换');
+        return [before, Sheet.copyText()];
+        """) as? [String]
+        XCTAssertEqual(shown, ["甲\t乙", "替换\t替换"])
+        try await wait { text == "标题,值\n替换,替换" }
+    }
+
+    func testBoundaryFindFollowsSheetEditsAndFilters() async throws {
+        let url = folder.appendingPathComponent("find.csv"), source = "组,值\nA,目标\nB,目标"
+        try Data(source.utf8).write(to: url)
+        let session = try await open(url, text: source) { _ in }
+        session.find.query = "目标"
+        session.showFind()
+        try await wait { session.find.count == 2 }
+        let counts = try await run(session, """
+        Sheet.filter(true); Sheet.grid.events.filter(0, { left: 0, top: 0 });
+        const panel = document.querySelector('.filter-panel');
+        [...panel.querySelectorAll('label')].find(l => l.textContent.startsWith('B')).querySelector('input').click();
+        panel.querySelector('.main').click();
+        const hits = () => Sheet.step(1).count, counts = [hits()];
+        Sheet.grid.events.edit([[1, 1, '已改']]); counts.push(hits());
+        Sheet.filter(false); counts.push(hits());
+        return counts;
+        """) as? [Int]
+        XCTAssertEqual(counts, [1, 0, 1])
+        try await wait { session.find.count == 1 }
+        let book = try await open(try await workbook("find.xlsx"))
+        let steps = try await run(book, """
+        const count = () => Sheet.step(1).count, counts = [Sheet.find('张三').count];
+        Sheet.grid.events.edit([[1, 0, '改名']]); counts.push(count());
+        Sheet.undo(); counts.push(count());
+        Sheet.redo(); counts.push(count());
+        return counts;
+        """) as? [Int]
+        XCTAssertEqual(steps, [2, 1, 2, 1])
+    }
+
+    func testBoundarySheetFindKeepsNearestHitWithoutRescanningTheBook() async throws {
+        let rows = [2, 4, 6, 8].map { "<row r=\"\($0)\"><c r=\"A\($0)\" t=\"s\"><v>2</v></c></row>" }.joined()
+        let session = try await open(try await workbook("next.xlsx", rows: rows))
+        let steps = try await run(session, """
+        const grid = Sheet.grid, data = grid.source, text = data.text.bind(data);
+        const row = () => grid.selection.r + 1;
+        const initial = Sheet.find('张三'), steps = [initial.count, row()];
+        let reads = 0;
+        data.text = (r, c) => { if (r === 7 && c === 0) reads++; return text(r, c); };
+        // 排除正常重绘对可见单元格的取值，只统计搜索。
+        const paint = grid.paint; grid.paint = () => {};
+        grid.events.edit([[1, 0, '改名']]);
+        grid.paint = paint; data.text = text;
+        steps.push(reads, row(), Sheet.step(1).count, row());
+        grid.events.edit([[3, 0, '改名']]); Sheet.step(-1);
+        steps.push(row(), Sheet.grid.source === data ? 0 : 1);
+        Sheet.undo(); Sheet.step(1); steps.push(row());
+        Sheet.redo(); Sheet.step(1); steps.push(row());
+        return steps;
+        """) as? [Int]
+        // 5 个命中。删掉 A2 后前进到 A4，再删掉 A4 后后退会回绕到第二张表的 A1。
+        XCTAssertEqual(steps, [5, 2, 0, 2, 4, 4, 1, 1, 6, 6])
+    }
+
+    private func filteredTable(_ source: String = "组,金额\nA,10\nB,20") async throws -> SheetSession {
+        let url = folder.appendingPathComponent(UUID().uuidString + ".csv")
+        try Data(source.utf8).write(to: url)
+        let session = try await open(url, text: source) { _ in }
+        _ = try await run(session, """
+        Sheet.filter(true); Sheet.grid.events.filter(0, { left: 0, top: 0 });
+        const panel = document.querySelector('.filter-panel');
+        [...panel.querySelectorAll('label')].find(l => l.querySelector('span').textContent === 'B').querySelector('input').click();
+        panel.querySelector('.main').click();
+        Sheet.grid.select(1, 0);
+        """)
+        return session
+    }
+
+    func testBoundaryFilteredPasteAndDeleteNeverSelectHeader() async throws {
+        let session = try await filteredTable()
+        let result = try await run(session, #"""
+        const g = Sheet.grid, data = g.source;
+        Sheet.paste('B\t99');
+        const selected = Sheet.copyText(), csv = Sheet.csv(), hits = Sheet.find('99').count;
+        g.editor.dispatchEvent(new KeyboardEvent('keydown', {key:'Delete', bubbles:true, cancelable:true}));
+        return [selected, csv, String(hits), ...[0,1,2].map(r => data.text(r,0)+'|'+data.text(r,1))];
+        """#) as? [String]
+        XCTAssertEqual(result, ["B\t99", "组,金额\r\n", "0", "组|金额", "|", "B|20"])
+    }
+
+    func testBoundaryFilteredTabStaysOnEditedRecord() async throws {
+        let session = try await filteredTable()
+        let result = try await run(session, """
+        const g = Sheet.grid, data = g.source;
+        function type(text, key) {
+          g.begin('type'); g.editor.value = text;
+          g.editor.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles:true, cancelable:true }));
+        }
+        type('B', 'Tab');
+        const pos = g.rowOf(g.selection.r) + ',' + g.selection.c;
+        type('99', 'Enter');
+        return [pos, ...[0,1,2].map(r => data.text(r,0)+'|'+data.text(r,1))];
+        """) as? [String]
+        XCTAssertEqual(result, ["1,1", "组|金额", "B|99", "B|20"])
+        try await wait { session.table?.text == "组,金额\nB,99\nB,20" }
+    }
+
+    func testBoundaryFilteredNavigationKeepsOriginalTarget() async throws {
+        for action in ["Enter", "ArrowDown", "click", "find"] {
+            let session = try await filteredTable("组,姓名\nA,甲\nB,隐藏\nA,乙\nA,丙")
+            let result = try await run(session, """
+            const g = Sheet.grid, action = '\(action)';
+            if (action === 'find') Sheet.find('A');
+            g.begin('type'); g.editor.value = 'B';
+            if (action === 'click') {
+              const rect = g.root.getBoundingClientRect(), el = g.root.querySelector('.x-spreadsheet-overlayer');
+              const x = rect.left + 54 + g.cols.offset(1) + 12, y = rect.top + 24 + g.rows.offset(2) + 12;
+              for (const type of ['mousedown','mouseup','click']) el.dispatchEvent(new MouseEvent(type,
+                {clientX:x,clientY:y,bubbles:true,button:0,detail:1,cancelable:true}));
+            } else if (action === 'find') { g.commit(); Sheet.step(1); }
+            else g.editor.dispatchEvent(new KeyboardEvent('keydown', {key:action, bubbles:true, cancelable:true}));
+            return [g.source.text(g.rowOf(g.selection.r),1), g.view.join(','), g.source.text(2,1)];
+            """) as? [String]
+            XCTAssertEqual(result, ["乙", "0,3,4", "隐藏"], action)
+        }
+    }
+
+    func testBoundaryFilteredMultiPastePreservesSourceRows() async throws {
+        let session = try await filteredTable("组,姓名\nA,甲\nB,隐藏\nA,乙\nA,丙")
+        let result = try await run(session, #"""
+        const g = Sheet.grid, data = g.source;
+        Sheet.paste('B\t甲1\nA\t乙1');
+        const first = Sheet.copyText();
+        Sheet.paste('B\t甲2\nB\t乙2');
+        const second = Sheet.copyText();
+        g.clear();
+        return [first, second, ...[0,1,2,3,4].map(r => data.text(r,0)+'|'+data.text(r,1))];
+        """#) as? [String]
+        XCTAssertEqual(result, ["B\t甲1\nA\t乙1", "B\t甲2\nB\t乙2", "组|姓名", "|", "B|隐藏", "|", "A|丙"])
+    }
+
+    func testBoundaryFilteredNarrowSelectionReleasesOtherRows() async throws {
+        for selectFirst in [true, false] {
+            let session = try await filteredTable("组,名\nA,甲\nB,隐藏\nA,乙\nA,丙")
+            let values = try await run(session, """
+            const g = Sheet.grid, key = key => g.editor.dispatchEvent(new KeyboardEvent('keydown',{key,bubbles:true,cancelable:true}));
+            Sheet.paste('B\\nB');
+            if (\(selectFirst)) g.select(1,0);
+            g.begin('type'); g.editor.value = 'A'; key('Enter'); key('Tab');
+            const selected = Sheet.copyText(); key('Delete');
+            return [selected,g.view.join(','),...[1,2,3,4].map(r=>g.source.text(r,1))];
+            """) as? [String]
+            XCTAssertEqual(values, ["丙", "0,1,4", "甲", "隐藏", "乙", ""])
+        }
+    }
+
+    func testBoundaryHistoryCommitsBeforeChoosingRedoStack() async throws {
+        let session = try await open(try await workbook("editing-history.xlsx"))
+        let values = try await run(session, """
+        const g = Sheet.grid;
+        g.select(1,0);
+        const original = Sheet.copyText();
+        g.begin('type'); g.editor.value = '第一次';
+        Sheet.undo(); const undone = Sheet.copyText() === original;
+        Sheet.redo(); const redone = Sheet.copyText();
+        Sheet.undo();
+        g.begin('type'); g.editor.value = '第二次';
+        Sheet.redo(); const changed = Sheet.copyText();
+        Sheet.undo(); Sheet.redo();
+        return [String(undone), redone, changed, Sheet.copyText()];
+        """) as? [String]
+        XCTAssertEqual(values, ["true", "第一次", "第二次", "第二次"])
+    }
+
+    private func hiddenRowsWorkbook(_ name: String, hidden: Set<Int>) async throws -> URL {
+        let rows = (1...6).map { i in
+            let flag = hidden.contains(i) ? " hidden=\"1\"" : ""
+            return "<row r=\"\(i)\"\(flag)><c r=\"A\(i)\"><v>\(i == 6 ? 2 : 1)</v></c><c r=\"B\(i)\"><v>\(i * 10)</v></c></row>"
+        }.joined()
+        return try await workbook(name, rows: rows)
+    }
+
+    private func filterOutTwo(_ session: SheetSession) async throws {
+        _ = try await run(session, """
+        Sheet.filter(true); Sheet.grid.events.filter(0, {left:0, top:0});
+        const panel = document.querySelector('.filter-panel');
+        [...panel.querySelectorAll('label')].find(l=>l.querySelector('span').textContent === '2').querySelector('input').click();
+        panel.querySelector('.main').click();
+        Sheet.grid.select(1,0);
+        """)
+    }
+
+    func testBoundaryEnterSkipsHeldAndWorkbookHiddenRows() async throws {
+        for key in ["Enter", "ArrowDown"] {
+            let url = try await hiddenRowsWorkbook(key + ".xlsx", hidden: [4])
+            let session = try await open(url)
+            try await filterOutTwo(session)
+            let target = try await run(session, """
+            const g = Sheet.grid, key = key => g.editor.dispatchEvent(new KeyboardEvent('keydown',{key,bubbles:true,cancelable:true}));
+            Sheet.paste('2\\n2'); key('\(key)');
+            const target = g.rowOf(g.selection.r); key('Delete'); return target;
+            """) as? Int
+            XCTAssertEqual(target, 4)
+            try await session.save()
+            let saved = try await open(url)
+            let values = try await run(saved, "return [1,2,3,4,5].map(r=>Sheet.grid.source.text(r,0))") as? [String]
+            XCTAssertEqual(values, ["2","2","1","","2"])
+        }
+    }
+
+    func testBoundaryFilteredPasteSkipsFileHiddenRows() async throws {
+        let url = try await hiddenRowsWorkbook("hidden-paste.xlsx", hidden: [3,4])
+        let session = try await open(url)
+        try await filterOutTwo(session)
+        let selected = try await run(session, #"""
+        const g = Sheet.grid; g.select(1,1); Sheet.paste('甲\n乙');
+        const copy = Sheet.copyText(); g.clear(); return copy;
+        """#) as? String
+        XCTAssertEqual(selected, "甲\n乙")
+        try await session.save()
+        let saved = try await open(url)
+        let values = try await run(saved, "return [1,2,3,4,5].map(r=>Sheet.grid.source.text(r,1))") as? [String]
+        XCTAssertEqual(values, ["","30","40","","60"])
+    }
+
+    func testBoundaryEndNavigationStopsAtLastMatchingRecord() async throws {
+        for action in ["PageDown", "ArrowDown"] {
+            let session = try await filteredTable("组,名\nA,甲\nB,隐\nA,乙\nA,丙\nA,丁")
+            let result = try await run(session, """
+            const g = Sheet.grid, key = '\(action)';
+            Sheet.paste('A\\nA\\nA\\nB');
+            g.editor.dispatchEvent(new KeyboardEvent('keydown',{key,metaKey:key==='ArrowDown',bubbles:true,cancelable:true}));
+            const target = g.rowOf(g.selection.r); g.clear();
+            return [String(target), ...[1,2,3,4,5].map(r=>g.source.text(r,0))];
+            """) as? [String]
+            XCTAssertEqual(result, ["4","A","B","A","","B"], action)
+        }
+    }
+
+    func testBoundaryRaggedPasteClearOnlyTouchesWrittenCells() async throws {
+        let session = try await filteredTable("组,名\nA,甲\nB,隐\nA,乙\nA,丙")
+        let result = try await run(session, #"""
+        const g = Sheet.grid;
+        Sheet.paste('B\t新甲\nB\nA\t新丙');
+        const copy = Sheet.copyText(); Sheet.paste('再填'); g.clear();
+        const rows = [1,2,3,4].map(r=>g.source.text(r,0)+'|'+g.source.text(r,1));
+        g.select(1,0,3,1); g.clear();
+        return [copy, ...rows, g.source.text(3,1)];
+        """#) as? [String]
+        XCTAssertEqual(result, ["B\t新甲\nB\nA\t新丙", "|", "B|隐", "|乙", "|", ""])
+    }
+
+    func testBoundaryRaggedPasteWithShortFirstRowCopiesCompleteMarkdown() async throws {
+        let session = try await filteredTable("组,名\nA,甲\nB,隐\nA,乙")
+        let values = try await run(session, #"""
+        const g = Sheet.grid;
+        Sheet.paste('B\nB\t新乙');
+        const plain = Sheet.copyText(), markdown = Sheet.copyMarkdown();
+        g.clear();
+        return [plain, markdown, g.source.text(1,1), g.source.text(2,1), g.source.text(3,1)];
+        """#) as? [String]
+        XCTAssertEqual(values, ["B\nB\t新乙", "| B |  |\n| --- | --- |\n| B | 新乙 |\n", "甲", "隐", ""])
+    }
+
+    func testBoundaryFilteredUndoKeepsLaterSelection() async throws {
+        let source = "组,姓名\nA,甲\nB,隐藏\nA,乙\nA,丙"
+        let session = try await filteredTable(source)
+        _ = try await run(session, """
+        const g = Sheet.grid;
+        Sheet.paste('B');
+        g.select(2, 1);
+        """)
+        try await wait { session.selection.range == "B4" && session.table?.fields(1).first == "B" }
+        session.sync(source)
+        try await wait { try await self.run(session, "return Sheet.grid.source.text(1,0)") as? String == "A" }
+        let result = try await run(session, """
+        const g = Sheet.grid;
+        Sheet.paste('改乙');
+        return [1,2,3,4].map(r => g.source.text(r,1));
+        """) as? [String]
+        XCTAssertEqual(result, ["甲", "隐藏", "改乙", "丙"])
+    }
+
+    func testBoundaryFindDuringFilteredInputCommitsToOriginalRow() async throws {
+        for action in ["step", "find", "select", "filter"] {
+            let session = try await filteredTable("组,姓名\nB,隐藏\nA,甲\nA,乙\nA,丙")
+            let result = try await run(session, """
+            const g = Sheet.grid, action = '\(action)';
+            Sheet.find('乙'); g.select(1,0);
+            g.begin('type'); g.editor.value = 'B';
+            g.editor.dispatchEvent(new KeyboardEvent('keydown', {key:'Tab', bubbles:true, cancelable:true}));
+            g.begin('type'); g.editor.value = '新甲';
+            if (action === 'step') Sheet.step(1);
+            if (action === 'find') Sheet.find('乙');
+            if (action === 'select') g.select(2,1);
+            if (action === 'filter') Sheet.filter(false);
+            g.commit();
+            return [0,1,2,3,4].map(r => g.source.text(r,1));
+            """) as? [String]
+            XCTAssertEqual(result, ["姓名", "隐藏", "新甲", "乙", "丙"], action)
+        }
+    }
+
+    func testBoundaryFilteredFindWhileTypingSurvivesWorkbookSave() async throws {
+        let rows = (1...5).map { i in
+            let group = i == 3 ? 2 : 1
+            return "<row r=\"\(i)\"><c r=\"A\(i)\"><v>\(group)</v></c><c r=\"B\(i)\"><v>\(i * 10)</v></c></row>"
+        }.joined()
+        let url = try await workbook("editing-find.xlsx", rows: rows)
+        let session = try await open(url)
+        _ = try await run(session, """
+        const g = Sheet.grid;
+        Sheet.filter(true); g.events.filter(0, {left:0, top:0});
+        const panel = document.querySelector('.filter-panel');
+        [...panel.querySelectorAll('label')].find(l=>l.querySelector('span').textContent === '2').querySelector('input').click();
+        panel.querySelector('.main').click();
+        Sheet.find('40'); g.select(1,0);
+        g.begin('type'); g.editor.value = '2';
+        g.editor.dispatchEvent(new KeyboardEvent('keydown', {key:'Tab', bubbles:true, cancelable:true}));
+        g.begin('type'); g.editor.value = '99';
+        Sheet.step(1); g.commit();
+        """)
+        try await session.save()
+        let reloaded = try await open(url)
+        let values = try await run(reloaded, "return [1,2,3,4].map(row=>Sheet.grid.source.text(row,1))") as? [String]
+        XCTAssertEqual(values, ["99", "30", "40", "50"])
+    }
+
+    func testBoundaryCrossSheetUndoWithHiddenTargetKeepsSelection() async throws {
+        let rows = (1...5).map { i in
+            let group = i == 2 ? 2 : 1
+            return "<row r=\"\(i)\"><c r=\"A\(i)\"><v>\(group)</v></c><c r=\"B\(i)\"><v>\(i * 10)</v></c></row>"
+        }.joined()
+        let session = try await open(try await workbook("undo-across.xlsx", rows: rows))
+        let result = try await run(session, #"""
+        const g = Sheet.grid;
+        g.select(1,0);
+        Sheet.paste('3\n3');
+        Sheet.filter(true); g.events.filter(0, { left:0, top:0 });
+        const panel = document.querySelector('.filter-panel');
+        [...panel.querySelectorAll('label')].find(l=>l.querySelector('span').textContent === '3').querySelector('input').click();
+        panel.querySelector('.main').click();
+        g.select(g.view.indexOf(4),1); Sheet.show(1); Sheet.undo();
+        const selected = Sheet.copyText();
+        g.clear();
+        return [selected, g.source.text(3,1), g.source.text(4,1)];
+        """#) as? [String]
+        XCTAssertEqual(result, ["50", "40", ""])
+    }
+
+    func testBoundaryHiddenFirstUndoDoesNotRetainUnselectedRows() async throws {
+        let rows = [1, 2, 2, 2, 1].enumerated().map { index, value in
+            "<row r=\"\(index + 1)\"><c r=\"A\(index + 1)\"><v>\(value)</v></c></row>"
+        }.joined()
+        let session = try await open(try await workbook("hidden-first.xlsx", rows: rows))
+        let result = try await run(session, #"""
+        const g = Sheet.grid;
+        g.select(1,0); Sheet.paste('3\n1');
+        Sheet.filter(true); g.events.filter(0, {left:0, top:0});
+        const panel = document.querySelector('.filter-panel');
+        panel.querySelector('input[type=search]').value = '1';
+        panel.querySelector('.main').click();
+        const before = g.view.join(',');
+        g.select(g.view.indexOf(4),0); Sheet.show(1); Sheet.undo();
+        return [before, g.view.join(','), String(g.rowOf(g.selection.r)), Sheet.csv()];
+        """#) as? [String]
+        XCTAssertEqual(result, ["0,2,4", "0,4", "4", "1\r\n1\r\n"])
+    }
+
+    func testBoundaryRejectedPasteDoesNotSelectUnchangedCells() async throws {
+        let made = try await OfficePage.open("sheet.html").call("""
+        const wb = XLSX.utils.book_new();
+        XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([['甲', '乙']]), '数据');
+        return XLSX.write(wb, {type:'binary', bookType:'biff8', bookSST:true});
+        """) as? String
+        let url = folder.appendingPathComponent("rejected.xls")
+        try XCTUnwrap(made?.data(using: .isoLatin1)).write(to: url)
+        let session = try await open(url)
+        let result = try await run(session, #"""
+        const g = Sheet.grid;
+        g.select(0,0); Sheet.paste('新\t'+'长'.repeat(32768));
+        const selected = Sheet.copyText(); g.clear();
+        return [selected, g.source.text(0, 0), g.source.text(0, 1)];
+        """#) as? [String]
+        XCTAssertEqual(result, ["甲", "", "乙"])
+    }
+
+    func testBoundaryClearingFilterKeepsOriginalRecord() async throws {
+        let session = try await filteredTable("组,名\nA,甲\nA,乙\nB,隐藏")
+        let values = try await run(session, """
+        const g = Sheet.grid, key = key => g.editor.dispatchEvent(new KeyboardEvent('keydown',{key,bubbles:true,cancelable:true}));
+        g.begin('type'); g.editor.value = 'B'; key('Enter'); key('Tab');
+        const before = Sheet.copyText();
+        Sheet.filter(false);
+        const after = Sheet.copyText(); key('Delete');
+        return [before,after,...[1,2,3].map(r=>g.source.text(r,1))];
+        """) as? [String]
+        XCTAssertEqual(values, ["乙", "乙", "甲", "", "隐藏"])
+    }
+
+    func testBoundaryReverseSelectionUndoThenWidePaste() async throws {
+        let session = try await filteredTable("组,名\nA,甲\nA,乙\nB,隐藏\nA,丙")
+        let values = try await run(session, #"""
+        const g = Sheet.grid;
+        g.select(2,0); g.move(-1,0,true);
+        Sheet.patch({from:1, count:1, rows:['B\x1f甲'], columns:2});
+        const before = Sheet.copyText();
+        Sheet.paste("A\t乙改\t备注");
+        const after = Sheet.copyText(); g.clear();
+        return [before, after, ...[1,2,3,4].map(r=>g.source.text(r,1))];
+        """#) as? [String]
+        XCTAssertEqual(values, ["A", "A\t乙改\t备注", "甲", "", "隐藏", "丙"])
+    }
+
+    func testBoundaryClearingFilterDoesNotExpandAcrossHiddenRecords() async throws {
+        let session = try await filteredTable("组,名\nA,甲\nB,隐藏\nA,乙")
+        let result = try await run(session, """
+        const g = Sheet.grid;
+        g.select(2,1,1,1); Sheet.filter(false); g.clear();
+        return [1,2,3].map(r=>g.source.text(r,1));
+        """) as? [String]
+        XCTAssertEqual(result, ["甲", "隐藏", ""])
+    }
+
+    func testBoundaryUndoOnFilteredColumnRestoresCrossSheetMatch() async throws {
+        let rows = """
+        <row r="1"><c r="A1" t="s"><v>0</v></c></row>
+        <row r="2"><c r="A2"><v>1</v></c></row>
+        <row r="3"><c r="A3"><v>2</v></c><c r="B3"><v>98765</v></c></row>
+        <row r="4"><c r="A4"><v>2</v></c></row>
+        """
+        let session = try await open(try await workbook("filtered.xlsx", rows: rows))
+        let counts = try await run(session, """
+        Sheet.grid.events.edit([[2, 0, '1']]);
+        Sheet.filter(true); Sheet.grid.events.filter(0, { left: 0, top: 0 });
+        const panel = document.querySelector('.filter-panel');
+        [...panel.querySelectorAll('label')].find(l => l.querySelector('span').textContent === '1').querySelector('input').click();
+        panel.querySelector('.main').click();
+        const counts = [Sheet.find('98765').count];
+        Sheet.undo(); counts.push(Sheet.grid.view.includes(2) ? 1 : 0);
+        Sheet.show(1); counts.push(Sheet.find('98765').count);
+        Sheet.redo(); counts.push(Sheet.find('98765').count);
+        Sheet.undo(); Sheet.grid.events.edit([[2, 0, '1']]); counts.push(Sheet.find('98765').count);
+        return counts;
+        """) as? [Int]
+        XCTAssertEqual(counts, [0, 1, 1, 0, 0])
     }
 
     func testSuspendRestoresSheetAndScroll() async throws {

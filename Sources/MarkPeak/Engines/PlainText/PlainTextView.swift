@@ -21,7 +21,7 @@ struct PlainTextView: View {
                 WorkspaceShell(fileURL: nil, shell: session.shell) { content }.viewer(session)
             }
         }
-        .onChange(of: fileURL) { session.fileURL = $1 }
+        .onChange(of: fileURL) { session.fileURL = $1; session.validate(document.text) }
     }
 
     private var content: some View {
@@ -36,7 +36,7 @@ struct PlainTextView: View {
                         Button("第 \(problem.line) 行：\(problem.message)") { session.go(toLine: problem.line) }
                             .buttonStyle(.plain).font(.system(size: 12)).foregroundStyle(.orange).padding(.leading, 8)
                     } else {
-                        Text("格式正确").font(.system(size: 12)).foregroundStyle(.secondary).padding(.leading, 8)
+                        Text(session.jsonValidated ? "格式正确" : "未自动校验").font(.system(size: 12)).foregroundStyle(.secondary).padding(.leading, 8)
                     }
                 }
                 if !editable { Text("只读").font(.system(size: 12)).foregroundStyle(.secondary).padding(.leading, 8) }

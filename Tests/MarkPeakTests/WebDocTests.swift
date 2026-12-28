@@ -310,6 +310,97 @@ final class WebDocTests: XCTestCase {
         page.findNext()
         await wait("回到第三章") { page.chapter == 2 && page.find.index == 1 }
     }
+
+    func testBoundarySearchBeforeFirstNavigation() async throws {
+        let page = WebDocSession(url: try epub("early.epub"), text: nil)
+        XCTAssertNil(page.webView)
+        page.showFind()
+        page.find.query = "雪停了"
+        await wait("首屏加载前查找也要定位到第三章") {
+            page.find.chapters == [2] && page.chapter == 2 && page.find.count == 1
+        }
+    }
+
+    func testBoundaryClosedSearchCannotTurnBookPages() async throws {
+        let page = await opened(try epub("cancel.epub"))
+        page.showFind()
+        page.find.query = "雪停了"
+        page.hideFind()
+        try await Task.sleep(for: .milliseconds(600))
+        XCTAssertEqual(page.chapter, 0)
+        XCTAssertTrue(page.find.chapters.isEmpty)
+        XCTAssertEqual(page.find.count, 0)
+        page.showFind()
+        await wait("重开查找后可以翻页") { page.chapter == 2 && page.find.count == 1 }
+    }
+
+    func testBoundaryManualChapterWithMatchesStartsWithoutCurrentHit() async throws {
+        for forward in [true, false] {
+            let page = await opened(try epub(forward ? "forward.epub" : "backward.epub"))
+            page.showFind()
+            page.find.query = "雪"
+            page.open(chapter: 1)
+            await wait("手动进入有多处匹配的章节") { page.find.chapters == [1, 2] && page.find.count == 81 }
+            XCTAssertEqual(page.chapter, 1)
+            XCTAssertEqual(page.find.index, 0)
+            XCTAssertTrue(page.find.status.contains("共 81 处"))
+            if forward { page.findNext() } else { page.findPrevious() }
+            let expected = forward ? 1 : 81
+            XCTAssertEqual(page.find.index, expected)
+            await wait("定位到本章指定的匹配") {
+                await page.script("CSS.highlights?.get('ap-now')?.has(AP.hits[\(expected - 1)]) ?? (getSelection().rangeCount > 0)") as? Bool == true
+            }
+            XCTAssertEqual(page.chapter, 1)
+        }
+    }
+
+    func testBoundaryManualNavigationAfterWholeBookSearch() async throws {
+        let page = await opened(try epub("late-turn.epub"))
+        page.open(chapter: 2)
+        await wait("初始位置") { page.chapter == 2 && page.canSuspend }
+        page.showFind()
+        page.find.query = "雪"
+        await wait("全书扫描完成") { page.find.chapters == [1,2] && page.find.index == 1 }
+        page.open(chapter: 1, fragment: "mid")
+        await wait("手动进入有锚点的章节") { page.find.count == 81 }
+        XCTAssertEqual(page.find.index, 0)
+        page.findNext()
+        XCTAssertEqual(page.find.index, 1)
+        page.findPrevious()
+        await wait("明确向前切章") { page.chapter == 2 && page.find.index == 1 }
+    }
+
+    func testBoundarySameChapterAnchorResetsCurrentMatch() async throws {
+        let page = await opened(try epub("same-anchor.epub"))
+        page.open(chapter: 2)
+        await wait("进入第三章") { page.chapter == 2 && page.canSuspend }
+        page.showFind()
+        page.find.query = "雪"
+        await wait("完成全书查找") { page.find.chapters == [1, 2] && page.find.index == 1 }
+        page.findPrevious()
+        await wait("第二章末处") { page.chapter == 1 && page.find.index == 81 }
+        page.open(chapter: 1, fragment: "mid")
+        XCTAssertEqual(page.find.index, 0)
+        XCTAssertEqual(page.find.count, 81)
+        XCTAssertEqual(page.find.chapters, [1, 2])
+        await wait("移除上一处的单独高亮") {
+            await page.script("CSS.highlights ? !CSS.highlights.has('ap-now') : !getSelection().rangeCount") as? Bool == true
+        }
+        page.findNext()
+        XCTAssertEqual(page.chapter, 1)
+        XCTAssertEqual(page.find.index, 1)
+    }
+
+    func testBoundaryManualChapterSelectionWinsOverPendingSearch() async throws {
+        let page = await opened(try epub("manual.epub"))
+        page.showFind()
+        page.find.query = "雪停了"
+        page.open(chapter: 1)
+        await wait("保留全书命中") { page.find.chapters == [2] }
+        XCTAssertEqual(page.chapter, 1)
+        page.findNext()
+        await wait("明确查找下一处时再翻章") { page.chapter == 2 && page.find.count == 1 }
+    }
 }
 
 private final class Hits: @unchecked Sendable {

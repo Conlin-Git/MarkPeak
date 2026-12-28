@@ -33,7 +33,7 @@ final class WordSession: ViewerSession, Suspendable {
     private var state: String?
     private var back = "#eceae4"
     private var watcher: FileWatcher?
-    private var stamp: OfficeFiles.Stamp?
+    private var stamp: FileRevision?
     private var work: Task<Void, Never>?
     private var converting = false
     /// 当前页面读取原文件的地址
@@ -72,7 +72,7 @@ final class WordSession: ViewerSession, Suspendable {
 
     private func build() async {
         let url = url
-        stamp = OfficeFiles.stamp(url)
+        stamp = FileRevision(url)
         do {
             var legacy: LegacyDocument.Content?
             if !isDocx {
@@ -112,8 +112,8 @@ final class WordSession: ViewerSession, Suspendable {
     }
 
     private func fileChanged() {
-        guard phase == .ready, FileManager.default.fileExists(atPath: url.path), stamp != OfficeFiles.stamp(url) else { return }
-        stamp = OfficeFiles.stamp(url)
+        guard phase == .ready, let revision = FileRevision(url), stamp != revision else { return }
+        stamp = revision
         guard page != nil else { return }
         phase = .loading
         rebuild()

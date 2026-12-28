@@ -20,10 +20,16 @@ final class OfficeFind: ObservableObject {
         Task { update(await step?(by)) }
     }
 
+    func changed(_ result: [String: Any]) {
+        guard visible, result["query"] as? String == query else { return }
+        update(result)
+    }
+
     private func update(_ result: [String: Any]?) {
         count = (result?["count"] as? NSNumber)?.intValue ?? 0
         let index = (result?["index"] as? NSNumber)?.intValue ?? 0
-        status = query.isEmpty ? "" : count == 0 ? "无结果" : "\(index)/\(result?["limited"] as? Bool == true ? "5,000+" : "\(count)")"
+        let total = result?["limited"] as? Bool == true ? "5,000+" : "\(count)"
+        status = query.isEmpty ? "" : count == 0 ? "无结果" : index == 0 ? "共 \(total) 处" : "\(index)/\(total)"
     }
 }
 

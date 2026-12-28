@@ -34,19 +34,43 @@ struct DelimitedText: Sendable {
     private static func detect(_ bytes: [UInt8], tabs: Bool) -> UInt8 {
         let sample = Array(bytes.prefix(64 * 1024)), cut = sample.count < bytes.count
         var best: (score: Double, separator: UInt8) = (0, tabs ? 9 : 44)
+        var quotedBest: (score: Double, separator: UInt8)?
+        var tabAgreement = 0.0
+        let checkQuotedTabs = tabs && sample.contains(quote) && sample.contains(9)
         for separator in tabs ? [9, 44, 59, 124] : [44, 9, 59, 124] as [UInt8] {
             let starts = scan(sample, separator).0
             var widths: [Int: Int] = [:], rows = 0
-            for index in 0..<min(50, max(0, starts.count - (cut ? 2 : 1))) where starts[index + 1] - starts[index] > 1 {
-                widths[ranges(sample, starts[index], separator).fields.count, default: 0] += 1
+            var quotedTab = false, bareTab = false
+            for index in 0..<min(50, max(0, starts.count - (cut ? 2 : 1))) {
+                // 空记录不参与评分，CRLF 和单字节换行的权重应一致。
+                guard sample[starts[index]] != cr, sample[starts[index]] != lf else { continue }
+                let fields = ranges(sample, starts[index], separator).fields
+                if checkQuotedTabs, separator != 9, !bareTab {
+                    for field in fields where sample[field].contains(9) {
+                        let raw = sample[field]
+                        if raw.first == quote, let end = closing(raw), end == raw.endIndex - 1 { quotedTab = true }
+                        else { bareTab = true; break }
+                    }
+                }
+                widths[fields.count, default: 0] += 1
                 rows += 1
             }
             guard rows > 0, let (width, agreed) = widths.filter({ $0.key > 1 }).max(by: { ($0.value, $0.key) < ($1.value, $1.key) }) else { continue }
-            if tabs, separator == 9, agreed == rows { return separator }
-            let score = Double(agreed) / Double(rows) + Double(min(width, 50)) / 1000
+            let agreement = Double(agreed) / Double(rows)
+            let score = agreement + Double(min(width, 50)) / 1000
+            // TSV 末尾缺列仍是有效的制表符记录。按含制表符的记录占比与其他候选比较，
+            // 避免每行都有的千分位逗号把金额拆成多列。
+            if tabs, separator == 9 {
+                tabAgreement = Double(rows - widths[1, default: 0]) / Double(rows)
+                if tabAgreement == 1 && !checkQuotedTabs { return separator }
+            } else if quotedTab && !bareTab {
+                // 所有制表符都在完整的引号字段内。仍需比较其余候选，例如分号表里的小数逗号。
+                if score > (quotedBest?.score ?? 0) { quotedBest = (score, separator) }
+                continue
+            } else if agreement <= tabAgreement { continue }
             if score > best.score { best = (score, separator) }
         }
-        return best.separator
+        return quotedBest?.separator ?? best.separator
     }
 
     /// 字段结束的位置。开头的引号没有配对时按普通文字处理，免得一个多余的引号吞掉后面所有行
@@ -212,6 +236,8 @@ struct DelimitedText: Sendable {
                 fields[change.column] = encoded(change.value, quoted: old.first == Self.quote && Self.closing(old[...]) != nil)
             }
             output += bytes[copied..<starts[row]]
+            // 末行没有换行时，唯一的字段清空后要以 "" 表示，否则重开会少一行。
+            if ending.isEmpty, fields.count == 1, fields[0].isEmpty { output += [Self.quote, Self.quote] }
             output += fields.joined(separator: [separator])
             copied = ending.lowerBound
         }
@@ -275,6 +301,7 @@ struct DelimitedText: Sendable {
             let (ranges, ending) = Self.ranges(bytes, starts[row], separator)
             var fields = ranges.map { bytes[$0] }
             if fields.count > 1 || !fields[0].isEmpty || columns == 1 { change(&fields) }
+            if ending.isEmpty, fields.isEmpty || (fields.count == 1 && fields[0].isEmpty) { output += [Self.quote, Self.quote] }
             for (index, field) in fields.enumerated() {
                 if index > 0 { output.append(separator) }
                 output += field

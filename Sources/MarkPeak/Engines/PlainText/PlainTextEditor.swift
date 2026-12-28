@@ -125,9 +125,7 @@ private final class LineNumbers: NSRulerView {
     private func rebuild(_ text: NSString) {
         stale = false
         starts = [0]
-        text.eachBlock(upTo: text.length) { offset, block in
-            for (index, unit) in block.enumerated() where unit == 10 { starts.append(offset + index + 1) }
-        }
+        text.eachLineStart(upTo: text.length) { starts.append($0) }
         let digits = max(2, String(starts.count).count)
         let width = ceil(CGFloat(digits) * 7.5 + 18)
         if abs(ruleThickness - width) > 0.5 { ruleThickness = width }

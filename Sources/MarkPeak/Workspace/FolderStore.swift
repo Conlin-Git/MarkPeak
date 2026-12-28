@@ -298,6 +298,7 @@ enum FolderSearch {
     struct Hit: Identifiable, Equatable, Sendable {
         let file: FolderFile
         let lines: [Line]
+        var hasMoreLines = false
         var id: String { file.id }
     }
     struct Result: Equatable, Sendable {
@@ -358,9 +359,9 @@ enum FolderSearch {
                     part.text.enumerateLines { line, stop in
                         guard let range = line.range(of: query, options: options) else { return }
                         lines.append(Line(number: index, text: excerpt(line, around: range), label: part.label, target: part.target))
-                        if lines.count >= linesPerFile { stop = true }
+                        if lines.count > linesPerFile { stop = true }
                     }
-                    if lines.count >= linesPerFile { break }
+                    if lines.count > linesPerFile { break }
                 }
             } else if let size = try? file.url.resourceValues(forKeys: [.fileSizeKey]).fileSize, size <= SearchableText.sizeLimit,
                       let data = try? Data(contentsOf: file.url), let text = try? EditableTextDocument(data: data).text, text.range(of: query, options: options) != nil {
@@ -368,13 +369,16 @@ enum FolderSearch {
                 text.enumerateLines { line, stop in
                     if let range = line.range(of: query, options: options) {
                         lines.append(Line(number: number, text: excerpt(line, around: range), target: .line(number)))
-                        if lines.count >= linesPerFile { stop = true }
+                        if lines.count > linesPerFile { stop = true }
                     }
                     number += 1
                 }
             }
         }
-        return lines.isEmpty && file.name.range(of: query, options: options) == nil ? nil : Hit(file: file, lines: lines)
+        guard !lines.isEmpty || file.name.range(of: query, options: options) != nil else { return nil }
+        let hasMore = lines.count > linesPerFile
+        if hasMore { lines.removeLast() }
+        return Hit(file: file, lines: lines, hasMoreLines: hasMore)
     }
 
     private static func excerpt(_ line: String, around range: Range<String.Index>) -> String {

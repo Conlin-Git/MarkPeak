@@ -43,7 +43,7 @@ final class SheetSession: SavableSession, Suspendable {
     private var state: String?
     private var typing = false
     private var palette: [String: Any] = [:]
-    private var stamp: OfficeFiles.Stamp?
+    private var stamp: FileRevision?
     /// 文本表格上次与磁盘一致时的内容
     private var saved = ""
     private var watcher: FileWatcher?
@@ -54,6 +54,7 @@ final class SheetSession: SavableSession, Suspendable {
     private var syncing: Task<Void, Never>?
     /// 上一次保存，新的保存排在它后面
     private var queue: Task<Void, Error>?
+    private var writing: Task<FileRevision?, Error>?
     private var saving = false
 
     init(url: URL) {
@@ -123,7 +124,10 @@ final class SheetSession: SavableSession, Suspendable {
         do {
             let page = try await OfficePage.open("sheet.html")
             guard !Task.isCancelled else { return }
-            page.onMessage = { [weak self] in self?.receive($0, $1) }
+            page.onMessage = { [weak self, weak page] in
+                guard let self, let page, self.page === page else { return }
+                self.receive($0, $1)
+            }
             page.onCrash = { [weak self, weak page] in if let self, self.page === page { self.crashed() } }
             self.page = page
             canvas.show(page.web)
@@ -135,7 +139,7 @@ final class SheetSession: SavableSession, Suspendable {
                 options["columns"] = table.columns
                 options["rows"] = table.count
             } else {
-                stamp = OfficeFiles.stamp(url)
+                stamp = FileRevision(url)
                 token = page.files.register(.file(url))
             }
             defer { page.files.unregister(token) }
@@ -179,6 +183,11 @@ final class SheetSession: SavableSession, Suspendable {
     }
 
     private func reload() {
+        // 先断开旧页面，避免正在生成的保存和迟到的编辑消息影响新文稿。
+        writing?.cancel()
+        page = nil
+        canvas.show(nil)
+        typing = false
         dirty = false
         conflict = false
         phase = .loading
@@ -190,6 +199,7 @@ final class SheetSession: SavableSession, Suspendable {
 
     private func receive(_ type: String, _ body: [String: Any]) {
         switch type {
+        case "findChanged": find.changed(body)
         case "select":
             func number(_ key: String) -> Int { (body[key] as? NSNumber)?.intValue ?? 0 }
             let area = (body["area"] as? [NSNumber] ?? []).map(\.intValue)
@@ -298,12 +308,13 @@ final class SheetSession: SavableSession, Suspendable {
 
     /// 一次只写一份。连按两次时后一次等前一次写完，还有没写进去的修改才再写
     func save() async throws {
-        let previous = queue
+        let previous = queue, requestedPage = page
         let task = Task {
             if let previous {
                 _ = await previous.result
                 guard hasUnsavedChanges else { return }
             }
+            guard page === requestedPage else { throw CancellationError() }
             try await write()
         }
         queue = task
@@ -323,24 +334,29 @@ final class SheetSession: SavableSession, Suspendable {
             UnsavedChanges.update(self)
             fileChanged() // 写盘期间没理会的外部修改
         }
-        try checkConflict()
+        let expected = try checkConflict()
         guard let content = try await page.call("return await Sheet.save()") as? String, let data = content.data(using: .isoLatin1), !data.isEmpty else {
             throw OfficePage.Failure(message: "没有生成要保存的内容，原文件没有改动。")
         }
         // 生成内容可能要几秒，期间文件也可能被改
-        try checkConflict()
-        let url = url, expected = stamp
-        let written = try await Task.detached(priority: .userInitiated) {
+        guard self.page === page else { throw CancellationError() }
+        _ = try checkConflict()
+        let url = url
+        let task = Task.detached(priority: .userInitiated) {
             try OfficeFiles.replace(url, with: data, expected: expected)
-            return OfficeFiles.stamp(url)
-        }.value
+            return FileRevision(url)
+        }
+        writing = task
+        defer { writing = nil }
+        let written = try await task.value
         // 期间放弃修改、重新载入过的，由新页面自己记
-        if self.page === page { stamp = written }
+        guard self.page === page else { throw CancellationError() }
+        stamp = written
         try await page.call("Sheet.saved()")
     }
 
-    private func checkConflict() throws {
-        guard conflict || stamp != OfficeFiles.stamp(url) else { return }
+    private func checkConflict() throws -> FileRevision {
+        if !conflict, let stamp, stamp == FileRevision(url) { return stamp }
         conflict = true
         throw OfficePage.Failure(message: "「\(url.lastPathComponent)」已被其他应用修改。请在提示条里选择保留哪一份。")
     }
@@ -355,7 +371,7 @@ final class SheetSession: SavableSession, Suspendable {
         guard phase == .ready, FileManager.default.fileExists(atPath: url.path) else { return }
         if isText { textChanged(); return }
         // 自己写盘也会触发，写完再统一检查
-        guard !saving, let stamp, stamp != OfficeFiles.stamp(url) else { return }
+        guard !saving, let stamp, stamp != FileRevision(url) else { return }
         if hasUnsavedChanges { conflict = true } else if page != nil { reload() }
     }
 
@@ -369,7 +385,7 @@ final class SheetSession: SavableSession, Suspendable {
                 saved = disk
                 conflict = false
                 // 内容相同但时间变了，不同步的话保存时会误报
-                if !own { document?.fileModificationDate = OfficeFiles.stamp(url).date }
+                if !own { document?.fileModificationDate = FileRevision(url)?.date }
             } else if !disk.utf8.elementsEqual(saved.utf8) {
                 if saved.utf8.elementsEqual(mine.utf8), !typing { revert() } else { conflict = true }
             }
@@ -394,11 +410,11 @@ final class SheetSession: SavableSession, Suspendable {
     func keepMine() {
         conflict = false
         guard isText else {
-            stamp = OfficeFiles.stamp(url)
+            stamp = FileRevision(url)
             UnsavedChanges.saveNow(self)
             return
         }
-        document?.fileModificationDate = OfficeFiles.stamp(url).date
+        document?.fileModificationDate = FileRevision(url)?.date
         document?.updateChangeCount(.changeDone)
         document?.autosave(withImplicitCancellability: false) { _ in }
     }

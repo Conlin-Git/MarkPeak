@@ -20,9 +20,10 @@ enum SearchableText {
         }
     }
 
-    /// PDF、Word 和 PPT 要解析，结果按修改时间缓存
+    /// PDF、Word 和 PPT 要解析。只有解析前后仍是同一版本才缓存。
     static func parts(_ url: URL, kind: FileKind) -> [Part] {
-        if let cached = TextCache.shared.value(url) { return cached }
+        let revision = FileRevision(url)
+        if let revision, let cached = TextCache.shared.value(url, revision: revision) { return cached }
         let parts: [Part]
         switch kind {
         case .pdf: parts = pdf(url)
@@ -31,7 +32,7 @@ enum SearchableText {
             .map { Part(target: .page($0.number - 1), label: "第 \($0.number) 张", text: $0.text) }
         default: return []
         }
-        TextCache.shared.store(parts, for: url)
+        if let revision, revision == FileRevision(url) { TextCache.shared.store(parts, for: url, revision: revision) }
         return parts
     }
 
@@ -80,23 +81,16 @@ private final class OfficeTextReader: NSObject, XMLParserDelegate {
 final class TextCache: @unchecked Sendable {
     static let shared = TextCache()
     static let limit = 64 * 1024 * 1024
-    private struct Entry { let stamp: Date?; let size: Int; let parts: [SearchableText.Part]; let bytes: Int; var used: UInt64 }
+    private struct Entry { let revision: FileRevision; let parts: [SearchableText.Part]; let bytes: Int; var used: UInt64 }
     private let lock = NSLock()
     private var entries: [String: Entry] = [:]
     private var total = 0
     private var clock: UInt64 = 0
 
-    private static func stamp(_ url: URL) -> (Date?, Int) {
-        var url = url
-        url.removeAllCachedResourceValues()
-        let values = try? url.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
-        return (values?.contentModificationDate, values?.fileSize ?? 0)
-    }
-
-    func value(_ url: URL) -> [SearchableText.Part]? {
-        let (date, size) = Self.stamp(url)
+    func value(_ url: URL, revision: FileRevision? = nil) -> [SearchableText.Part]? {
+        guard let revision = revision ?? FileRevision(url) else { return nil }
         return lock.withLock {
-            guard var entry = entries[url.path], entry.stamp == date, entry.size == size else { return nil }
+            guard var entry = entries[url.path], entry.revision == revision else { return nil }
             clock += 1
             entry.used = clock
             entries[url.path] = entry
@@ -104,16 +98,15 @@ final class TextCache: @unchecked Sendable {
         }
     }
 
-    func store(_ parts: [SearchableText.Part], for url: URL) {
-        guard !Task.isCancelled else { return }
-        let (date, size) = Self.stamp(url)
+    func store(_ parts: [SearchableText.Part], for url: URL, revision: FileRevision? = nil) {
+        guard !Task.isCancelled, let revision = revision ?? FileRevision(url) else { return }
         let bytes = parts.reduce(64) { $0 + $1.text.utf8.count + 48 }
         // 单独一份就超过上限，存进去会把其他的都挤掉，自己也留不住
         guard bytes <= Self.limit else { return }
         lock.withLock {
             clock += 1
             total += bytes - (entries[url.path]?.bytes ?? 0)
-            entries[url.path] = Entry(stamp: date, size: size, parts: parts, bytes: bytes, used: clock)
+            entries[url.path] = Entry(revision: revision, parts: parts, bytes: bytes, used: clock)
             while total > Self.limit, let oldest = entries.min(by: { $0.value.used < $1.value.used }) { total -= oldest.value.bytes; entries[oldest.key] = nil }
         }
     }

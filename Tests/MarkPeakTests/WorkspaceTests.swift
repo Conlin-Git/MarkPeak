@@ -88,6 +88,35 @@ final class WorkspaceTests: XCTestCase {
         XCTAssertTrue(result.truncated)
     }
 
+    func testBoundarySearchCacheNotReusedForReplacement() async throws {
+        let before = Self.docx(["旧内容"]), after = Self.docx(["新内容"])
+        XCTAssertEqual(before.count, after.count)
+        let url = try write("替换.docx", before)
+        let date = Date(timeIntervalSince1970: 1_700_000_000)
+        try FileManager.default.setAttributes([.modificationDate: date], ofItemAtPath: url.path)
+        let files = FolderScanner.scan(folder).files
+        let old = await FolderSearch.run("旧内容", in: files)
+        XCTAssertEqual(old.hits.count, 1)
+        try after.write(to: url, options: .atomic)
+        try FileManager.default.setAttributes([.modificationDate: date], ofItemAtPath: url.path)
+        let updated = await FolderSearch.run("新内容", in: files)
+        XCTAssertEqual(updated.hits.count, 1)
+        let stale = await FolderSearch.run("旧内容", in: files)
+        XCTAssertTrue(stale.hits.isEmpty)
+    }
+
+    func testBoundaryPerFileSearchLimitStillIncludesLaterFiles() async throws {
+        let limit = FolderSearch.linesPerFile
+        _ = try write("a.txt", String(repeating: "目标\n", count: limit + 1))
+        _ = try write("b.docx", Self.docx(Array(repeating: "目标", count: limit + 1)))
+        _ = try write("c.txt", String(repeating: "目标\n", count: limit))
+        _ = try write("d.txt", "目标")
+        let result = await FolderSearch.run("目标", in: FolderScanner.scan(folder).files)
+        XCTAssertEqual(result.hits.map(\.hasMoreLines), [true, true, false, false])
+        XCTAssertEqual(result.hits.map(\.lines.count), [limit, limit, limit, 1])
+        XCTAssertFalse(result.truncated)
+    }
+
     func testSearchReadsPDFWordAndSlides() async throws {
         _ = try write("a.pdf", Self.pdf(["第一页 普通", "第二页 有关键词 Needle 在这里"]))
         let word = try write("b.docx", Self.docx(["开头", "段落里的needle被拆成两段"]))

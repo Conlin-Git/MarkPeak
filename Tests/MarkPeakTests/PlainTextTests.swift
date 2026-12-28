@@ -51,13 +51,13 @@ final class PlainTextTests: XCTestCase {
 
     // MARK: 行号
 
-    /// 改快之前的算法，作对照
+    /// 用系统的行范围和按行枚举作对照，单独的 CR 和 Unicode 行分隔符也能开始新行。
     private func reference(_ location: Int, _ text: NSString) -> (Int, Int) {
-        let head = text.substring(to: min(location, text.length)) as NSString
+        let start = text.lineRange(for: NSRange(location: min(location, text.length), length: 0)).location
+        let head = text.substring(to: start) as NSString
         var count = 1
         head.enumerateSubstrings(in: NSRange(location: 0, length: head.length), options: [.byLines, .substringNotRequired]) { _, _, _, _ in count += 1 }
-        let start = head.range(of: "\n", options: .backwards)
-        return (head.length == 0 ? 1 : head.hasSuffix("\n") ? count : count - 1, start.location == NSNotFound ? 0 : start.location + 1)
+        return (count, start)
     }
 
     func testCursorLineMatchesTheSystemLineBreaks() {
@@ -84,6 +84,18 @@ final class PlainTextTests: XCTestCase {
         for (location, line, column) in [(0, 1, 1), (3, 1, 4), (4, 2, 1), (7, 2, 4), (8, 3, 1), (9, 4, 1), (11, 4, 3)] {
             bench.view.setSelectedRange(NSRange(location: location, length: 0))
             XCTAssertEqual([bench.session.line, bench.session.column], [line, column], "\(location)")
+        }
+    }
+
+    @MainActor func testBoundaryStatusAndRulerAgreeOnMixedLines() {
+        let bench = Bench("甲\r乙\r\n丙\u{2028}丁\u{85}尾\r")
+        let text = bench.view.string as NSString
+        var starts = [0]
+        text.eachLineStart(upTo: text.length) { starts.append($0) }
+        XCTAssertEqual(starts, [0, 2, 5, 7, 9, 11])
+        for (index, start) in starts.enumerated() {
+            bench.view.setSelectedRange(NSRange(location: start, length: 0))
+            XCTAssertEqual([bench.session.line, bench.session.column], [index + 1, 1])
         }
     }
 
@@ -186,6 +198,112 @@ final class PlainTextTests: XCTestCase {
 
     // MARK: JSON 提示
 
+    func testBoundaryCRAndMixedJSONLineNumbers() {
+        XCTAssertEqual(JSONText.check("[\r1,\rwrong]")?.line, 3)
+        XCTAssertEqual(JSONText.check("[\r\n1,\r2,\nwrong]")?.line, 4)
+        for separator in ["\u{85}", "\u{2028}", "\u{2029}"] {
+            XCTAssertEqual(JSONText.check("[\"甲\(separator)乙\",\nwrong]")?.line, 3)
+        }
+        XCTAssertEqual(JSONText.check("[\"甲\\u2028乙\",\nwrong]")?.line, 2)
+    }
+
+    @MainActor func testBoundaryJSONValidationDistinguishesSkippedFromValid() {
+        let session = PlainTextSession(url: URL(fileURLWithPath: "/test.json"))
+        session.validate("{}")
+        XCTAssertTrue(session.jsonValidated)
+        XCTAssertNil(session.problem)
+        session.validate("[" + String(repeating: " ", count: 2_000_000))
+        XCTAssertFalse(session.jsonValidated)
+        XCTAssertNil(session.problem)
+        session.validate("")
+        XCTAssertNotNil(session.problem)
+        session.validate("[]")
+        XCTAssertTrue(session.jsonValidated)
+        XCTAssertNil(session.problem)
+    }
+
+    func testBoundaryLogLinesWithCRAndCRLF() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let text = "上不\r第二行\r\n\r末行\n尾巴\r"
+        for (encoding, bom): (String.Encoding, [UInt8]) in [
+            (.utf8, []), (.utf16LittleEndian, [0xff, 0xfe]), (.utf16BigEndian, [0xfe, 0xff]),
+            (.utf32LittleEndian, [0xff, 0xfe, 0, 0]), (.utf32BigEndian, [0, 0, 0xfe, 0xff])
+        ] {
+            try (Data(bom) + XCTUnwrap(text.data(using: encoding))).write(to: url, options: .atomic)
+            let index = LineIndex(url)
+            XCTAssertEqual((0..<index.count).map { index.line($0) }, ["上不", "第二行", "", "末行", "尾巴"])
+            XCTAssertEqual(index.lines(containing: "末行"), [3])
+        }
+    }
+
+    func testBoundaryLogEncodingUsesTextAfterASCIIHeader() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        for separator in ["\r", "\n", "\r\n"] {
+            for value in ["尾行目标", "尾行目标" + String(repeating: "中", count: 40_000)] {
+                try XCTUnwrap(("header" + separator + value).data(using: EditableTextDocument.chinese)).write(to: url, options: .atomic)
+                let index = LineIndex(url)
+                XCTAssertTrue(index.line(1).hasPrefix("尾行目标"))
+                XCTAssertEqual(index.lines(containing: "目标"), [1])
+            }
+        }
+        // 64 KiB 的采样边缘落在四字节 UTF-8 字符中间。
+        let utf8 = "head\n" + String(repeating: "a", count: 65_528) + "😀\n目标"
+        try Data(utf8.utf8).write(to: url, options: .atomic)
+        XCTAssertEqual(LineIndex(url).line(2), "目标")
+    }
+
+    func testBoundaryLogSampleDoesNotDiscardCompleteChineseCharacters() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        for ending in ["中\n", "中", "中\r\n", "中A"] {
+            let suffix = try XCTUnwrap(ending.data(using: EditableTextDocument.chinese))
+            var bytes = Data(repeating: 65, count: 65_536 - suffix.count)
+            bytes += suffix
+            bytes += try XCTUnwrap("\n中文目标\n".data(using: EditableTextDocument.chinese))
+            try bytes.write(to: url)
+            let index = LineIndex(url)
+            let row = ending.hasSuffix("\n") || ending.hasSuffix("\r\n") ? 2 : 1
+            XCTAssertEqual(index.line(row), "中文目标", ending.debugDescription)
+            XCTAssertEqual(index.lines(containing: "目标"), [row])
+        }
+        for remaining in 1...3 {
+            let text = "首" + String(repeating: "x", count: 65_536 - remaining - 3) + "😀\n中文目标"
+            try Data(text.utf8).write(to: url)
+            XCTAssertEqual(LineIndex(url).line(1), "中文目标")
+        }
+    }
+
+    func testBoundaryLogEncodingAfterLongASCIIPrefix() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        for prefix in [65_536, 131_071, 200_000] {
+            for encoding in [EditableTextDocument.chinese, .utf8] {
+                let content = String(repeating: "a", count: prefix) + "中\n中文目标\n"
+                try XCTUnwrap(content.data(using: encoding)).write(to: url)
+                let index = LineIndex(url)
+                XCTAssertEqual(index.line(1), "中文目标")
+                XCTAssertEqual(index.lines(containing: "目标"), [1])
+            }
+        }
+    }
+
+    func testBoundaryLogSearchRespectsGB18030Characters() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        // “中国”中间的两个字节与“泄”相同，四字节字符内部也可能包含 ASCII 数字。
+        let text = "header\n中国\r中国泄水\r\n泄\n😀\n😀0123456789"
+        let data = try XCTUnwrap(text.data(using: EditableTextDocument.chinese))
+        try data.write(to: url, options: .atomic)
+        let index = LineIndex(url)
+        XCTAssertEqual(index.lines(containing: "泄"), [2, 3])
+        XCTAssertEqual(index.lines(containing: "泄", limit: 1), [2])
+        XCTAssertEqual(index.lines(containing: "国"), [1, 2])
+        XCTAssertEqual(index.lines(containing: "😀"), [4, 5])
+        for digit in 0...9 { XCTAssertEqual(index.lines(containing: String(digit)), [5]) }
+    }
+
     @MainActor func testJSONHintFollowsEveryKeyInLargeFiles() {
         let rows = (0..<4_000).map { "  {\"id\": \($0), \"name\": \"名称\"}" }
         let bench = Bench("[\n" + rows.joined(separator: ",\n") + "\n]\n", "big.json")
@@ -264,6 +382,37 @@ final class PlainTextTests: XCTestCase {
         bench.model.text = "x"
         bench.settle()
         XCTAssertTrue(bench.session.search.ranges.isEmpty)
+    }
+
+    @MainActor func testBoundarySingleRegexReplacementUsesSurroundingText() {
+        for (query, replacement) in [(#"(?<=编号-)(\d+)"#, "ID-$1"), (#"^(\d+)|(\d+)"#, "$1ID-$2")] {
+            let bench = Bench("😀编号-42\n")
+            let session = bench.session
+            session.search.regex = true
+            session.search.query = query
+            session.search.replacement = replacement
+            session.showFind()
+            XCTAssertEqual(session.search.ranges.count, 1)
+            session.replace(all: false)
+            bench.settle()
+            XCTAssertEqual(bench.model.text, "😀编号-ID-42\n")
+            bench.view.undoManager?.undo()
+            bench.settle()
+            XCTAssertEqual(bench.model.text, "😀编号-42\n")
+        }
+    }
+
+    func testBoundaryRegexReplaceAllSkipsUnhighlightedEmptyMatches() throws {
+        let query = #"\d+|^"#, source = "a12\nb34"
+        let ranges = try XCTUnwrap(TextSearch.matches(query, in: source, matchCase: true, regex: true))
+        let replaced = try XCTUnwrap(TextSearch.replaceAll(query, with: "X", in: source, matchCase: true, regex: true))
+        XCTAssertEqual(ranges.count, 2)
+        XCTAssertEqual(replaced.text, "aX\nbX")
+        XCTAssertEqual(replaced.count, ranges.count)
+        let many = String(repeating: "😀12\n", count: TextSearch.limit + 1)
+        let result = try XCTUnwrap(TextSearch.replaceAll(#"(\d+)|^"#, with: "<$1>", in: many, matchCase: true, regex: true))
+        XCTAssertEqual(result.count, TextSearch.limit + 1)
+        XCTAssertTrue(result.text == String(repeating: "😀<12>\n", count: TextSearch.limit + 1))
     }
 
     @MainActor func testRegressionSearchDuringIndexing() async throws {

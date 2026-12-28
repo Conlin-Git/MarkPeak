@@ -349,6 +349,7 @@ struct FolderSidebar: View {
                                help: line.label.isEmpty ? "第 \(line.number + 1) 行" : line.label) { activate(hit.file.url, in: files, line: line) }
                 }
             }
+            if result.hits.contains(where: \.hasMoreLines) { note("部分文件仅显示前 \(FolderSearch.linesPerFile) 条匹配，打开文件可继续查找") }
             if result.truncated { note("结果太多，只显示前 \(FolderSearch.totalLines) 处") }
         } else {
             note("正在搜索…")
